@@ -1,0 +1,586 @@
+package com.fenix.apods.engine.transport
+
+import android.os.SystemClock
+import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.aacp.AacpFramer
+import com.fenix.apods.protocol.aacp.AacpOpcodes
+import com.fenix.apods.protocol.aacp.AacpPacketCodec
+import com.fenix.apods.protocol.model.ControlId
+import com.fenix.apods.protocol.model.ListeningMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.IOException
+
+enum class ConnectionPhase {
+    DISCONNECTED,
+    BLE_NEARBY,
+    CONNECTING_AUDIO,
+    CONNECTING_AACP,
+    HANDSHAKING,
+    READY,
+    RECONNECTING
+}
+
+/**
+ * Deterministic AACP session state machine.
+ *
+ * Guarantees:
+ * - Single `SupervisorJob` per active L2CAP session; all child jobs cancel cleanly on EOF/`IOException`.
+ * - Transitions to [ConnectionPhase.READY] ONLY after receiving the first valid hardware [AacpEvent].
+ * - [confirmedControls] updates strictly from hardware `ControlCommandReceived` echoes.
+ * - Diagnostics stay strictly bounded at 256 packets via [PacketRingBuffer].
+ */
+class ConnectionStateMachine(
+    private val scope: CoroutineScope,
+    private val clockElapsedMs: () -> Long = { defaultElapsedRealtimeMs() },
+    private val handshakeTimeoutMs: Long = DEFAULT_HANDSHAKE_TIMEOUT_MS,
+    private val ackTimeoutMs: Long = DEFAULT_ACK_TIMEOUT_MS,
+    private val maxCommandRetries: Int = DEFAULT_MAX_COMMAND_RETRIES,
+    private val reconnectDelaysMs: List<Long> = DEFAULT_RECONNECT_DELAYS_MS,
+    private val variableFlushDelayMs: Long = DEFAULT_VARIABLE_FLUSH_DELAY_MS
+) {
+    private val stateLock = Any()
+
+    private val _connectionPhase = MutableStateFlow(ConnectionPhase.DISCONNECTED)
+    val connectionPhase: StateFlow<ConnectionPhase> = _connectionPhase.asStateFlow()
+
+    private val _events = MutableSharedFlow<AacpEvent>(extraBufferCapacity = EVENTS_BUFFER_CAPACITY)
+    val events: SharedFlow<AacpEvent> = _events.asSharedFlow()
+
+    private val packetBuffer = PacketRingBuffer(PacketRingBuffer.DEFAULT_CAPACITY)
+    private val _diagnostics = MutableStateFlow<List<PacketLogEntry>>(emptyList())
+    val diagnostics: StateFlow<List<PacketLogEntry>> = _diagnostics.asStateFlow()
+
+    private val _confirmedControls = MutableStateFlow<Map<ControlId, ByteArray>>(emptyMap())
+    val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = _confirmedControls.asStateFlow()
+
+    private val commandQueue = AacpCommandQueue(
+        scope = scope,
+        writePacket = { packet -> writeToActiveTransport(packet) },
+        ackTimeoutMs = ackTimeoutMs,
+        maxRetries = maxCommandRetries
+    )
+
+    @Volatile
+    private var activeTransport: AacpTransport? = null
+
+    @Volatile
+    private var primaryIsLeft: Boolean = true
+
+    @Volatile
+    private var explicitDisconnect: Boolean = false
+
+    private var sessionManagerJob: Job? = null
+
+    private data class SessionOutcome(
+        val reachedReadyDurationMs: Long
+    )
+
+    fun onBleNearby() {
+        synchronized(stateLock) {
+            if (_connectionPhase.value == ConnectionPhase.DISCONNECTED) {
+                _connectionPhase.value = ConnectionPhase.BLE_NEARBY
+            }
+        }
+    }
+
+    fun onConnectingAudio() {
+        synchronized(stateLock) {
+            val current = _connectionPhase.value
+            if (current == ConnectionPhase.DISCONNECTED || current == ConnectionPhase.BLE_NEARBY) {
+                _connectionPhase.value = ConnectionPhase.CONNECTING_AUDIO
+            }
+        }
+    }
+
+    fun startSession(transportFactory: () -> AacpTransport) {
+        val oldJob: Job?
+        val oldTransport: AacpTransport?
+        synchronized(stateLock) {
+            explicitDisconnect = false
+            oldJob = sessionManagerJob
+            oldTransport = activeTransport
+            activeTransport = null
+            _connectionPhase.value = ConnectionPhase.CONNECTING_AACP
+            sessionManagerJob = scope.launch {
+                runSessionWithReconnects(oldJob, transportFactory)
+            }
+        }
+        oldTransport?.close()
+    }
+
+    suspend fun sendVerifiedControl(
+        id: ControlId,
+        value: ByteArray,
+        preflight: (() -> ByteArray)? = null
+    ): CommandResult {
+        if (_connectionPhase.value != ConnectionPhase.READY || activeTransport?.isConnected != true) {
+            return CommandResult.TransportError("AACP session not ready (phase=${_connectionPhase.value})")
+        }
+        return commandQueue.sendVerified(id = id, value = value, preflight = preflight)
+    }
+
+    suspend fun setListeningMode(mode: ListeningMode): CommandResult {
+        val preflight: (() -> ByteArray)? = when (mode) {
+            ListeningMode.OFF -> {
+                { AacpPacketCodec.encodeControlCommand(ControlId.ALLOW_OFF_OPTION, true) }
+            }
+            ListeningMode.ADAPTIVE -> {
+                { AacpPacketCodec.encodeSourceFeatureCapabilities() }
+            }
+            ListeningMode.ANC, ListeningMode.TRANSPARENCY -> null
+        }
+        return sendVerifiedControl(
+            id = ControlId.LISTENING_MODE,
+            value = byteArrayOf(mode.wireByte),
+            preflight = preflight
+        )
+    }
+
+    suspend fun sendFireAndForget(raw: ByteArray): Boolean {
+        if (_connectionPhase.value != ConnectionPhase.READY) return false
+        return writeToActiveTransport(raw)
+    }
+
+    fun disconnect() {
+        val transportToClose: AacpTransport?
+        val jobToCancel: Job?
+        synchronized(stateLock) {
+            explicitDisconnect = true
+            transportToClose = activeTransport
+            activeTransport = null
+            jobToCancel = sessionManagerJob
+            sessionManagerJob = null
+            _connectionPhase.value = ConnectionPhase.DISCONNECTED
+        }
+        transportToClose?.close()
+        jobToCancel?.cancel()
+        commandQueue.cancelAll("Disconnected")
+    }
+
+    private suspend fun runSessionWithReconnects(
+        previousJob: Job?,
+        transportFactory: () -> AacpTransport
+    ) {
+        val myJob = currentCoroutineContext()[Job]
+        var retryIndex = 0
+        try {
+            previousJob?.cancelAndJoin()
+            while (currentCoroutineContext().isActive && !explicitDisconnect) {
+                _connectionPhase.value = ConnectionPhase.CONNECTING_AACP
+                val transport = try {
+                    transportFactory()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+
+                val outcome = if (transport != null) {
+                    runSingleSession(transport)
+                } else {
+                    SessionOutcome(reachedReadyDurationMs = 0L)
+                }
+
+                if (explicitDisconnect || !currentCoroutineContext().isActive) {
+                    break
+                }
+
+                if (outcome.reachedReadyDurationMs >= READY_RESET_THRESHOLD_MS) {
+                    retryIndex = 0
+                }
+
+                if (retryIndex >= reconnectDelaysMs.size) {
+                    break
+                }
+
+                _connectionPhase.value = ConnectionPhase.RECONNECTING
+                val backoffMs = reconnectDelaysMs[retryIndex]
+                retryIndex++
+                delay(backoffMs)
+            }
+        } finally {
+            withContext(NonCancellable) {
+                synchronized(stateLock) {
+                    if (sessionManagerJob === myJob) {
+                        sessionManagerJob = null
+                        _connectionPhase.value = ConnectionPhase.DISCONNECTED
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun runSingleSession(transport: AacpTransport): SessionOutcome {
+        val framer = AacpFramer()
+        val framerMutex = Mutex()
+        val firstHardwareEvent = CompletableDeferred<Unit>()
+        var readyAtMs: Long? = null
+        var sessionSupervisor: CompletableJob? = null
+        var flushJob: Job? = null
+
+        synchronized(stateLock) {
+            if (explicitDisconnect) {
+                runCatching { transport.close() }
+                return SessionOutcome(0L)
+            }
+            activeTransport = transport
+            primaryIsLeft = true
+        }
+
+        try {
+            transport.connect()
+            if (explicitDisconnect || !currentCoroutineContext().isActive) {
+                return SessionOutcome(0L)
+            }
+
+            _connectionPhase.value = ConnectionPhase.HANDSHAKING
+
+            val supervisor = SupervisorJob(currentCoroutineContext()[Job])
+            sessionSupervisor = supervisor
+            val sessionScope = CoroutineScope(currentCoroutineContext() + supervisor)
+
+            val readerJob = sessionScope.launch {
+                runReaderLoop(
+                    transport = transport,
+                    framer = framer,
+                    framerMutex = framerMutex,
+                    onScheduleFlush = {
+                        flushJob?.cancel()
+                        flushJob = sessionScope.launch {
+                            try {
+                                delay(variableFlushDelayMs)
+                                val flushed = framerMutex.withLock {
+                                    framer.flushPending()
+                                }
+                                for (frame in flushed) {
+                                    handleInboundFrame(
+                                        frame = frame,
+                                        firstHardwareEvent = firstHardwareEvent,
+                                        onReady = {
+                                            if (readyAtMs == null) readyAtMs = clockElapsedMs()
+                                        }
+                                    )
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                // Ignore flush failure after cancellation/close.
+                            }
+                        }
+                    },
+                    onCancelFlush = {
+                        flushJob?.cancel()
+                        flushJob = null
+                    },
+                    onFrame = { frame ->
+                        handleInboundFrame(
+                            frame = frame,
+                            firstHardwareEvent = firstHardwareEvent,
+                            onReady = {
+                                if (readyAtMs == null) readyAtMs = clockElapsedMs()
+                            }
+                        )
+                    }
+                )
+            }
+
+            val handshakeJob = sessionScope.launch {
+                runHandshakeSequence(
+                    transport = transport,
+                    firstHardwareEvent = firstHardwareEvent
+                )
+            }
+
+            readerJob.join()
+            handshakeJob.cancel()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Connect or I/O error; fall through to cleanup and reconnect backoff.
+        } finally {
+            withContext(NonCancellable) {
+                flushJob?.cancel()
+                synchronized(stateLock) {
+                    if (activeTransport === transport) {
+                        activeTransport = null
+                    }
+                }
+                runCatching { transport.close() }
+                sessionSupervisor?.let { supervisor ->
+                    supervisor.cancel()
+                    supervisor.children.forEach { child -> child.join() }
+                }
+                commandQueue.cancelAll("AACP session closed")
+            }
+        }
+
+        val readyDuration = readyAtMs?.let { (clockElapsedMs() - it).coerceAtLeast(0L) } ?: 0L
+        return SessionOutcome(readyDuration)
+    }
+
+    private suspend fun runHandshakeSequence(
+        transport: AacpTransport,
+        firstHardwareEvent: CompletableDeferred<Unit>
+    ) {
+        try {
+            if (!sendHandshakeBatch(transport, HANDSHAKE_PRIMARY)) {
+                runCatching { transport.close() }
+                return
+            }
+            if (firstHardwareEvent.isCompleted) return
+
+            val primaryAcked = withTimeoutOrNull(handshakeTimeoutMs) {
+                firstHardwareEvent.await()
+                true
+            } ?: false
+            if (primaryAcked || !currentCoroutineContext().isActive) return
+
+            if (!sendHandshakeBatch(transport, HANDSHAKE_FALLBACK)) {
+                runCatching { transport.close() }
+                return
+            }
+            if (firstHardwareEvent.isCompleted) return
+
+            val fallbackAcked = withTimeoutOrNull(handshakeTimeoutMs) {
+                firstHardwareEvent.await()
+                true
+            } ?: false
+            if (!fallbackAcked && currentCoroutineContext().isActive) {
+                runCatching { transport.close() }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            runCatching { transport.close() }
+        }
+    }
+
+    private suspend fun sendHandshakeBatch(transport: AacpTransport, variant: Byte): Boolean {
+        val batch = listOf(
+            AacpPacketCodec.encodeHandshake(variant),
+            AacpPacketCodec.encodeSourceFeatureCapabilities(),
+            AacpPacketCodec.encodeRequestNotifications(),
+            AacpPacketCodec.encodeCountryCode(),
+            AacpPacketCodec.encodeMagicKeysRequest()
+        )
+        for (packet in batch) {
+            if (!writePacketInternal(transport, packet)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * Reads L2CAP chunks into [AacpFramer].
+     *
+     * Variable-length opcodes (e.g. `INFORMATION 0x1D`, `BUD_ROLE 0x08`) lack an up-front length
+     * header in [AacpFramer], so `feed()` buffers them until a subsequent header arrives. To avoid
+     * dropping a lone variable packet while still reassembling split multi-chunk `INFORMATION`
+     * packets, we:
+     * 1. Flush immediately only once an accumulated `0x1D` frame holds all 11 NUL-delimited fields.
+     * 2. Otherwise schedule a short [variableFlushDelayMs] idle flush that is cancelled immediately
+     *    if the next socket chunk arrives in time.
+     */
+    private suspend fun runReaderLoop(
+        transport: AacpTransport,
+        framer: AacpFramer,
+        framerMutex: Mutex,
+        onScheduleFlush: () -> Unit,
+        onCancelFlush: () -> Unit,
+        onFrame: suspend (ByteArray) -> Unit
+    ) {
+        val readBuffer = ByteArray(READ_BUFFER_SIZE)
+        var infoProbe = ByteArray(0)
+        try {
+            while (currentCoroutineContext().isActive) {
+                val bytesRead = transport.read(readBuffer)
+                if (bytesRead < 0) {
+                    val tailFrames = framerMutex.withLock { framer.flushPending() }
+                    for (frame in tailFrames) {
+                        onFrame(frame)
+                    }
+                    break
+                }
+                if (bytesRead == 0) continue
+
+                onCancelFlush()
+                val chunk = readBuffer.copyOfRange(0, bytesRead)
+                var hasPendingVariableCandidate = false
+                val frames = framerMutex.withLock {
+                    val emitted = framer.feed(chunk)
+                    if (emitted.isNotEmpty()) {
+                        infoProbe = ByteArray(0)
+                        if (chunk.size > emitted.sumOf { it.size }) {
+                            hasPendingVariableCandidate = true
+                        }
+                        emitted
+                    } else {
+                        infoProbe = appendBoundedProbe(infoProbe, chunk)
+                        if (isCompleteInformationFrame(infoProbe)) {
+                            infoProbe = ByteArray(0)
+                            framer.flushPending()
+                        } else {
+                            hasPendingVariableCandidate = true
+                            emptyList()
+                        }
+                    }
+                }
+
+                if (frames.isNotEmpty()) {
+                    for (frame in frames) {
+                        onFrame(frame)
+                    }
+                } else if (hasPendingVariableCandidate) {
+                    onScheduleFlush()
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            // Normal socket close / link drop path.
+        } finally {
+            onCancelFlush()
+        }
+    }
+
+    private suspend fun handleInboundFrame(
+        frame: ByteArray,
+        firstHardwareEvent: CompletableDeferred<Unit>,
+        onReady: () -> Unit
+    ) {
+        logPacket(PacketDirection.RX, frame)
+        val event = AacpPacketCodec.decode(
+            raw = frame,
+            primaryIsLeft = primaryIsLeft,
+            nowElapsedMs = clockElapsedMs()
+        )
+        when (event) {
+            is AacpEvent.BudRole -> {
+                primaryIsLeft = event.primaryIsLeft
+            }
+            is AacpEvent.ControlCommandReceived -> {
+                _confirmedControls.update { current ->
+                    LinkedHashMap(current).apply {
+                        put(event.command.id, event.command.value.copyOf())
+                    }
+                }
+                commandQueue.onControlEcho(event.command)
+            }
+            else -> Unit
+        }
+
+        if (event !is AacpEvent.Unknown) {
+            if (_connectionPhase.compareAndSet(ConnectionPhase.HANDSHAKING, ConnectionPhase.READY)) {
+                onReady()
+            }
+            firstHardwareEvent.complete(Unit)
+        }
+
+        _events.emit(event)
+    }
+
+    private suspend fun writeToActiveTransport(packet: ByteArray): Boolean {
+        val transport = activeTransport ?: return false
+        if (!transport.isConnected) return false
+        return writePacketInternal(transport, packet)
+    }
+
+    private suspend fun writePacketInternal(transport: AacpTransport, packet: ByteArray): Boolean {
+        return try {
+            transport.write(packet)
+            logPacket(PacketDirection.TX, packet)
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    private fun logPacket(direction: PacketDirection, packet: ByteArray) {
+        packetBuffer.append(
+            PacketLogEntry(
+                timestampElapsedMs = clockElapsedMs(),
+                direction = direction,
+                opcodeHex = extractOpcodeHex(packet),
+                rawHex = packet.toHexString()
+            )
+        )
+        _diagnostics.value = packetBuffer.snapshot()
+    }
+
+    private fun appendBoundedProbe(existing: ByteArray, chunk: ByteArray): ByteArray {
+        val combined = existing + chunk
+        return if (combined.size <= MAX_INFO_PROBE_BYTES) {
+            combined
+        } else {
+            ByteArray(0)
+        }
+    }
+
+    private fun isCompleteInformationFrame(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        var headerIndex = -1
+        for (i in 0..(bytes.size - AacpOpcodes.MIN_PACKET_SIZE)) {
+            if (AacpOpcodes.isMessageHeader(bytes, i) && bytes[i + 4] == AacpOpcodes.INFORMATION) {
+                headerIndex = i
+                break
+            }
+        }
+        if (headerIndex < 0) return false
+        if (bytes.last() != 0x00.toByte()) return false
+
+        var nulCount = 0
+        for (i in (headerIndex + 8) until bytes.size) {
+            if (bytes[i] == 0x00.toByte()) {
+                nulCount++
+            }
+        }
+        return nulCount >= INFORMATION_FIELD_COUNT
+    }
+
+    companion object {
+        const val DEFAULT_HANDSHAKE_TIMEOUT_MS: Long = 1_200L
+        const val DEFAULT_ACK_TIMEOUT_MS: Long = 800L
+        const val DEFAULT_MAX_COMMAND_RETRIES: Int = 2
+        const val DEFAULT_VARIABLE_FLUSH_DELAY_MS: Long = 35L
+        val DEFAULT_RECONNECT_DELAYS_MS: List<Long> = listOf(500L, 1_000L, 2_000L)
+
+        private const val HANDSHAKE_PRIMARY: Byte = 0x03
+        private const val HANDSHAKE_FALLBACK: Byte = 0x02
+        private const val EVENTS_BUFFER_CAPACITY: Int = 64
+        private const val READ_BUFFER_SIZE: Int = 4096
+        private const val MAX_INFO_PROBE_BYTES: Int = 4096
+        private const val INFORMATION_FIELD_COUNT: Int = 11
+        private const val READY_RESET_THRESHOLD_MS: Long = 10_000L
+
+        private fun defaultElapsedRealtimeMs(): Long = try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+    }
+}

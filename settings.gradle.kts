@@ -23,3 +23,5 @@ dependencyResolutionManagement {
 rootProject.name = "Apods"
 
 include(":protocol")
+include(":hiddenapi")
+include(":engine")
