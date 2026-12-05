@@ -27,6 +27,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
 import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.time.Duration
 import kotlin.coroutines.resume
 
 enum class ProfileDriverTier {
@@ -267,50 +270,19 @@ class AndroidProfileConnectionDriver(
                 ?: return false
 
             val attributionSource = buildShizukuAttributionSource()
-            invokeProfileServiceMethod(shizukuService, aidlInterface, methodName, device, attributionSource)
+            ShizukuProfileInvoker.invokeConnectOrDisconnect(
+                service = shizukuService,
+                aidlInterface = aidlInterface,
+                connect = methodName == "connect",
+                device = device,
+                deviceType = BluetoothDevice::class.java,
+                primaryAttributionSource = attributionSource,
+                attributionType = AttributionSource::class.java,
+                fallbackAttributionSource = context.attributionSource
+            )
         } catch (_: Throwable) {
             false
         }
-    }
-
-    private fun invokeProfileServiceMethod(
-        service: Any,
-        aidlInterface: Class<*>,
-        methodName: String,
-        device: BluetoothDevice,
-        shizukuAttributionSource: AttributionSource
-    ): Boolean {
-        val methods = aidlInterface.methods.filter { it.name == methodName }
-        for (method in methods) {
-            val params = method.parameterTypes
-            val args: Array<Any> = when {
-                params.size == 2 &&
-                    params[0] == BluetoothDevice::class.java &&
-                    params[1] == AttributionSource::class.java -> {
-                    arrayOf(device, shizukuAttributionSource)
-                }
-                params.size == 1 && params[0] == BluetoothDevice::class.java -> {
-                    arrayOf(device)
-                }
-                else -> continue
-            }
-
-            try {
-                val result = method.invoke(service, *args)
-                return result as? Boolean ?: false
-            } catch (ite: InvocationTargetException) {
-                if (ite.targetException is SecurityException && params.size == 2) {
-                    // Retry once with app AttributionSource if OEM binder validates app attribution.
-                    val retry = runCatching {
-                        method.invoke(service, device, context.attributionSource) as? Boolean
-                    }.getOrNull()
-                    if (retry == true) return true
-                }
-            } catch (_: Throwable) {
-                // Try next overloaded method signature if available.
-            }
-        }
-        return false
     }
 
     private fun buildShizukuAttributionSource(): AttributionSource {
@@ -368,5 +340,185 @@ class AndroidProfileConnectionDriver(
 
     private companion object {
         const val PROXY_BIND_TIMEOUT_MS: Long = 1_500L
+    }
+}
+
+/**
+ * Reflective AIDL dispatcher supporting Android 13-17 Bluetooth Mainline 3-arg
+ * `(BluetoothDevice, AttributionSource, SynchronousResultReceiver)` signatures as well as
+ * 2-arg `(BluetoothDevice, AttributionSource)` and legacy 1-arg `(BluetoothDevice)` signatures.
+ */
+internal object ShizukuProfileInvoker {
+    private const val RESULT_TIMEOUT_MS: Long = 5_000L
+
+    fun invokeConnectOrDisconnect(
+        service: Any,
+        aidlInterface: Class<*>,
+        connect: Boolean,
+        device: Any,
+        deviceType: Class<*>,
+        primaryAttributionSource: Any,
+        attributionType: Class<*>,
+        fallbackAttributionSource: Any? = null
+    ): Boolean {
+        val preferredNames = if (connect) {
+            listOf("connectWithAttribution", "connect")
+        } else {
+            listOf("disconnectWithAttribution", "disconnect")
+        }
+
+        val candidates = preferredNames.flatMap { targetName ->
+            aidlInterface.methods
+                .filter { it.name == targetName }
+                .sortedByDescending { it.parameterTypes.size }
+        }
+
+        for (method in candidates) {
+            val params = method.parameterTypes
+            when {
+                params.size == 3 &&
+                    params[0] == deviceType &&
+                    params[1] == attributionType &&
+                    isSynchronousResultReceiverType(params[2]) -> {
+                    val outcome = invokeWithResultReceiver(
+                        service = service,
+                        method = method,
+                        device = device,
+                        receiverClass = params[2],
+                        primaryAttributionSource = primaryAttributionSource,
+                        fallbackAttributionSource = fallbackAttributionSource
+                    )
+                    if (outcome != null) return outcome
+                }
+                params.size == 2 &&
+                    params[0] == deviceType &&
+                    params[1] == attributionType -> {
+                    val outcome = invokeDirectBooleanWithAttribution(
+                        service = service,
+                        method = method,
+                        device = device,
+                        primaryAttributionSource = primaryAttributionSource,
+                        fallbackAttributionSource = fallbackAttributionSource
+                    )
+                    if (outcome != null) return outcome
+                }
+                params.size == 1 && params[0] == deviceType -> {
+                    val outcome = runCatching {
+                        method.invoke(service, device) as? Boolean
+                    }.getOrNull()
+                    if (outcome != null) return outcome
+                }
+            }
+        }
+        return false
+    }
+
+    private fun invokeWithResultReceiver(
+        service: Any,
+        method: Method,
+        device: Any,
+        receiverClass: Class<*>,
+        primaryAttributionSource: Any,
+        fallbackAttributionSource: Any?
+    ): Boolean? {
+        return try {
+            val receiver = instantiateResultReceiver(receiverClass) ?: return null
+            method.invoke(service, device, primaryAttributionSource, receiver)
+            awaitBooleanResult(receiver)
+        } catch (ite: InvocationTargetException) {
+            if (ite.targetException is SecurityException &&
+                fallbackAttributionSource != null &&
+                fallbackAttributionSource !== primaryAttributionSource
+            ) {
+                runCatching {
+                    val retryReceiver = instantiateResultReceiver(receiverClass) ?: return@runCatching null
+                    method.invoke(service, device, fallbackAttributionSource, retryReceiver)
+                    awaitBooleanResult(retryReceiver)
+                }.getOrNull()
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun invokeDirectBooleanWithAttribution(
+        service: Any,
+        method: Method,
+        device: Any,
+        primaryAttributionSource: Any,
+        fallbackAttributionSource: Any?
+    ): Boolean? {
+        return try {
+            method.invoke(service, device, primaryAttributionSource) as? Boolean
+        } catch (ite: InvocationTargetException) {
+            if (ite.targetException is SecurityException &&
+                fallbackAttributionSource != null &&
+                fallbackAttributionSource !== primaryAttributionSource
+            ) {
+                runCatching {
+                    method.invoke(service, device, fallbackAttributionSource) as? Boolean
+                }.getOrNull()
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun isSynchronousResultReceiverType(cls: Class<*>): Boolean =
+        cls.simpleName == "SynchronousResultReceiver" ||
+            cls.name.endsWith("SynchronousResultReceiver") ||
+            cls.methods.any { it.name == "awaitResultNoInterrupt" || it.name == "awaitResult" }
+
+    private fun instantiateResultReceiver(receiverClass: Class<*>): Any? {
+        runCatching {
+            val getMethod = receiverClass.getMethod("get")
+            if (Modifier.isStatic(getMethod.modifiers)) {
+                return getMethod.invoke(null)
+            }
+        }
+        return runCatching {
+            val ctor = receiverClass.getDeclaredConstructor()
+            ctor.isAccessible = true
+            ctor.newInstance()
+        }.getOrNull()
+    }
+
+    private fun awaitBooleanResult(receiver: Any): Boolean? {
+        val receiverClass = receiver.javaClass
+        val resultObj = runCatching {
+            val awaitDuration = receiverClass.getMethod("awaitResultNoInterrupt", Duration::class.java)
+            awaitDuration.isAccessible = true
+            awaitDuration.invoke(receiver, Duration.ofMillis(RESULT_TIMEOUT_MS))
+        }.recoverCatching { throwable ->
+            if (throwable is InvocationTargetException) throw throwable
+            val awaitDuration = receiverClass.getMethod("awaitResult", Duration::class.java)
+            awaitDuration.isAccessible = true
+            awaitDuration.invoke(receiver, Duration.ofMillis(RESULT_TIMEOUT_MS))
+        }.recoverCatching { throwable ->
+            if (throwable is InvocationTargetException) throw throwable
+            val awaitLong = receiverClass.getMethod("awaitResultNoInterrupt", Long::class.javaPrimitiveType)
+            awaitLong.isAccessible = true
+            awaitLong.invoke(receiver, RESULT_TIMEOUT_MS)
+        }.getOrElse { throwable ->
+            if (throwable is InvocationTargetException) throw throwable
+            receiver
+        } ?: return null
+
+        if (resultObj is Boolean) return resultObj
+
+        return runCatching {
+            val getValueWithDefault = resultObj.javaClass.getMethod("getValue", Any::class.java)
+            getValueWithDefault.isAccessible = true
+            getValueWithDefault.invoke(resultObj, false) as? Boolean
+        }.recoverCatching { throwable ->
+            if (throwable is InvocationTargetException) throw throwable
+            val getValueNoArg = resultObj.javaClass.getMethod("getValue")
+            getValueNoArg.isAccessible = true
+            getValueNoArg.invoke(resultObj) as? Boolean
+        }.getOrThrow()
     }
 }

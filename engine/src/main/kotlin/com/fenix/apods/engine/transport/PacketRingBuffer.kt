@@ -30,25 +30,17 @@ class PacketRingBuffer(
 
     fun append(entry: PacketLogEntry) {
         synchronized(lock) {
-            if (count < capacity) {
-                val tail = (head + count) % capacity
-                ring[tail] = entry
-                count++
-            } else {
-                ring[head] = entry
-                head = (head + 1) % capacity
-            }
+            appendLocked(entry)
         }
     }
 
     fun snapshot(): List<PacketLogEntry> = synchronized(lock) {
-        if (count == 0) return@synchronized emptyList()
-        val out = ArrayList<PacketLogEntry>(count)
-        for (i in 0 until count) {
-            val item = ring[(head + i) % capacity]
-            if (item != null) out.add(item)
-        }
-        out
+        snapshotLocked()
+    }
+
+    fun appendAndSnapshot(entry: PacketLogEntry): List<PacketLogEntry> = synchronized(lock) {
+        appendLocked(entry)
+        snapshotLocked()
     }
 
     fun clear() {
@@ -57,6 +49,27 @@ class PacketRingBuffer(
             head = 0
             count = 0
         }
+    }
+
+    private fun appendLocked(entry: PacketLogEntry) {
+        if (count < capacity) {
+            val tail = (head + count) % capacity
+            ring[tail] = entry
+            count++
+        } else {
+            ring[head] = entry
+            head = (head + 1) % capacity
+        }
+    }
+
+    private fun snapshotLocked(): List<PacketLogEntry> {
+        if (count == 0) return emptyList()
+        val out = ArrayList<PacketLogEntry>(count)
+        for (i in 0 until count) {
+            val item = ring[(head + i) % capacity]
+            if (item != null) out.add(item)
+        }
+        return out
     }
 
     companion object {

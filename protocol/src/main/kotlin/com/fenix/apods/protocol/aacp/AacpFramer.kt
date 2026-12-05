@@ -74,6 +74,9 @@ class AacpFramer(
         }
     }
 
+    /** Returns `true` when un-emitted partial or variable-length bytes remain buffered. */
+    fun hasPendingBytes(): Boolean = len > 0
+
     /** Clears all buffered partial bytes. */
     fun reset() {
         len = 0

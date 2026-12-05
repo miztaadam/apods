@@ -61,6 +61,7 @@ class ConnectionStateMachine(
     private val variableFlushDelayMs: Long = DEFAULT_VARIABLE_FLUSH_DELAY_MS
 ) {
     private val stateLock = Any()
+    private val diagnosticsLock = Any()
 
     private val _connectionPhase = MutableStateFlow(ConnectionPhase.DISCONNECTED)
     val connectionPhase: StateFlow<ConnectionPhase> = _connectionPhase.asStateFlow()
@@ -188,7 +189,9 @@ class ConnectionStateMachine(
         try {
             previousJob?.cancelAndJoin()
             while (currentCoroutineContext().isActive && !explicitDisconnect) {
-                _connectionPhase.value = ConnectionPhase.CONNECTING_AACP
+                if (!transitionSessionPhase(myJob, ConnectionPhase.CONNECTING_AACP)) {
+                    break
+                }
                 val transport = try {
                     transportFactory()
                 } catch (ce: CancellationException) {
@@ -198,7 +201,7 @@ class ConnectionStateMachine(
                 }
 
                 val outcome = if (transport != null) {
-                    runSingleSession(transport)
+                    runSingleSession(transport, myJob)
                 } else {
                     SessionOutcome(reachedReadyDurationMs = 0L)
                 }
@@ -215,7 +218,9 @@ class ConnectionStateMachine(
                     break
                 }
 
-                _connectionPhase.value = ConnectionPhase.RECONNECTING
+                if (!transitionSessionPhase(myJob, ConnectionPhase.RECONNECTING)) {
+                    break
+                }
                 val backoffMs = reconnectDelaysMs[retryIndex]
                 retryIndex++
                 delay(backoffMs)
@@ -232,16 +237,20 @@ class ConnectionStateMachine(
         }
     }
 
-    private suspend fun runSingleSession(transport: AacpTransport): SessionOutcome {
+    private suspend fun runSingleSession(
+        transport: AacpTransport,
+        ownerJob: Job?
+    ): SessionOutcome {
         val framer = AacpFramer()
         val framerMutex = Mutex()
+        val inboundFrameMutex = Mutex()
         val firstHardwareEvent = CompletableDeferred<Unit>()
         var readyAtMs: Long? = null
         var sessionSupervisor: CompletableJob? = null
         var flushJob: Job? = null
 
         synchronized(stateLock) {
-            if (explicitDisconnect) {
+            if (explicitDisconnect || ownerJob == null || sessionManagerJob !== ownerJob) {
                 runCatching { transport.close() }
                 return SessionOutcome(0L)
             }
@@ -255,7 +264,9 @@ class ConnectionStateMachine(
                 return SessionOutcome(0L)
             }
 
-            _connectionPhase.value = ConnectionPhase.HANDSHAKING
+            if (!transitionSessionPhase(ownerJob, ConnectionPhase.HANDSHAKING)) {
+                return SessionOutcome(0L)
+            }
 
             val supervisor = SupervisorJob(currentCoroutineContext()[Job])
             sessionSupervisor = supervisor
@@ -271,17 +282,20 @@ class ConnectionStateMachine(
                         flushJob = sessionScope.launch {
                             try {
                                 delay(variableFlushDelayMs)
-                                val flushed = framerMutex.withLock {
-                                    framer.flushPending()
-                                }
-                                for (frame in flushed) {
-                                    handleInboundFrame(
-                                        frame = frame,
-                                        firstHardwareEvent = firstHardwareEvent,
-                                        onReady = {
-                                            if (readyAtMs == null) readyAtMs = clockElapsedMs()
-                                        }
-                                    )
+                                inboundFrameMutex.withLock {
+                                    val flushed = framerMutex.withLock {
+                                        framer.flushPending()
+                                    }
+                                    for (frame in flushed) {
+                                        handleInboundFrame(
+                                            frame = frame,
+                                            ownerJob = ownerJob,
+                                            firstHardwareEvent = firstHardwareEvent,
+                                            onReady = {
+                                                if (readyAtMs == null) readyAtMs = clockElapsedMs()
+                                            }
+                                        )
+                                    }
                                 }
                             } catch (ce: CancellationException) {
                                 throw ce
@@ -291,17 +305,21 @@ class ConnectionStateMachine(
                         }
                     },
                     onCancelFlush = {
-                        flushJob?.cancel()
+                        val pending = flushJob
                         flushJob = null
+                        pending?.cancelAndJoin()
                     },
                     onFrame = { frame ->
-                        handleInboundFrame(
-                            frame = frame,
-                            firstHardwareEvent = firstHardwareEvent,
-                            onReady = {
-                                if (readyAtMs == null) readyAtMs = clockElapsedMs()
-                            }
-                        )
+                        inboundFrameMutex.withLock {
+                            handleInboundFrame(
+                                frame = frame,
+                                ownerJob = ownerJob,
+                                firstHardwareEvent = firstHardwareEvent,
+                                onReady = {
+                                    if (readyAtMs == null) readyAtMs = clockElapsedMs()
+                                }
+                            )
+                        }
                     }
                 )
             }
@@ -409,7 +427,7 @@ class ConnectionStateMachine(
         framer: AacpFramer,
         framerMutex: Mutex,
         onScheduleFlush: () -> Unit,
-        onCancelFlush: () -> Unit,
+        onCancelFlush: suspend () -> Unit,
         onFrame: suspend (ByteArray) -> Unit
     ) {
         val readBuffer = ByteArray(READ_BUFFER_SIZE)
@@ -418,6 +436,7 @@ class ConnectionStateMachine(
             while (currentCoroutineContext().isActive) {
                 val bytesRead = transport.read(readBuffer)
                 if (bytesRead < 0) {
+                    onCancelFlush()
                     val tailFrames = framerMutex.withLock { framer.flushPending() }
                     for (frame in tailFrames) {
                         onFrame(frame)
@@ -428,32 +447,31 @@ class ConnectionStateMachine(
 
                 onCancelFlush()
                 val chunk = readBuffer.copyOfRange(0, bytesRead)
-                var hasPendingVariableCandidate = false
+                var hasPendingTail = false
                 val frames = framerMutex.withLock {
                     val emitted = framer.feed(chunk)
                     if (emitted.isNotEmpty()) {
                         infoProbe = ByteArray(0)
-                        if (chunk.size > emitted.sumOf { it.size }) {
-                            hasPendingVariableCandidate = true
-                        }
+                        hasPendingTail = framer.hasPendingBytes()
                         emitted
                     } else {
                         infoProbe = appendBoundedProbe(infoProbe, chunk)
                         if (isCompleteInformationFrame(infoProbe)) {
                             infoProbe = ByteArray(0)
-                            framer.flushPending()
+                            val flushed = framer.flushPending()
+                            hasPendingTail = framer.hasPendingBytes()
+                            flushed
                         } else {
-                            hasPendingVariableCandidate = true
+                            hasPendingTail = framer.hasPendingBytes()
                             emptyList()
                         }
                     }
                 }
 
-                if (frames.isNotEmpty()) {
-                    for (frame in frames) {
-                        onFrame(frame)
-                    }
-                } else if (hasPendingVariableCandidate) {
+                for (frame in frames) {
+                    onFrame(frame)
+                }
+                if (hasPendingTail) {
                     onScheduleFlush()
                 }
             }
@@ -462,12 +480,15 @@ class ConnectionStateMachine(
         } catch (_: IOException) {
             // Normal socket close / link drop path.
         } finally {
-            onCancelFlush()
+            withContext(NonCancellable) {
+                onCancelFlush()
+            }
         }
     }
 
     private suspend fun handleInboundFrame(
         frame: ByteArray,
+        ownerJob: Job?,
         firstHardwareEvent: CompletableDeferred<Unit>,
         onReady: () -> Unit
     ) {
@@ -493,7 +514,7 @@ class ConnectionStateMachine(
         }
 
         if (event !is AacpEvent.Unknown) {
-            if (_connectionPhase.compareAndSet(ConnectionPhase.HANDSHAKING, ConnectionPhase.READY)) {
+            if (transitionHandshakingToReady(ownerJob)) {
                 onReady()
             }
             firstHardwareEvent.complete(Unit)
@@ -501,6 +522,28 @@ class ConnectionStateMachine(
 
         _events.emit(event)
     }
+
+    private fun transitionSessionPhase(ownerJob: Job?, target: ConnectionPhase): Boolean =
+        synchronized(stateLock) {
+            if (explicitDisconnect || ownerJob == null || sessionManagerJob !== ownerJob) {
+                false
+            } else {
+                _connectionPhase.value = target
+                true
+            }
+        }
+
+    private fun transitionHandshakingToReady(ownerJob: Job?): Boolean =
+        synchronized(stateLock) {
+            if (explicitDisconnect || ownerJob == null || sessionManagerJob !== ownerJob) {
+                false
+            } else if (_connectionPhase.value == ConnectionPhase.HANDSHAKING) {
+                _connectionPhase.value = ConnectionPhase.READY
+                true
+            } else {
+                false
+            }
+        }
 
     private suspend fun writeToActiveTransport(packet: ByteArray): Boolean {
         val transport = activeTransport ?: return false
@@ -521,15 +564,15 @@ class ConnectionStateMachine(
     }
 
     private fun logPacket(direction: PacketDirection, packet: ByteArray) {
-        packetBuffer.append(
-            PacketLogEntry(
-                timestampElapsedMs = clockElapsedMs(),
-                direction = direction,
-                opcodeHex = extractOpcodeHex(packet),
-                rawHex = packet.toHexString()
-            )
+        val entry = PacketLogEntry(
+            timestampElapsedMs = clockElapsedMs(),
+            direction = direction,
+            opcodeHex = extractOpcodeHex(packet),
+            rawHex = packet.toHexString()
         )
-        _diagnostics.value = packetBuffer.snapshot()
+        synchronized(diagnosticsLock) {
+            _diagnostics.value = packetBuffer.appendAndSnapshot(entry)
+        }
     }
 
     private fun appendBoundedProbe(existing: ByteArray, chunk: ByteArray): ByteArray {

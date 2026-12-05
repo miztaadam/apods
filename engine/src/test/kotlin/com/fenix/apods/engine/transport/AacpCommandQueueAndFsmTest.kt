@@ -14,6 +14,7 @@ import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -26,6 +27,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AacpCommandQueueAndFsmTest {
@@ -504,8 +508,16 @@ class AacpCommandQueueAndFsmTest {
         val battery = hex("040004000400010401640201")
         val budRoleRightPrimary = hex("0400040008000201")
         createdTransports[0].emitRead(battery + budRoleRightPrimary)
-        advanceTimeBy(50L)
         runCurrent()
+        // BatteryInfo emits immediately; BudRole waits for the 35ms variable-tail flush timer.
+        assertEquals(1, events.size)
+        assertTrue(events[0] is AacpEvent.BatteryInfo)
+
+        advanceTimeBy(35L)
+        runCurrent()
+        // BudRole must arrive strictly from the 35ms flush alone BEFORE any subsequent packet is sent.
+        assertEquals(2, events.size)
+        assertEquals(AacpEvent.BudRole(primaryIsLeft = false), events[1])
 
         // EarDetection after BudRole(primaryIsLeft=false): primary=IN_EAR(0x00), secondary=OUT_OF_EAR(0x01)
         // means right=IN_EAR, left=OUT_OF_EAR.
@@ -528,8 +540,145 @@ class AacpCommandQueueAndFsmTest {
         assertEquals(ConnectionPhase.DISCONNECTED, fsm.connectionPhase.value)
     }
 
+    @Test
+    fun testSplitFixedFrameWithTrailingVariableFrameFlushesTailEvenWhenChunkSmallerThanEmitted() = runTest {
+        val transport = FakeAacpTransport()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val events = Collections.synchronizedList(mutableListOf<AacpEvent>())
+        val collectJob = launch {
+            fsm.events.take(2).toList(events)
+        }
+
+        fsm.startSession { transport }
+        runCurrent()
+
+        val battery = hex("040004000400010401640201") // 12 bytes
+        val budRole = hex("0400040008000201") // 8 bytes
+
+        // Chunk 1: first 10 bytes of BatteryInfo.
+        transport.emitRead(battery.copyOfRange(0, 10))
+        runCurrent()
+        assertEquals(0, events.size)
+
+        // Chunk 2: remaining 2 bytes of BatteryInfo + 8-byte BudRole (chunk2.size = 10 <= emitted 12!).
+        val chunk2 = battery.copyOfRange(10, 12) + budRole
+        assertEquals(10, chunk2.size)
+        transport.emitRead(chunk2)
+        runCurrent()
+
+        // BatteryInfo emits immediately; BudRole remains buffered in framer until 35ms flush.
+        assertEquals(1, events.size)
+        assertTrue(events[0] is AacpEvent.BatteryInfo)
+
+        advanceTimeBy(35L)
+        runCurrent()
+        collectJob.join()
+        assertEquals(2, events.size)
+        assertEquals(AacpEvent.BudRole(primaryIsLeft = false), events[1])
+
+        fsm.disconnect()
+        runCurrent()
+    }
+
+    @Test
+    fun testPacketRingBufferAppendAndSnapshotIsAtomicUnderConcurrency() {
+        val ring = PacketRingBuffer(capacity = 256)
+        val threads = 4
+        val perThread = 200
+        val executor = Executors.newFixedThreadPool(threads)
+        val latch = CountDownLatch(threads)
+        val failures = Collections.synchronizedList(mutableListOf<Throwable>())
+
+        for (t in 0 until threads) {
+            executor.submit {
+                try {
+                    for (i in 0 until perThread) {
+                        val seq = (t * 1000L) + i
+                        val entry = PacketLogEntry(
+                            timestampElapsedMs = seq,
+                            direction = PacketDirection.TX,
+                            opcodeHex = "0x09",
+                            rawHex = seq.toString()
+                        )
+                        val snap = ring.appendAndSnapshot(entry)
+                        assertTrue("Snapshot must contain just-appended entry", snap.contains(entry))
+                        assertTrue("Snapshot size must stay <= 256", snap.size <= 256)
+                    }
+                } catch (e: Throwable) {
+                    failures.add(e)
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        assertTrue(latch.await(10, TimeUnit.SECONDS))
+        executor.shutdownNow()
+        assertTrue("Unexpected concurrency errors: $failures", failures.isEmpty())
+        assertEquals(256, ring.snapshot().size)
+    }
+
+    @Test
+    fun testDisconnectRacingReconnectAndHandshakingTransitionsNeverLeavesStalePhase() = runTest {
+        // Race A: disconnect() invoked right as session closes on EOF before RECONNECTING transition.
+        val raceATransports = mutableListOf<FakeAacpTransport>()
+        val phasesA = mutableListOf<ConnectionPhase>()
+        lateinit var fsmA: ConnectionStateMachine
+        fsmA = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val collectA = launch(UnconfinedTestDispatcher(testScheduler)) {
+            fsmA.connectionPhase.toList(phasesA)
+        }
+        fsmA.startSession {
+            FakeAacpTransport(
+                onClose = { fsmA.disconnect() }
+            ).also { raceATransports.add(it) }
+        }
+        runCurrent()
+        raceATransports[0].emitRead(hex("040004000400010401640201"))
+        runCurrent()
+        assertEquals(ConnectionPhase.READY, fsmA.connectionPhase.value)
+
+        raceATransports[0].emitEof()
+        advanceUntilIdle()
+        collectA.cancel()
+        assertEquals(ConnectionPhase.DISCONNECTED, fsmA.connectionPhase.value)
+        assertFalse(phasesA.contains(ConnectionPhase.RECONNECTING))
+        assertEquals(1, raceATransports.size)
+
+        // Race B: disconnect() invoked inside connect() right before HANDSHAKING transition.
+        val raceBTransports = mutableListOf<FakeAacpTransport>()
+        val phasesB = mutableListOf<ConnectionPhase>()
+        lateinit var fsmB: ConnectionStateMachine
+        fsmB = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val collectB = launch(UnconfinedTestDispatcher(testScheduler)) {
+            fsmB.connectionPhase.toList(phasesB)
+        }
+        fsmB.startSession {
+            FakeAacpTransport(
+                onConnect = { fsmB.disconnect() }
+            ).also { raceBTransports.add(it) }
+        }
+        advanceUntilIdle()
+        collectB.cancel()
+        assertEquals(ConnectionPhase.DISCONNECTED, fsmB.connectionPhase.value)
+        assertFalse(phasesB.contains(ConnectionPhase.HANDSHAKING))
+        assertFalse(phasesB.contains(ConnectionPhase.RECONNECTING))
+        assertEquals(1, raceBTransports.size)
+        assertTrue(raceBTransports[0].closeCount >= 1)
+    }
+
     private class FakeAacpTransport(
-        private val connectException: IOException? = null
+        private val connectException: IOException? = null,
+        private val onConnect: (() -> Unit)? = null,
+        private val onClose: (() -> Unit)? = null
     ) : AacpTransport {
         private sealed interface ReadAction {
             data class Chunk(val bytes: ByteArray) : ReadAction
@@ -561,6 +710,7 @@ class AacpCommandQueueAndFsmTest {
         override suspend fun connect() {
             connectException?.let { throw it }
             isConnected = true
+            onConnect?.invoke()
         }
 
         override suspend fun read(buffer: ByteArray): Int {
@@ -590,6 +740,7 @@ class AacpCommandQueueAndFsmTest {
             isConnected = false
             closeCount++
             inbound.close(IOException("Transport closed"))
+            onClose?.invoke()
         }
     }
 

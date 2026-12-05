@@ -15,6 +15,7 @@ import com.fenix.apods.protocol.model.StemPressType
 import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -82,8 +83,11 @@ class AacpFramerAndCodecTest {
 
         // Also test flushing a lone variable-length INFORMATION packet with no trailing frame
         framer.reset()
+        assertFalse(framer.hasPendingBytes())
         assertTrue(framer.feed(infoPacket).isEmpty())
+        assertTrue(framer.hasPendingBytes())
         val flushed = framer.flushPending()
+        assertFalse(framer.hasPendingBytes())
         assertEquals(1, flushed.size)
         assertArrayEquals(infoPacket, flushed[0])
     }
