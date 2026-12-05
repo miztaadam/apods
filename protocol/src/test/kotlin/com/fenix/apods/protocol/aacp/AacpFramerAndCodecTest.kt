@@ -12,6 +12,7 @@ import com.fenix.apods.protocol.model.PodComponent
 import com.fenix.apods.protocol.model.PodSide
 import com.fenix.apods.protocol.model.StemPressEvent
 import com.fenix.apods.protocol.model.StemPressType
+import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -352,12 +353,12 @@ class AacpFramerAndCodecTest {
 
         val buddyPayload = byteArrayOf(0x0A, 0x0B, 0x0C, 0x0D)
         val buddyPacket = hex("040004001700010000000400") + buddyPayload
-        val buddyEvent = AacpPacketCodec.decode(buddyPacket) as AacpEvent.RawBuddyCommand
-        assertArrayEquals(buddyPayload, buddyEvent.payload)
+        val buddyEvent = AacpPacketCodec.decode(buddyPacket) as AacpEvent.RtBuddyReceived
+        assertEquals(RtBuddyEvent.Unknown(descriptor = 1u, rawPayload = buddyPayload), buddyEvent.event)
 
         val micPacket = hex("04000400580000000300AABBCC")
-        val micEvent = AacpPacketCodec.decode(micPacket) as AacpEvent.RawMicrophoneStream
-        assertArrayEquals(micPacket, micEvent.rawPacket)
+        val micEvent = AacpPacketCodec.decode(micPacket) as AacpEvent.MicrophoneFrames
+        assertTrue(micEvent.frames.isEmpty())
     }
 
     private fun buildInformationPacket(

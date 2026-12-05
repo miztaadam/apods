@@ -1,5 +1,6 @@
 package com.fenix.apods.protocol.aacp
 
+import com.fenix.apods.protocol.LittleEndian
 import com.fenix.apods.protocol.model.BatteryReading
 import com.fenix.apods.protocol.model.ChargeStatus
 import com.fenix.apods.protocol.model.ControlCommand
@@ -15,6 +16,8 @@ import com.fenix.apods.protocol.model.PodComponent
 import com.fenix.apods.protocol.model.PodSide
 import com.fenix.apods.protocol.model.StemPressEvent
 import com.fenix.apods.protocol.model.StemPressType
+import com.fenix.apods.protocol.rtbuddy.RtBuddyCodec
+import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 
 /** Structured events decoded from inbound AACP frames. */
 sealed class AacpEvent {
@@ -57,25 +60,9 @@ sealed class AacpEvent {
         }
     }
 
-    data class RawBuddyCommand(val payload: ByteArray) : AacpEvent() {
-        override fun equals(other: Any?): Boolean {
-            if (this === other) return true
-            if (other !is RawBuddyCommand) return false
-            return payload.contentEquals(other.payload)
-        }
+    data class RtBuddyReceived(val event: RtBuddyEvent) : AacpEvent()
 
-        override fun hashCode(): Int = payload.contentHashCode()
-    }
-
-    data class RawMicrophoneStream(val rawPacket: ByteArray) : AacpEvent() {
-        override fun equals(other: Any?): Boolean {
-            if (this === other) return true
-            if (other !is RawMicrophoneStream) return false
-            return rawPacket.contentEquals(other.rawPacket)
-        }
-
-        override fun hashCode(): Int = rawPacket.contentHashCode()
-    }
+    data class MicrophoneFrames(val frames: List<MicAccessUnit>) : AacpEvent()
 
     data class Unknown(val opcode: Byte, val raw: ByteArray) : AacpEvent() {
         override fun equals(other: Any?): Boolean {
@@ -217,7 +204,7 @@ object AacpPacketCodec {
         var offset = 12
         repeat(4) {
             for (band in acc.eq) {
-                writeInt32Le(out, offset, band.toRawBits())
+                LittleEndian.writeInt32(out, offset, band.toRawBits())
                 offset += 4
             }
         }
@@ -268,8 +255,8 @@ object AacpPacketCodec {
             AacpOpcodes.CUSTOM_EQ -> decodeCustomEq(raw, opcode)
             AacpOpcodes.HEADPHONE_ACCOMMODATION -> decodeHeadphoneAccommodation(raw, opcode)
             AacpOpcodes.SLEEP_DETECTION_UPDATE -> decodeSleepDetectionUpdate(raw, opcode)
-            AacpOpcodes.BUDDY_COMMAND -> decodeBuddyCommand(raw, opcode)
-            AacpOpcodes.MICROPHONE_STREAM -> AacpEvent.RawMicrophoneStream(raw.copyOf())
+            AacpOpcodes.BUDDY_COMMAND -> decodeBuddyCommand(raw, opcode, nowElapsedMs)
+            AacpOpcodes.MICROPHONE_STREAM -> AacpEvent.MicrophoneFrames(MicrophoneFrameParser.parseFrames(raw))
             else -> AacpEvent.Unknown(opcode, raw.copyOf())
         }
     }
@@ -377,7 +364,7 @@ object AacpPacketCodec {
         repeat(count) {
             if (pos + 4 > raw.size) return AacpEvent.Unknown(opcode, raw.copyOf())
             val keyType = MagicKeyType.fromWireByte(raw[pos])
-            val keyLen = readUInt16Le(raw, pos + 2)
+            val keyLen = LittleEndian.readUInt16(raw, pos + 2)
             if (pos + 4 + keyLen > raw.size) return AacpEvent.Unknown(opcode, raw.copyOf())
             val keyBytes = raw.copyOfRange(pos + 4, pos + 4 + keyLen)
             when (keyType) {
@@ -421,7 +408,7 @@ object AacpPacketCodec {
         val phoneEnabled = raw[10] == ACCOMMODATION_ENABLED
         val mediaEnabled = raw[11] == ACCOMMODATION_ENABLED
         val eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { idx ->
-            Float.fromBits(readInt32Le(raw, 12 + idx * 4))
+            Float.fromBits(LittleEndian.readInt32(raw, 12 + idx * 4))
         }
         return AacpEvent.HeadphoneAccommodationReceived(
             HeadphoneAccommodation(eq = eq, mediaEnabled = mediaEnabled, phoneEnabled = phoneEnabled)
@@ -436,26 +423,10 @@ object AacpPacketCodec {
         )
     }
 
-    private fun decodeBuddyCommand(raw: ByteArray, opcode: Byte): AacpEvent {
+    private fun decodeBuddyCommand(raw: ByteArray, opcode: Byte, nowElapsedMs: Long): AacpEvent {
         if (raw.size < 12) return AacpEvent.Unknown(opcode, raw.copyOf())
-        val payloadLen = readUInt16Le(raw, 10)
+        val payloadLen = LittleEndian.readUInt16(raw, 10)
         if (raw.size < 12 + payloadLen) return AacpEvent.Unknown(opcode, raw.copyOf())
-        return AacpEvent.RawBuddyCommand(raw.copyOfRange(12, 12 + payloadLen))
-    }
-
-    private fun readUInt16Le(bytes: ByteArray, offset: Int): Int =
-        (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)
-
-    private fun readInt32Le(bytes: ByteArray, offset: Int): Int =
-        (bytes[offset].toInt() and 0xFF) or
-            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
-            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
-            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
-
-    private fun writeInt32Le(dest: ByteArray, offset: Int, value: Int) {
-        dest[offset] = (value and 0xFF).toByte()
-        dest[offset + 1] = ((value ushr 8) and 0xFF).toByte()
-        dest[offset + 2] = ((value ushr 16) and 0xFF).toByte()
-        dest[offset + 3] = ((value ushr 24) and 0xFF).toByte()
+        return AacpEvent.RtBuddyReceived(RtBuddyCodec.decode(raw, nowElapsedMs))
     }
 }
