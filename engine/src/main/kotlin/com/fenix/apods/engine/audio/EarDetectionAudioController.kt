@@ -3,6 +3,8 @@ package com.fenix.apods.engine.audio
 import android.content.Context
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.store.MonotonicClock
@@ -87,8 +89,9 @@ class AndroidMediaPlaybackBridge(context: Context) : MediaPlaybackBridge {
     private fun dispatchMediaKey(keyCode: Int) {
         val manager = audioManager ?: return
         runCatching {
-            manager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-            manager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+            val now = SystemClock.uptimeMillis()
+            manager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            manager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
         }
     }
 
@@ -235,6 +238,7 @@ class EarDetectionAudioController(
                     EarDetectionPolicy.PAUSE_ON_BOTH_REMOVED -> 1
                     EarDetectionPolicy.DISABLED -> 2
                 }
+                logEar("Auto-paused ($prevInEarCount->$newInEarCount, target=$resumeTargetInEarCount)")
             } else if (pausedByApods && (clock.elapsedRealtimeMs() - pausedAtElapsedMs) > resumeWindowMs) {
                 pausedByApods = false
             }
@@ -242,12 +246,34 @@ class EarDetectionAudioController(
         }
 
         if (pausedByApods && newInEarCount >= resumeTargetInEarCount && newInEarCount > prevInEarCount) {
-            val withinWindow = (clock.elapsedRealtimeMs() - pausedAtElapsedMs) <= resumeWindowMs
-            pausedByApods = false
-            if (withinWindow && !bridge.isMusicActive()) {
-                bridge.sendPlay()
+            val elapsedSincePause = (clock.elapsedRealtimeMs() - pausedAtElapsedMs).coerceAtLeast(0L)
+            if (elapsedSincePause < MIN_RESUME_DEBOUNCE_MS) {
+                // Ignore sub-350ms optical ear-sensor bounce as a bud leaves the ear canal so
+                // pausedByApods is never cleared before the player finishes pausing.
+                logEar("Bounce ignored (${elapsedSincePause}ms < ${MIN_RESUME_DEBOUNCE_MS}ms): $prevInEarCount->$newInEarCount")
+                return
             }
+            if (elapsedSincePause > resumeWindowMs) {
+                pausedByApods = false
+                return
+            }
+            if (bridge.isMusicActive()) {
+                // Keep pausedByApods armed if the player is still settling asynchronously from
+                // our recent sendPause(); clear it once past settle window (user resumed manually).
+                if (elapsedSincePause >= PAUSE_SETTLE_WINDOW_MS) {
+                    pausedByApods = false
+                }
+                logEar("Resume skipped (musicActive=true, elapsed=${elapsedSincePause}ms, armed=$pausedByApods)")
+                return
+            }
+            pausedByApods = false
+            logEar("Auto-resuming playback ($prevInEarCount->$newInEarCount, elapsed=${elapsedSincePause}ms)")
+            bridge.sendPlay()
         }
+    }
+
+    private fun logEar(message: String) {
+        runCatching { Log.d(EAR_LOG_TAG, message) }
     }
 
     private fun computeDuckedVolume(current: Int): Int {
@@ -273,6 +299,9 @@ class EarDetectionAudioController(
 
     companion object {
         const val DEFAULT_RESUME_WINDOW_MS: Long = 5 * 60_000L
+        private const val EAR_LOG_TAG: String = "ApodsEar"
+        private const val MIN_RESUME_DEBOUNCE_MS: Long = 350L
+        private const val PAUSE_SETTLE_WINDOW_MS: Long = 1_500L
         private const val DUCK_RATIO: Float = 0.25f
         private val SPEAKING_START_LEVELS = 1..2
         private val SPEAKING_STOP_LEVELS = 3..9

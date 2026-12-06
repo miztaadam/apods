@@ -65,7 +65,14 @@ enum class EarPlacement(val wireByte: Byte) {
     IN_CASE(0x02);
 
     companion object {
-        fun fromWireByte(value: Byte): EarPlacement? = entries.firstOrNull { it.wireByte == value }
+        private const val WIRE_DISCONNECTED: Byte = 0x03
+
+        fun fromWireByte(value: Byte): EarPlacement? = when (value) {
+            IN_EAR.wireByte -> IN_EAR
+            OUT_OF_EAR.wireByte -> OUT_OF_EAR
+            IN_CASE.wireByte, WIRE_DISCONNECTED -> IN_CASE
+            else -> null
+        }
     }
 }
 

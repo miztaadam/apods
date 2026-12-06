@@ -644,7 +644,11 @@ class ConnectionStateMachine(
         synchronized(diagnosticsLock) {
             _diagnostics.value = packetBuffer.appendAndSnapshot(entry)
         }
-        if (packet.size >= 6 && packet[4] == AacpOpcodes.CONTROL_COMMAND) {
+        if (packet.size >= 6 &&
+            (packet[4] == AacpOpcodes.CONTROL_COMMAND ||
+                packet[4] == AacpOpcodes.EAR_DETECTION ||
+                packet[4] == AacpOpcodes.BUD_ROLE)
+        ) {
             runCatching { Log.d(AACP_LOG_TAG, "${direction.name} ${entry.rawHex}") }
         }
     }

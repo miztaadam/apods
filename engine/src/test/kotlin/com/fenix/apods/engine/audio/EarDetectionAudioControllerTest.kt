@@ -251,4 +251,77 @@ class EarDetectionAudioControllerTest {
         )
         assertEquals(0, bridge.playCount)
     }
+
+    @Test
+    fun testOpticalSensorBounceWhilePlayerIsPausingPreservesAutoResume() {
+        val clock = FakeClock(elapsedMs = 10_000L)
+        // Simulate real Android MediaSession async pause lag: sendPause() does NOT flip
+        // isMusicActive() to false synchronously until ~50ms later.
+        val bridge = object : MediaPlaybackBridge {
+            var musicActive = true
+            var pauseCount = 0
+            var playCount = 0
+            override fun isMusicActive(): Boolean = musicActive
+            override fun sendPause() {
+                pauseCount++
+            }
+            override fun sendPlay() {
+                playCount++
+                musicActive = true
+            }
+            override fun getMusicVolume(): Int = 10
+            override fun getMaxMusicVolume(): Int = 15
+            override fun setMusicVolume(index: Int) = Unit
+            override fun isInVoiceCall(): Boolean = false
+            override fun routeCallToEarpiece() = Unit
+            override fun routeCallToBluetooth() = Unit
+        }
+        val controller = EarDetectionAudioController(bridge, clock, resumeWindowMs = 300_000L)
+
+        // Baseline: both buds in ear, YouTube Music playing.
+        controller.onEarPlacementChanged(
+            EarPlacement.IN_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+
+        // t=10_000: Bud pulled out (2 -> 1) -> sendPause() fires, player still settling.
+        controller.onEarPlacementChanged(
+            EarPlacement.OUT_OF_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+        assertEquals(1, bridge.pauseCount)
+
+        // t=10_050: 50ms optical ear-sensor bounce (1 -> 2) while musicActive is still true!
+        clock.elapsedMs = 10_050L
+        controller.onEarPlacementChanged(
+            EarPlacement.IN_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+        assertEquals(0, bridge.playCount)
+
+        // t=10_060: Player finishes transitioning to PAUSED.
+        bridge.musicActive = false
+
+        // t=10_230: Bud finishes leaving ear (2 -> 1).
+        clock.elapsedMs = 10_230L
+        controller.onEarPlacementChanged(
+            EarPlacement.OUT_OF_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+        assertEquals(1, bridge.pauseCount)
+
+        // t=14_000: User puts bud back in ear (1 -> 2) -> MUST auto-resume playback!
+        clock.elapsedMs = 14_000L
+        controller.onEarPlacementChanged(
+            EarPlacement.IN_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+        assertEquals(1, bridge.playCount)
+        assertEquals(EarPlacement.IN_CASE, EarPlacement.fromWireByte(0x03))
+    }
 }
