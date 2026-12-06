@@ -1,5 +1,7 @@
 package com.fenix.apods.extras.gestures
 
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.runtime.ReadOnlyComposable
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -117,9 +119,11 @@ import kotlin.math.sin
 
 private val GestureReadyGreen = Color(0xFF30D158)
 private val GestureWarningAmber = Color(0xFFFF9F0A)
-private val GestureAccentBlue = Color(0xFF0A84FF)
+private val GestureAccentBlue: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 private val GestureAlertRed = Color(0xFFFF453A)
-private val CardCornerShape = RoundedCornerShape(24.dp)
+private val CardCornerShape: Shape
+    @Composable @ReadOnlyComposable get() = MaterialTheme.shapes.extraLarge
 
 private val PHONE_PERMISSIONS = arrayOf(
     Manifest.permission.READ_PHONE_STATE,
@@ -480,7 +484,7 @@ private fun GesturesStatusBanner(
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = MaterialTheme.shapes.medium,
             color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(
                 1.dp,
@@ -520,14 +524,14 @@ private fun MotionTelemetryHeroCard(
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val readyGreen = if (isDark) GestureReadyGreen else Color(0xFF157A34)
     val warningAmber = if (isDark) GestureWarningAmber else Color(0xFFB25E00)
-    val accentCyan = if (isDark) GestureAccentBlue else Color(0xFF006788)
+    val accentCyan = GestureAccentBlue
     val alertRed = if (isDark) GestureAlertRed else Color(0xFFC62828)
 
     val (statusLabel, statusTint) = when {
-        isMotionStreaming && reading != null -> "50 Hz · Live 6-DOF" to readyGreen
-        isMotionStreaming -> "50 Hz · Waiting IMU" to warningAmber
-        isAirPodsReady -> "Standby · Enable a Feature" to accentCyan
-        else -> "AirPods Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
+        isMotionStreaming && reading != null -> "Live · 50 Hz" to readyGreen
+        isMotionStreaming -> "Waiting for motion" to warningAmber
+        isAirPodsReady -> "Standby" to accentCyan
+        else -> "Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     val safeThreshold = postureThreshold.coerceAtLeast(1).toFloat()
@@ -551,7 +555,7 @@ private fun MotionTelemetryHeroCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
@@ -581,7 +585,7 @@ private fun MotionTelemetryHeroCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.weight(1f))
+                Spacer(modifier = Modifier.width(8.dp))
 
                 if (lastDetectedGesture != null) {
                     Surface(
@@ -663,12 +667,12 @@ private fun MotionTelemetryHeroCard(
                         value = formatTurn(postureState.currentTurnDegrees)
                     )
                     TelemetryRow(
-                        label = "Vert Accel",
-                        value = "${reading?.vertAccel ?: 0}"
+                        label = "Limit",
+                        value = "$postureThreshold°"
                     )
                     TelemetryRow(
-                        label = "Horiz Accel",
-                        value = "${reading?.horizAccel ?: 0}"
+                        label = "Sensor",
+                        value = if (isMotionStreaming) "50 Hz" else "Off"
                     )
                 }
             }
@@ -944,7 +948,7 @@ private fun TelemetryRow(
     accentColor: Color? = null
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             1.dp,
@@ -1058,7 +1062,7 @@ private fun HeadGesturesCard(
             ) {
                 FilledTonalButton(
                     onClick = { onSimulateGesture(HeadGesture.NOD_YES) },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 44.dp)
@@ -1073,7 +1077,7 @@ private fun HeadGesturesCard(
                 }
                 OutlinedButton(
                     onClick = { onSimulateGesture(HeadGesture.SHAKE_NO) },
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 44.dp)
@@ -1105,7 +1109,7 @@ private fun GestureToggleSubCard(
         MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)
     }
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, activeBorder)
     ) {
@@ -1251,7 +1255,7 @@ private fun PostureMonitorCard(
                 onClick = onCalibrate,
                 enabled = calibrateEnabled,
                 interactionSource = calibrateInteraction,
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
@@ -1379,7 +1383,7 @@ private fun GesturesPermissionsCard(
                 val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
                 val warningAmber = if (isDark) GestureWarningAmber else Color(0xFFB25E00)
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(1.dp, warningAmber.copy(alpha = 0.30f))
                 ) {
@@ -1397,7 +1401,7 @@ private fun GesturesPermissionsCard(
                         Spacer(modifier = Modifier.height(10.dp))
                         OutlinedButton(
                             onClick = onOpenRestrictedAppInfo,
-                            shape = RoundedCornerShape(14.dp),
+                            shape = MaterialTheme.shapes.medium,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(
@@ -1418,7 +1422,7 @@ private fun GesturesPermissionsCard(
 @Composable
 private fun SliderHeader(label: String, valueText: String) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val valueAccent = if (isDark) MaterialTheme.colorScheme.primary else Color(0xFF006788)
+    val valueAccent = MaterialTheme.colorScheme.primary
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1486,14 +1490,14 @@ private fun PermissionStatusRow(
         if (granted) {
             OutlinedButton(
                 onClick = onAction,
-                shape = RoundedCornerShape(12.dp)
+                shape = MaterialTheme.shapes.small
             ) {
                 Text("Review")
             }
         } else {
             FilledTonalButton(
                 onClick = onAction,
-                shape = RoundedCornerShape(12.dp)
+                shape = MaterialTheme.shapes.small
             ) {
                 Text(actionLabel)
             }

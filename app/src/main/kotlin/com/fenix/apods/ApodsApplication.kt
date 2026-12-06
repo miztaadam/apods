@@ -48,6 +48,7 @@ import com.fenix.apods.ui.ExtraSlotId
 import com.fenix.apods.ui.ExtraToolDestination
 import com.fenix.apods.ui.ExtraToolRegistry
 import com.fenix.apods.ui.overlay.CasePopupOverlay
+import com.fenix.apods.ui.theme.ApodsThemeStore
 import com.fenix.apods.widgets.BatteryWidget
 import com.fenix.apods.widgets.ControlWidget
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +68,7 @@ class ApodsApplication : Application() {
         super.onCreate()
         HiddenApiBridge.ensureExemptions()
         trackAppForegroundState()
+        ApodsThemeStore.applyNightMode(this)
 
         val engine = ApodsEngine.getInstance(this)
         engine.notificationBridge = ApodsNotificationManager

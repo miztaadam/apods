@@ -1,5 +1,7 @@
 package com.fenix.apods.extras.gestures
 
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.runtime.ReadOnlyComposable
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
@@ -112,7 +114,8 @@ import kotlin.math.roundToInt
 private val CameraViolet = Color(0xFFBF5AF2)
 private val CameraReadyGreen = Color(0xFF30D158)
 private val CameraWarningAmber = Color(0xFFFF9F0A)
-private val CardCornerShape = RoundedCornerShape(24.dp)
+private val CardCornerShape: Shape
+    @Composable @ReadOnlyComposable get() = MaterialTheme.shapes.extraLarge
 
 private val PRESET_CAMERA_PACKAGES = listOf(
     "com.oplus.camera" to "ColorOS Camera",
@@ -218,7 +221,7 @@ fun CameraRemoteScreen(
                     ) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
+                            shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             border = BorderStroke(
                                 1.dp,
@@ -406,7 +409,7 @@ fun CameraRemoteScreen(
                             onValueChange = { selectedPackage = it },
                             singleLine = true,
                             label = { Text("Target Camera Package") },
-                            shape = RoundedCornerShape(14.dp),
+                            shape = MaterialTheme.shapes.medium,
                             modifier = Modifier.fillMaxWidth()
                         )
 
@@ -464,7 +467,7 @@ fun CameraRemoteScreen(
                                 )
                             },
                             enabled = selectedPackage.isNotBlank(),
-                            shape = RoundedCornerShape(16.dp),
+                            shape = MaterialTheme.shapes.medium,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = violetAccent,
                                 contentColor = Color.White
@@ -867,7 +870,7 @@ private fun ViewfinderHeroCard(
                 onClick = onTestShutter,
                 enabled = accessibilityEnabled,
                 interactionSource = testInteraction,
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = violetAccent,
                     contentColor = Color.White
@@ -1034,7 +1037,7 @@ private fun CameraAccessibilityCard(
                 }
                 Button(
                     onClick = onOpenAccessibilitySettings,
-                    shape = RoundedCornerShape(12.dp)
+                    shape = MaterialTheme.shapes.small
                 ) {
                     Text(if (accessibilityEnabled) "Review" else "Enable")
                 }
@@ -1042,7 +1045,7 @@ private fun CameraAccessibilityCard(
 
             if (!accessibilityEnabled) {
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(1.dp, warningAmber.copy(alpha = 0.30f))
                 ) {
@@ -1069,7 +1072,7 @@ private fun CameraAccessibilityCard(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
                                 onClick = onOpenAppInfo,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
@@ -1082,7 +1085,7 @@ private fun CameraAccessibilityCard(
                             }
                             OutlinedButton(
                                 onClick = onCopyAdbCommand,
-                                shape = RoundedCornerShape(14.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text("Copy adb command")
@@ -1162,7 +1165,7 @@ private fun CrosshairCalibrationPad(
     val currentOnTap by rememberUpdatedState(onTapCoordinates)
 
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.30f)),
         modifier = modifier

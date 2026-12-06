@@ -3,6 +3,7 @@ package com.fenix.apods.ui.theme
 import android.content.Context
 import android.provider.Settings
 import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -47,6 +48,10 @@ object ApodsMotion {
                 stiffness = Spring.StiffnessHigh
             )
         }
+
+    /** Colour changes: status lights, glows and switching themes. */
+    fun <T> colorFade(reducedMotion: Boolean): AnimationSpec<T> =
+        if (reducedMotion) snap() else tween(durationMillis = 420, easing = FastOutSlowInEasing)
 
     fun <T> pillSpring(reducedMotion: Boolean): AnimationSpec<T> =
         if (reducedMotion) {

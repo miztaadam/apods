@@ -9,11 +9,17 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -79,6 +85,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -103,6 +110,43 @@ import com.fenix.apods.ui.theme.LocalApodsDarkTheme
 import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.rememberSpecularBorderBrush
 import com.fenix.apods.viewmodel.ApodsViewModel
+import kotlinx.coroutines.flow.first
+
+/** Position of this destination in the bottom bar, or -1 for a tool or diagnostics screen. */
+private fun NavBackStackEntry.tabIndex(): Int =
+    TopTab.entries.indexOfFirst { it.route == destination.route }
+
+private val NavEnterEasing = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
+
+/**
+ * Where the incoming screen slides from, as a fraction of its width: towards the tab picked, or
+ * from the right for a pushed screen and from the left when going back from one.
+ */
+private fun navDirection(fromTab: Int, toTab: Int): Int = when {
+    fromTab >= 0 && toTab >= 0 -> if (toTab > fromTab) 1 else -1
+    toTab < 0 -> 1
+    else -> -1
+}
+
+private fun navEnter(fromTab: Int, toTab: Int, reducedMotion: Boolean): EnterTransition {
+    if (reducedMotion) return fadeIn(tween(durationMillis = 120))
+    val pushed = fromTab < 0 || toTab < 0
+    val direction = navDirection(fromTab, toTab)
+    return fadeIn(tween(durationMillis = 220, delayMillis = 60)) +
+        slideInHorizontally(tween(durationMillis = 340, easing = NavEnterEasing)) { width ->
+            direction * width / if (pushed) 5 else 12
+        }
+}
+
+private fun navExit(fromTab: Int, toTab: Int, reducedMotion: Boolean): ExitTransition {
+    if (reducedMotion) return fadeOut(tween(durationMillis = 90))
+    val pushed = fromTab < 0 || toTab < 0
+    val direction = navDirection(fromTab, toTab)
+    return fadeOut(tween(durationMillis = 140)) +
+        slideOutHorizontally(tween(durationMillis = 260, easing = FastOutLinearInEasing)) { width ->
+            -direction * width / if (pushed) 8 else 16
+        }
+}
 
 private enum class TopTab(
     val route: String,
@@ -398,12 +442,13 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun ApodsRoot(
+internal fun ApodsRoot(
     viewModel: ApodsViewModel,
     setupComplete: Boolean,
     pendingExtraRoute: String?,
     onConsumedExtraRoute: () -> Unit,
-    onOpenOnboarding: () -> Unit
+    onOpenOnboarding: () -> Unit,
+    startTabRoute: String = TopTab.PODS.route
 ) {
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -418,6 +463,8 @@ private fun ApodsRoot(
             TopTab.entries.any { it.route == targetRoute } ||
             registeredTools.values.any { it.route == targetRoute }
         if (isKnownRoute) {
+            // The NavHost sets its graph during the first composition; navigating before that throws.
+            navController.currentBackStackEntryFlow.first()
             navController.navigate(targetRoute) {
                 launchSingleTop = true
             }
@@ -453,19 +500,14 @@ private fun ApodsRoot(
 
             NavHost(
                 navController = navController,
-                startDestination = TopTab.PODS.route,
-                enterTransition = {
-                    fadeIn(tween(durationMillis = if (reducedMotion) 0 else 180))
-                },
-                exitTransition = {
-                    fadeOut(tween(durationMillis = if (reducedMotion) 0 else 140))
-                },
-                popEnterTransition = {
-                    fadeIn(tween(durationMillis = if (reducedMotion) 0 else 180))
-                },
-                popExitTransition = {
-                    fadeOut(tween(durationMillis = if (reducedMotion) 0 else 140))
-                },
+                startDestination = startTabRoute.takeIf { route -> TopTab.entries.any { it.route == route } }
+                    ?: TopTab.PODS.route,
+                // Tabs slide a short way towards the tab you picked; tools and diagnostics push in
+                // from the right and slide back out when you leave them.
+                enterTransition = { navEnter(initialState.tabIndex(), targetState.tabIndex(), reducedMotion) },
+                exitTransition = { navExit(initialState.tabIndex(), targetState.tabIndex(), reducedMotion) },
+                popEnterTransition = { navEnter(initialState.tabIndex(), targetState.tabIndex(), reducedMotion) },
+                popExitTransition = { navExit(initialState.tabIndex(), targetState.tabIndex(), reducedMotion) },
                 modifier = Modifier
                     .fillMaxSize()
                     .consumeWindowInsets(innerPadding)
@@ -623,7 +665,7 @@ private fun FloatingPillDock(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(30.dp),
+        shape = MaterialTheme.shapes.extraLarge,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
         border = BorderStroke(1.dp, rememberSpecularBorderBrush()),
         shadowElevation = 14.dp
@@ -691,7 +733,7 @@ private fun FloatingPillDock(
                             scaleX = s
                             scaleY = s
                         }
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(MaterialTheme.shapes.extraLarge)
                         .clickable(
                             interactionSource = interactionSource,
                             indication = null,

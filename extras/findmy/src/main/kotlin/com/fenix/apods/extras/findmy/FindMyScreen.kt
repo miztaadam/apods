@@ -1,5 +1,7 @@
 package com.fenix.apods.extras.findmy
 
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.runtime.ReadOnlyComposable
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -125,10 +127,12 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private val FindMyImmediateGreen = Color(0xFF30D158)
-private val FindMyNearBlue = Color(0xFF0A84FF)
+private val FindMyNearBlue: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
 private val FindMyFarAmber = Color(0xFFFF9F0A)
 private val FindMyDangerRed = Color(0xFFFF453A)
-private val CardCornerShape = RoundedCornerShape(24.dp)
+private val CardCornerShape: Shape
+    @Composable @ReadOnlyComposable get() = MaterialTheme.shapes.extraLarge
 
 // Hoisted outside composition, drawWithCache, and onDrawBehind for zero per-frame allocations.
 private val RadarRingFractions = floatArrayOf(0.52f, 0.75f, 0.98f)
@@ -545,7 +549,7 @@ private fun FindMyStatusBanner(
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = MaterialTheme.shapes.medium,
             color = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(
@@ -583,7 +587,7 @@ private fun ProximityRadarCard(
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val immediateGreen = if (isDark) FindMyImmediateGreen else Color(0xFF157A34)
-    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val nearBlue = FindMyNearBlue
     val farAmber = if (isDark) FindMyFarAmber else Color(0xFFB25E00)
 
     val (bandLabel, bandColor, bandGuidance) = when (proximity.band) {
@@ -950,7 +954,7 @@ private fun RadarStatPill(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             1.dp,
@@ -1004,7 +1008,7 @@ private fun BudPingControlsCard(
     onStopPing: () -> Unit
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val nearBlue = FindMyNearBlue
     val dangerRed = if (isDark) FindMyDangerRed else Color(0xFFC62828)
 
     val stopInteraction = remember { MutableInteractionSource() }
@@ -1131,7 +1135,7 @@ private fun BudPingControlsCard(
             val rightInEar = rightPlacement == EarPlacement.IN_EAR
 
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 border = BorderStroke(
                     1.dp,
@@ -1187,7 +1191,7 @@ private fun BudPingControlsCard(
                 Button(
                     onClick = onStopPing,
                     interactionSource = stopInteraction,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = MaterialTheme.shapes.medium,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = dangerRed,
                         contentColor = Color.White
@@ -1232,7 +1236,7 @@ private fun PlacementChip(
     }
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
+        shape = MaterialTheme.shapes.medium,
         color = tint.copy(alpha = 0.11f),
         border = BorderStroke(1.dp, tint.copy(alpha = 0.26f))
     ) {
@@ -1270,7 +1274,7 @@ private fun PingTargetPill(
     modifier: Modifier = Modifier
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val nearBlue = FindMyNearBlue
     val dangerRed = if (isDark) FindMyDangerRed else Color(0xFFC62828)
     val immediateGreen = if (isDark) FindMyImmediateGreen else Color(0xFF157A34)
 
@@ -1309,7 +1313,7 @@ private fun PingTargetPill(
         onClick = onClick,
         enabled = enabled,
         interactionSource = interactionSource,
-        shape = RoundedCornerShape(14.dp),
+        shape = MaterialTheme.shapes.medium,
         color = containerColor,
         contentColor = contentColor,
         border = border,
@@ -1364,7 +1368,7 @@ private fun LastKnownDropLocationCard(
     onClearPin: () -> Unit
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val nearBlue = FindMyNearBlue
     val primaryInteraction = remember { MutableInteractionSource() }
     val isPrimaryPressed by primaryInteraction.collectIsPressedAsState()
     val primaryScaleState = animateFloatAsState(
@@ -1488,7 +1492,7 @@ private fun LastKnownDropLocationCard(
                     Button(
                         onClick = { onOpenMaps(dropLocation) },
                         interactionSource = primaryInteraction,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -1509,7 +1513,7 @@ private fun LastKnownDropLocationCard(
                     }
                     OutlinedButton(
                         onClick = onCaptureNow,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -1539,7 +1543,7 @@ private fun LastKnownDropLocationCard(
                 if (hasLocationPermission) {
                     FilledTonalButton(
                         onClick = onCaptureNow,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 46.dp)
@@ -1556,7 +1560,7 @@ private fun LastKnownDropLocationCard(
                     Button(
                         onClick = onRequestLocationPermission,
                         interactionSource = primaryInteraction,
-                        shape = RoundedCornerShape(14.dp),
+                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)

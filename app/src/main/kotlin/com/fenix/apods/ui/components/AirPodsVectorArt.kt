@@ -1,5 +1,6 @@
 package com.fenix.apods.ui.components
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -28,6 +30,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
@@ -39,6 +42,7 @@ import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.LocalApodsDarkTheme
 import com.fenix.apods.ui.theme.LocalReducedMotion
+import com.fenix.apods.ui.theme.apodsSemanticAmber
 
 private class BudRenderCache(
     val alpha: Float,
@@ -143,26 +147,29 @@ fun AirPodsVectorArt(
 
     val leftActive = connectionPhase == ConnectionPhase.READY || leftPlacement != EarPlacement.IN_CASE
     val rightActive = connectionPhase == ConnectionPhase.READY || rightPlacement != EarPlacement.IN_CASE
-    val accentGlow = when (connectionPhase) {
-        ConnectionPhase.READY -> ApodsColors.ReadyGreen
-        ConnectionPhase.CONNECTING_AUDIO,
-        ConnectionPhase.CONNECTING_AACP,
-        ConnectionPhase.HANDSHAKING,
-        ConnectionPhase.RECONNECTING -> ApodsColors.WarningAmber
-        ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
-        ConnectionPhase.DISCONNECTED -> Color(0xFF64748B)
-    }
-    val ledColor = when {
-        caseChargeStatus == ChargeStatus.CHARGING -> ApodsColors.WarningAmber
-        connectionPhase == ConnectionPhase.READY -> ApodsColors.ReadyGreen
-        connectionPhase == ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
+    val accentGlow = apodsDeviceGlowColor(connectionPhase)
+    // The lights use the theme's colours: its accent when connected, its second accent while the
+    // case charges or the AirPods are only nearby.
+    val ledTarget = when {
+        caseChargeStatus == ChargeStatus.CHARGING -> MaterialTheme.colorScheme.secondary
+        connectionPhase == ConnectionPhase.READY -> MaterialTheme.colorScheme.primary
+        connectionPhase == ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.secondary
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
     }
-    val inEarRingColor = if (connectionPhase == ConnectionPhase.READY) {
-        ApodsColors.ReadyGreen
-    } else {
-        ApodsColors.AccentBlue
-    }
+    val ledColor by animateColorAsState(
+        targetValue = ledTarget,
+        animationSpec = ApodsMotion.colorFade(reducedMotion),
+        label = "caseLed"
+    )
+    val inEarRingColor by animateColorAsState(
+        targetValue = if (connectionPhase == ConnectionPhase.READY) {
+            MaterialTheme.colorScheme.primary
+        } else {
+            MaterialTheme.colorScheme.secondary
+        },
+        animationSpec = ApodsMotion.colorFade(reducedMotion),
+        label = "inEarRing"
+    )
     val budOutlineColor = if (isDark) {
         MaterialTheme.colorScheme.outline.copy(alpha = 0.30f)
     } else {
@@ -582,6 +589,15 @@ private fun DrawScope.drawSculptedBud(
 
         // Glowing in-ear optical / capacitive indicator ring
         if (inEar) {
+            if (inEarRingColor.luminance() > LIGHT_LED_LUMINANCE) {
+                // A white or silver light would vanish on the white bud: give it a fine dark rim.
+                drawCircle(
+                    color = Color.Black.copy(alpha = 0.22f),
+                    radius = cache.sensorRadius,
+                    center = cache.sensorCenter,
+                    style = Stroke(width = sensorRingStroke.width * 2.2f)
+                )
+            }
             drawCircle(
                 color = inEarRingColor.copy(alpha = 0.26f),
                 radius = cache.sensorRadius * 2.1f,
@@ -696,9 +712,42 @@ private fun DrawScope.drawSculptedCase(
         radius = cache.ledGlowRadius,
         center = cache.ledCenter
     )
+    if (ledColor.luminance() > LIGHT_LED_LUMINANCE) {
+        drawCircle(
+            color = Color.Black.copy(alpha = 0.28f),
+            radius = cache.ledRadius * 1.45f,
+            center = cache.ledCenter
+        )
+    }
     drawCircle(
         color = ledColor,
         radius = cache.ledRadius,
         center = cache.ledCenter
     )
+}
+
+/** Lights brighter than this get a dark rim so they still read on white ceramic. */
+private const val LIGHT_LED_LUMINANCE = 0.6f
+
+/**
+ * The colour of the glow around the AirPods: the theme's accent when connected and its second
+ * accent when they are only nearby. Connecting stays amber, because it is a warning. Changes fade.
+ */
+@Composable
+fun apodsDeviceGlowColor(phase: ConnectionPhase): Color {
+    val target = when (phase) {
+        ConnectionPhase.READY -> MaterialTheme.colorScheme.primary
+        ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.secondary
+        ConnectionPhase.CONNECTING_AUDIO,
+        ConnectionPhase.CONNECTING_AACP,
+        ConnectionPhase.HANDSHAKING,
+        ConnectionPhase.RECONNECTING -> apodsSemanticAmber()
+        ConnectionPhase.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val color by animateColorAsState(
+        targetValue = target,
+        animationSpec = ApodsMotion.colorFade(LocalReducedMotion.current),
+        label = "deviceGlow"
+    )
+    return color
 }

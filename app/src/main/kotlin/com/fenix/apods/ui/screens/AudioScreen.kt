@@ -520,9 +520,9 @@ private fun ThreeBandEqVisualizer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(MaterialTheme.shapes.medium)
             .background(canvasBg)
-            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+            .border(1.dp, borderColor, MaterialTheme.shapes.medium)
             .padding(top = 8.dp, bottom = 8.dp)
     ) {
         Spacer(
@@ -642,9 +642,9 @@ private fun EightBandAudiogramVisualizer(bands: FloatArray) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(MaterialTheme.shapes.medium)
             .background(canvasBg)
-            .border(1.dp, borderColor, RoundedCornerShape(16.dp))
+            .border(1.dp, borderColor, MaterialTheme.shapes.medium)
             .padding(top = 8.dp, bottom = 8.dp)
     ) {
         Spacer(
