@@ -28,6 +28,9 @@ import com.fenix.apods.extras.gestures.CameraRemoteScreen
 import com.fenix.apods.extras.gestures.EngineGesturesTransport
 import com.fenix.apods.extras.gestures.GesturesCoordinator
 import com.fenix.apods.extras.gestures.GesturesScreen
+import com.fenix.apods.extras.handoff.HandoffCoordinator
+import com.fenix.apods.extras.handoff.HandoffSettingsScreen
+import com.fenix.apods.extras.handoff.PeerHandoffStatusPill
 import com.fenix.apods.extras.heartrate.AndroidHealthConnectSync
 import com.fenix.apods.extras.heartrate.EngineHeartRateTransport
 import com.fenix.apods.extras.heartrate.HeartRateController
@@ -71,6 +74,7 @@ class ApodsApplication : Application() {
         registerHeartRateTool(engine)
         registerGesturesTools(engine)
         registerAudioProTools(engine)
+        registerHandoffTools(engine)
         observeEffects(engine)
         observeWidgetAndTileSync(engine)
     }
@@ -207,6 +211,30 @@ class ApodsApplication : Application() {
                 id = ExtraSlotId.GEMINI_API_KEY,
                 content = {
                     GeminiApiKeyCard(keyStore = engine.keyStore)
+                }
+            )
+        )
+    }
+
+    private fun registerHandoffTools(engine: ApodsEngine) {
+        val coordinator = HandoffCoordinator.createAndroid(
+            context = this,
+            engine = engine,
+            scope = appScope
+        )
+        ExtraToolRegistry.registerInline(
+            ExtraInlineSlot(
+                id = ExtraSlotId.PEER_HANDOFF_STATUS,
+                content = {
+                    PeerHandoffStatusPill(coordinator = coordinator)
+                }
+            )
+        )
+        ExtraToolRegistry.registerInline(
+            ExtraInlineSlot(
+                id = ExtraSlotId.PEER_HANDOFF_SETTINGS,
+                content = {
+                    HandoffSettingsScreen(coordinator = coordinator)
                 }
             )
         )

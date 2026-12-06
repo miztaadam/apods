@@ -23,6 +23,7 @@ healthConnect = "1.1.0"
 okhttp = "5.5.1"
 mlkitTranslate = "17.0.3"
 orgJson = "20260814"
+zxingCore = "3.5.3"
 
 [libraries]
 junit = { group = "junit", name = "junit", version.ref = "junit" }
@@ -59,6 +60,7 @@ androidx-health-connect-client = { group = "androidx.health.connect", name = "co
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 mlkit-translate = { group = "com.google.mlkit", name = "translate", version.ref = "mlkitTranslate" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
