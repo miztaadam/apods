@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.MonitorHeart
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Translate
 import androidx.glance.appwidget.updateAll
@@ -18,6 +19,8 @@ import com.fenix.apods.extras.audiopro.HiResRecorderCard
 import com.fenix.apods.extras.audiopro.LiveTranslationScreen
 import com.fenix.apods.extras.audiopro.WavRecorder
 import com.fenix.apods.extras.audiopro.translation.LiveTranslationCoordinator
+import com.fenix.apods.extras.findmy.FindMyCoordinator
+import com.fenix.apods.extras.findmy.FindMyScreen
 import com.fenix.apods.extras.gestures.AndroidCallActionBridge
 import com.fenix.apods.extras.gestures.AndroidCameraShutterBridge
 import com.fenix.apods.extras.gestures.AndroidGesturesSettingsStore
@@ -75,6 +78,7 @@ class ApodsApplication : Application() {
         registerGesturesTools(engine)
         registerAudioProTools(engine)
         registerHandoffTools(engine)
+        registerFindMyTool(engine)
         observeEffects(engine)
         observeWidgetAndTileSync(engine)
     }
@@ -235,6 +239,29 @@ class ApodsApplication : Application() {
                 id = ExtraSlotId.PEER_HANDOFF_SETTINGS,
                 content = {
                     HandoffSettingsScreen(coordinator = coordinator)
+                }
+            )
+        )
+    }
+
+    private fun registerFindMyTool(engine: ApodsEngine) {
+        val coordinator = FindMyCoordinator.createAndroid(
+            context = this,
+            engine = engine,
+            scope = appScope
+        )
+        ExtraToolRegistry.registerTool(
+            ExtraToolDestination(
+                id = ExtraSlotId.FIND_MY,
+                title = "Find My AirPods",
+                subtitle = "BLE proximity radar, last-known GPS pin & safe L/R ping",
+                icon = Icons.Rounded.Radar,
+                route = "find_my",
+                content = { onBack ->
+                    FindMyScreen(
+                        coordinator = coordinator,
+                        onBack = onBack
+                    )
                 }
             )
         )

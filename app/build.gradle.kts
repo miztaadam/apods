@@ -59,6 +59,7 @@ dependencies {
     implementation(project(":extras:gestures"))
     implementation(project(":extras:audio_pro"))
     implementation(project(":extras:handoff"))
+    implementation(project(":extras:findmy"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

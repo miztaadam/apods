@@ -184,6 +184,12 @@ class ApodsEngine private constructor(
         bleScanner.setPriority(priority)
     }
 
+    fun setBleScanHighPriority(highPriority: Boolean) {
+        setScanPriority(
+            if (highPriority) BleScanPriority.HIGH_ACCURACY else BleScanPriority.LOW_POWER
+        )
+    }
+
     suspend fun connect(): ProfileResult = connectInternal(preferredMac = reconciler.snapshot.value.targetMac)
 
     suspend fun disconnect(): ProfileResult = connectMutex.withLock {
