@@ -1,5 +1,10 @@
 package com.fenix.apods.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.BasicText
@@ -39,9 +44,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.ApodsThemeStore
 import com.fenix.apods.ui.theme.ApodsThemeStyle
 import com.fenix.apods.ui.theme.LocalApodsThemeStyle
+import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.preview
 
 /** Settings card that lets the user pick one of the app's themes. The choice applies at once. */
@@ -100,15 +107,29 @@ private fun ThemeTile(
         targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
         label = "themeTileRing"
     )
+    // The tile dips slightly under the finger, like the other buttons in the app.
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) ApodsMotion.PRESS_SCALE else 1f,
+        animationSpec = ApodsMotion.pressSpring(LocalReducedMotion.current),
+        label = "themeTileScale"
+    )
     val tileShape = RoundedCornerShape(16.dp)
     val onSurface = MaterialTheme.colorScheme.onSurface
     val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
             .clip(tileShape)
             .selectable(
                 selected = selected,
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
                 role = Role.RadioButton,
                 onClick = {
                     if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)

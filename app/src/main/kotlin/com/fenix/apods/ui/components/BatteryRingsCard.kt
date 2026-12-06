@@ -1,6 +1,8 @@
 package com.fenix.apods.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,7 +21,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.State
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -43,6 +46,7 @@ import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.apodsSemanticAmber
 import com.fenix.apods.ui.theme.apodsSemanticGreen
 import com.fenix.apods.ui.theme.tabular
+import kotlin.math.roundToInt
 
 /**
  * 3-column animated 1% battery rings wrapped in a specular-bordered studio card
@@ -139,11 +143,16 @@ fun BatteryRingGauge(
     val isCharging = reading?.status == ChargeStatus.CHARGING
     val targetFraction = (level ?: 0) / 100f
     val reducedMotion = LocalReducedMotion.current
-    val animatedFraction: State<Float> = animateFloatAsState(
-        targetValue = targetFraction,
-        animationSpec = ApodsMotion.standardSpring(reducedMotion),
-        label = "batteryRing_$label"
-    )
+    // The ring fills from empty when it first appears, then eases between readings. With reduced
+    // motion it starts at the reading and jumps to new ones.
+    val animatedFraction = remember { Animatable(if (reducedMotion) targetFraction else 0f) }
+    LaunchedEffect(targetFraction, reducedMotion) {
+        if (reducedMotion) {
+            animatedFraction.snapTo(targetFraction)
+        } else {
+            animatedFraction.animateTo(targetFraction, tween(durationMillis = 900, easing = RingFillEasing))
+        }
+    }
     val semanticGreen = apodsSemanticGreen()
     val semanticAmber = apodsSemanticAmber()
     val ringColor = when {
@@ -230,7 +239,8 @@ fun BatteryRingGauge(
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = valueText,
+                    // The number counts along with the ring.
+                    text = if (level != null) "${(animatedFraction.value * 100f).roundToInt()}%" else valueText,
                     style = MaterialTheme.typography.titleMedium.tabular(),
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
@@ -285,3 +295,5 @@ private fun placementLabel(placement: EarPlacement): String = when (placement) {
     EarPlacement.OUT_OF_EAR -> "Out"
     EarPlacement.IN_CASE -> "In Case"
 }
+
+private val RingFillEasing = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)

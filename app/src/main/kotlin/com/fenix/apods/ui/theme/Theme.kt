@@ -3,7 +3,9 @@ package com.fenix.apods.ui.theme
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -94,6 +96,43 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+/** Fades between colour schemes so switching theme, or light and dark, is smooth. */
+@Composable
+private fun animateColorScheme(target: ColorScheme): ColorScheme {
+    val context = LocalContext.current
+    val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
+    val spec = ApodsMotion.colorFade<Color>(reducedMotion)
+
+    @Composable
+    fun fade(color: Color, label: String): Color = animateColorAsState(color, spec, label = label).value
+
+    return target.copy(
+        primary = fade(target.primary, "primary"),
+        onPrimary = fade(target.onPrimary, "onPrimary"),
+        primaryContainer = fade(target.primaryContainer, "primaryContainer"),
+        onPrimaryContainer = fade(target.onPrimaryContainer, "onPrimaryContainer"),
+        secondary = fade(target.secondary, "secondary"),
+        onSecondary = fade(target.onSecondary, "onSecondary"),
+        secondaryContainer = fade(target.secondaryContainer, "secondaryContainer"),
+        onSecondaryContainer = fade(target.onSecondaryContainer, "onSecondaryContainer"),
+        tertiary = fade(target.tertiary, "tertiary"),
+        onTertiary = fade(target.onTertiary, "onTertiary"),
+        background = fade(target.background, "background"),
+        onBackground = fade(target.onBackground, "onBackground"),
+        surface = fade(target.surface, "surface"),
+        onSurface = fade(target.onSurface, "onSurface"),
+        surfaceVariant = fade(target.surfaceVariant, "surfaceVariant"),
+        onSurfaceVariant = fade(target.onSurfaceVariant, "onSurfaceVariant"),
+        surfaceContainerLowest = fade(target.surfaceContainerLowest, "surfaceContainerLowest"),
+        surfaceContainerLow = fade(target.surfaceContainerLow, "surfaceContainerLow"),
+        surfaceContainer = fade(target.surfaceContainer, "surfaceContainer"),
+        surfaceContainerHigh = fade(target.surfaceContainerHigh, "surfaceContainerHigh"),
+        surfaceContainerHighest = fade(target.surfaceContainerHighest, "surfaceContainerHighest"),
+        outline = fade(target.outline, "outline"),
+        outlineVariant = fade(target.outlineVariant, "outlineVariant")
+    )
+}
+
 @Composable
 fun ApodsTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
@@ -114,7 +153,7 @@ fun ApodsTheme(
     ) {
         ProvideApodsMotion {
             MaterialTheme(
-                colorScheme = colorScheme,
+                colorScheme = animateColorScheme(colorScheme),
                 shapes = shapes,
                 typography = typography,
                 content = content

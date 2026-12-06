@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.provider.Settings
 import com.fenix.apods.ui.theme.ApodsThemeStyle
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -35,6 +36,13 @@ class ThemeScreenshotTest(
     @Test
     fun capture() {
         assumeTrue(System.getProperty("apods.themeScreenshots") == "true")
+        // Robolectric stops running Compose animation frames after the first test in a JVM, so
+        // draw the settled screens: with animations off the entrances and rings skip to the end.
+        Settings.Global.putFloat(
+            RuntimeEnvironment.getApplication().contentResolver,
+            Settings.Global.ANIMATOR_DURATION_SCALE,
+            0f
+        )
         val intent = Intent(RuntimeEnvironment.getApplication(), ThemeShowcaseActivity::class.java)
             .putExtra("theme", style.name)
             .putExtra("route", route)

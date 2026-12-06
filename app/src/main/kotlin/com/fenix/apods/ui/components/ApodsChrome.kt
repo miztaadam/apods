@@ -80,6 +80,7 @@ fun ApodsCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val border = BorderStroke(1.dp, borderBrush)
+    val enteringModifier = modifier.apodsEntrance()
     if (onClick != null) {
         val reducedMotion = LocalReducedMotion.current
         val haptic = LocalHapticFeedback.current
@@ -102,7 +103,7 @@ fun ApodsCard(
             contentColor = contentColor,
             border = border,
             shadowElevation = shadowElevation,
-            modifier = modifier.graphicsLayer {
+            modifier = enteringModifier.graphicsLayer {
                 val s = scale.value
                 scaleX = s
                 scaleY = s
@@ -112,7 +113,7 @@ fun ApodsCard(
         }
     } else {
         Surface(
-            modifier = modifier,
+            modifier = enteringModifier,
             shape = shape,
             color = containerColor,
             contentColor = contentColor,
@@ -136,6 +137,7 @@ fun ApodsScreenHeader(
 ) {
     Row(
         modifier = modifier
+            .apodsEntrance()
             .fillMaxWidth()
             .padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -176,7 +178,9 @@ fun ApodsSectionLabel(
         text = text.uppercase(Locale.ROOT),
         style = MaterialTheme.typography.sectionLabel,
         color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
-        modifier = modifier.padding(start = 6.dp, top = 4.dp, bottom = 2.dp)
+        modifier = modifier
+            .apodsEntrance()
+            .padding(start = 6.dp, top = 4.dp, bottom = 2.dp)
     )
 }
 

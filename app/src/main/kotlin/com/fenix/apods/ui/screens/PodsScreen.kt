@@ -1,5 +1,14 @@
 package com.fenix.apods.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -67,8 +76,11 @@ import com.fenix.apods.ui.components.ApodsStudioSlider
 import com.fenix.apods.ui.components.BatteryRingsStrip
 import com.fenix.apods.ui.components.ListeningModeBar
 import com.fenix.apods.ui.components.StatusBanner
+import com.fenix.apods.ui.components.apodsDeviceGlowColor
 import com.fenix.apods.ui.theme.ApodsColors
+import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.LocalApodsDarkTheme
+import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.apodsSemanticAmber
 import com.fenix.apods.ui.theme.apodsSemanticCyan
 import com.fenix.apods.ui.theme.apodsSemanticGreen
@@ -297,15 +309,21 @@ private fun UnifiedHeroStageCard(
     val semanticAmber = apodsSemanticAmber()
     val phase = snapshot.connectionPhase
     val bleRssiDbm = snapshot.bleRssiDbm
-    val statusColor = when (phase) {
-        ConnectionPhase.READY -> semanticGreen
-        ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.primary
-        ConnectionPhase.CONNECTING_AUDIO,
-        ConnectionPhase.CONNECTING_AACP,
-        ConnectionPhase.HANDSHAKING,
-        ConnectionPhase.RECONNECTING -> semanticAmber
-        ConnectionPhase.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val reducedMotion = LocalReducedMotion.current
+    val statusColor by animateColorAsState(
+        targetValue = when (phase) {
+            ConnectionPhase.READY -> semanticGreen
+            ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.primary
+            ConnectionPhase.CONNECTING_AUDIO,
+            ConnectionPhase.CONNECTING_AACP,
+            ConnectionPhase.HANDSHAKING,
+            ConnectionPhase.RECONNECTING -> semanticAmber
+            ConnectionPhase.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = ApodsMotion.colorFade(reducedMotion),
+        label = "statusColor"
+    )
+    val glowColor = apodsDeviceGlowColor(phase)
     val statusLabel = when (phase) {
         ConnectionPhase.READY -> "Ready · ${tierShortLabel(snapshot.profileDriverTier)}"
         ConnectionPhase.BLE_NEARBY -> if (bleRssiDbm != null) "Nearby · $bleRssiDbm dBm" else "Nearby"
@@ -327,7 +345,7 @@ private fun UnifiedHeroStageCard(
                     }
                     val studioWash = Brush.radialGradient(
                         colors = listOf(
-                            statusColor.copy(alpha = if (isDark) 0.14f else 0.08f),
+                            glowColor.copy(alpha = if (isDark) 0.14f else 0.08f),
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.5f, size.height * 0.34f),
@@ -431,12 +449,27 @@ private fun UnifiedHeroStageCard(
                                         color = statusColor
                                     ) {}
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = statusLabel,
-                                        style = MaterialTheme.typography.labelMedium.tabular(),
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = statusColor
-                                    )
+                                    // The new state rolls up into the pill, which resizes to fit it.
+                                    AnimatedContent(
+                                        targetState = statusLabel,
+                                        transitionSpec = {
+                                            if (reducedMotion) {
+                                                fadeIn(tween(90)) togetherWith fadeOut(tween(90))
+                                            } else {
+                                                (fadeIn(tween(220, delayMillis = 60)) + slideInVertically { it / 2 }) togetherWith
+                                                    (fadeOut(tween(120)) + slideOutVertically { -it / 2 }) using
+                                                    SizeTransform(clip = false)
+                                            }
+                                        },
+                                        label = "statusLabel"
+                                    ) { label ->
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium.tabular(),
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = statusColor
+                                        )
+                                    }
                                 }
                             }
                             if (phase == ConnectionPhase.READY && bleRssiDbm != null) {
