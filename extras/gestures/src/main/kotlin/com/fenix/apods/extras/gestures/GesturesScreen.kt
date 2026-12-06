@@ -624,8 +624,7 @@ private fun MotionTelemetryHeroCard(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     TiltHorizonGauge(
                         relativePitch = postureState.currentTiltDegrees,
-                        yaw = reading?.orientation3?.toInt() ?: 0,
-                        roll = reading?.orientation2?.toInt() ?: 0,
+                        turnDegrees = postureState.currentTurnDegrees,
                         thresholdDegrees = postureThreshold,
                         isSlouching = postureState.isSlouching,
                         reducedMotion = reducedMotion,
@@ -660,8 +659,8 @@ private fun MotionTelemetryHeroCard(
                         accentColor = zoneTint
                     )
                     TelemetryRow(
-                        label = "Yaw / Roll",
-                        value = "${reading?.orientation3 ?: 0} / ${reading?.orientation2 ?: 0}"
+                        label = "Turn",
+                        value = formatTurn(postureState.currentTurnDegrees)
                     )
                     TelemetryRow(
                         label = "Vert Accel",
@@ -677,11 +676,19 @@ private fun MotionTelemetryHeroCard(
     }
 }
 
+private const val MAX_GAUGE_TURN_DEGREES = 45f
+
+/** "0°", "12° L" or "30° R" for a signed turn with left positive. */
+internal fun formatTurn(turnDegrees: Int): String = when {
+    turnDegrees > 0 -> "${turnDegrees}° L"
+    turnDegrees < 0 -> "${-turnDegrees}° R"
+    else -> "0°"
+}
+
 @Composable
 private fun TiltHorizonGauge(
     relativePitch: Int,
-    yaw: Int,
-    roll: Int,
+    turnDegrees: Int,
     thresholdDegrees: Int,
     isSlouching: Boolean,
     reducedMotion: Boolean,
@@ -690,8 +697,8 @@ private fun TiltHorizonGauge(
 ) {
     val safeThreshold = thresholdDegrees.coerceAtLeast(1).toFloat()
     val targetPitchNorm = (relativePitch.toFloat() / safeThreshold).coerceIn(-1.45f, 1.45f)
-    val targetYawNorm = (yaw.toFloat() / 6_000f).coerceIn(-1f, 1f)
-    val targetRollRad = ((roll.toFloat() / 8_000f).coerceIn(-0.45f, 0.45f)) * 0.6f
+    // A left turn moves the reticle left; 45 degrees reaches the edge.
+    val targetYawNorm = (-turnDegrees.toFloat() / MAX_GAUGE_TURN_DEGREES).coerceIn(-1f, 1f)
 
     val gaugeAnimSpec = remember(reducedMotion) {
         if (reducedMotion) {
@@ -709,11 +716,6 @@ private fun TiltHorizonGauge(
         targetValue = targetYawNorm,
         animationSpec = gaugeAnimSpec,
         label = "horizonYaw"
-    )
-    val rollRadState: State<Float> = animateFloatAsState(
-        targetValue = targetRollRad,
-        animationSpec = gaugeAnimSpec,
-        label = "horizonRoll"
     )
 
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
@@ -878,10 +880,10 @@ private fun TiltHorizonGauge(
                 // Dynamic horizon bar & yaw/pitch attitude reticle (0 heap allocations)
                 val pNorm = pitchNormState.value
                 val yNorm = yawNormState.value
-                val rRad = rollRadState.value
-
-                val cosR = cos(rRad)
-                val sinR = sin(rRad)
+                // The horizon stays level: a side lean has no reliable direction without knowing
+                // which way the face points, so only tilt and turn move the dial.
+                val cosR = 1f
+                val sinR = 0f
                 val pitchOffsetY = (pNorm / 1.45f) * pitchTravel
                 val yawOffsetX = yNorm * yawTravel
                 val horizonCenterY = center.y + pitchOffsetY

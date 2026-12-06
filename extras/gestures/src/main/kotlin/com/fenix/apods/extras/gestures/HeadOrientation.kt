@@ -60,25 +60,41 @@ fun RtBuddyEvent.MotionReading.headOrientation(): HeadOrientation =
  * This is the angle between the two "up" directions, so turning the head left or right does not
  * count, while tilting it forward, back or to the side does.
  */
+/** The rotation from [from] to [to] as a quaternion (w, x, y, z) with w >= 0, in the earbud's axes at [from]. */
+private fun relativeQuaternion(from: HeadOrientation, to: HeadOrientation): DoubleArray {
+    val a = from.quaternion()
+    val b = to.quaternion()
+    // conj(a) * b
+    val w = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    val x = a[0] * b[1] - a[1] * b[0] - a[2] * b[3] + a[3] * b[2]
+    val y = a[0] * b[2] + a[1] * b[3] - a[2] * b[0] - a[3] * b[1]
+    val z = a[0] * b[3] - a[1] * b[2] + a[2] * b[1] - a[3] * b[0]
+    // q and -q are the same rotation: take the short way round.
+    return if (w < 0.0) doubleArrayOf(-w, -x, -y, -z) else doubleArrayOf(w, x, y, z)
+}
+
+/**
+ * How far the head has turned between two orientations, about the vertical at [from], in degrees
+ * (-180 to 180). Turning left is positive. Tilting the head forward, back or sideways does not
+ * count: this is the twist part of a swing-twist split.
+ */
+fun turnDegreesBetween(from: HeadOrientation, to: HeadOrientation): Double {
+    val (w, x, y, z) = relativeQuaternion(from, to)
+    val up = from.upVector()
+    val alongUp = x * up[0] + y * up[1] + z * up[2]
+    if (alongUp == 0.0 && w == 0.0) return 0.0
+    var degrees = 2.0 * atan2(alongUp, w) * 180.0 / PI
+    if (degrees > 180.0) degrees -= 360.0
+    if (degrees < -180.0) degrees += 360.0
+    return degrees
+}
+
 /**
  * The rotation from [from] to [to] as a rotation vector in degrees (axis times angle), in the
  * earbud's own axes at [from].
  */
 internal fun rotationVectorDegrees(from: HeadOrientation, to: HeadOrientation): DoubleArray {
-    val a = from.quaternion()
-    val b = to.quaternion()
-    // conj(a) * b
-    var w = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
-    var x = a[0] * b[1] - a[1] * b[0] - a[2] * b[3] + a[3] * b[2]
-    var y = a[0] * b[2] + a[1] * b[3] - a[2] * b[0] - a[3] * b[1]
-    var z = a[0] * b[3] - a[1] * b[2] + a[2] * b[1] - a[3] * b[0]
-    if (w < 0.0) {
-        // q and -q are the same rotation: take the short way round.
-        w = -w
-        x = -x
-        y = -y
-        z = -z
-    }
+    val (w, x, y, z) = relativeQuaternion(from, to)
     val sinHalf = sqrt(x * x + y * y + z * z)
     if (sinHalf < 1e-12) return doubleArrayOf(0.0, 0.0, 0.0)
     val angleDegrees = 2.0 * atan2(sinHalf, w) * 180.0 / PI

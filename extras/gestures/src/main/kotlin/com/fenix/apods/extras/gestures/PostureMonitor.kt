@@ -27,6 +27,8 @@ data class PostureState(
     val calibratedBaseline: HeadOrientation? = null,
     /** Degrees the head is tilted away from [calibratedBaseline]; 0 until calibrated. */
     val currentTiltDegrees: Int = 0,
+    /** Degrees the head is turned from [calibratedBaseline], left positive; 0 until calibrated. */
+    val currentTurnDegrees: Int = 0,
     val isSlouching: Boolean = false,
     val slouchElapsedMs: Long = 0L,
     val lastAlertElapsedMs: Long? = null
@@ -56,6 +58,7 @@ class PostureMonitor(
             current.copy(
                 calibratedBaseline = upright,
                 currentTiltDegrees = 0,
+                currentTurnDegrees = 0,
                 isSlouching = false,
                 slouchElapsedMs = 0L
             )
@@ -70,12 +73,18 @@ class PostureMonitor(
         } else {
             tiltDegreesBetween(baseline, sample.headOrientation()).roundToInt()
         }
+        val turnDegrees = if (baseline == null) {
+            0
+        } else {
+            turnDegreesBetween(baseline, sample.headOrientation()).roundToInt()
+        }
         val now = sample.receivedAtElapsedMs
 
         if (!config.enabled || baseline == null) {
             slouchStartElapsedMs = null
             _state.value = current.copy(
                 currentTiltDegrees = tiltDegrees,
+                currentTurnDegrees = turnDegrees,
                 isSlouching = false,
                 slouchElapsedMs = 0L
             )
@@ -86,6 +95,7 @@ class PostureMonitor(
             slouchStartElapsedMs = null
             _state.value = current.copy(
                 currentTiltDegrees = tiltDegrees,
+                currentTurnDegrees = turnDegrees,
                 isSlouching = false,
                 slouchElapsedMs = 0L
             )
@@ -109,6 +119,7 @@ class PostureMonitor(
         return if (sustained && cooldownElapsed) {
             _state.value = current.copy(
                 currentTiltDegrees = tiltDegrees,
+                currentTurnDegrees = turnDegrees,
                 isSlouching = true,
                 slouchElapsedMs = elapsedMs,
                 lastAlertElapsedMs = now
@@ -117,6 +128,7 @@ class PostureMonitor(
         } else {
             _state.value = current.copy(
                 currentTiltDegrees = tiltDegrees,
+                currentTurnDegrees = turnDegrees,
                 isSlouching = true,
                 slouchElapsedMs = elapsedMs
             )

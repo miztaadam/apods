@@ -477,6 +477,44 @@ class HeadGestureAndPostureTest {
     }
 
     @Test
+    fun testTurnDegreesAreSignedWithLeftPositiveAndIgnoreTilt() {
+        fun orientation(x: Int, y: Int, z: Int) = HeadOrientation(x.toShort(), y.toShort(), z.toShort())
+        val level = orientation(0, 0, 0)
+        assertEquals(30, turnDegreesBetween(level, turnAngle(30.0, 0L).headOrientation()).roundToInt())
+        assertEquals(-25, turnDegreesBetween(level, turnAngle(-25.0, 0L).headOrientation()).roundToInt())
+        assertEquals(0, turnDegreesBetween(level, nodAngle(40.0, 0L).headOrientation()).roundToInt())
+
+        // Real AirPods Pro 3 readings: looking ahead, then turned left, then right.
+        val ahead = orientation(-26001, 6226, 9265)
+        assertEquals(97, turnDegreesBetween(ahead, orientation(-20541, -15477, 19550)).roundToInt())
+        assertEquals(-89, turnDegreesBetween(ahead, orientation(-15259, 23346, -5051)).roundToInt())
+        // Looking straight down from ahead is a tilt, not a turn.
+        val lookingDown = turnDegreesBetween(orientation(-25959, 6205, 9276), orientation(-27043, -1720, -269))
+        assertTrue("look down read as a ${lookingDown} degree turn", kotlin.math.abs(lookingDown) < 6.0)
+
+        assertEquals("0°", formatTurn(0))
+        assertEquals("12° L", formatTurn(12))
+        assertEquals("30° R", formatTurn(-30))
+    }
+
+    @Test
+    fun testPostureStateReportsTurnFromTheCalibratedBaseline() {
+        val monitor = PostureMonitor()
+        val config = PostureConfig(enabled = false)
+        monitor.feed(turnAngle(30.0, tMs = 500L), config)
+        assertEquals(0, monitor.state.value.currentTurnDegrees)
+
+        monitor.calibrate(HeadOrientation(0, 0, 0))
+        monitor.feed(turnAngle(30.0, tMs = 1_000L), config)
+        assertEquals(30, monitor.state.value.currentTurnDegrees)
+        assertEquals(0, monitor.state.value.currentTiltDegrees)
+
+        monitor.feed(turnAngle(-40.0, tMs = 1_500L), config.copy(enabled = true))
+        assertEquals(-40, monitor.state.value.currentTurnDegrees)
+        assertFalse(monitor.state.value.isSlouching)
+    }
+
+    @Test
     fun testPostureMonitorNeverAlertsBeforeCalibration() {
         val monitor = PostureMonitor()
         val config = PostureConfig(enabled = true, tiltThresholdDegrees = 20, sustainedDurationMs = 0L)
