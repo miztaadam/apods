@@ -10,6 +10,8 @@ import com.fenix.apods.extras.audiopro.translation.GeminiLiveTranslationEngine
 import com.fenix.apods.extras.audiopro.translation.InMemoryTranslationPreferencesStore
 import com.fenix.apods.extras.audiopro.translation.LiveTranslationCoordinator
 import com.fenix.apods.extras.audiopro.translation.OfflineMlKitTranslationEngine
+import com.fenix.apods.extras.audiopro.translation.RoutePlaybackController
+import com.fenix.apods.extras.audiopro.translation.RouteTrackHandle
 import com.fenix.apods.extras.audiopro.translation.TranscriptTurn
 import com.fenix.apods.extras.audiopro.translation.TranslatedAudioChunk
 import com.fenix.apods.extras.audiopro.translation.TranslationAudioRouter
@@ -30,7 +32,11 @@ import com.fenix.apods.protocol.model.PodSide
 import com.fenix.apods.protocol.model.StemPressEvent
 import com.fenix.apods.protocol.model.StemPressType
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +45,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -53,6 +60,10 @@ import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -123,6 +134,7 @@ class AudioProAndTranslationTest {
     private class FakeTranslationAudioRouter : TranslationAudioRouter {
         var startPhoneMicCalls = 0
         var stopPhoneMicCalls = 0
+        var beginPlaybackSessionCalls = 0
         var duckCalls = 0
         var restoreCalls = 0
         var releaseCalls = 0
@@ -134,6 +146,10 @@ class AudioProAndTranslationTest {
         val speakerPlayedChunks = mutableListOf<Pair<ByteArray, Int>>()
         val speakerGates = ArrayDeque<CompletableDeferred<Unit>>()
         var pendingSpeakerGate: CompletableDeferred<Unit>? = null
+
+        override fun beginPlaybackSession() {
+            beginPlaybackSessionCalls++
+        }
 
         override fun startPhoneMicCapture(onPcm16kChunk: (ByteArray) -> Unit): Boolean {
             startPhoneMicCalls++
@@ -193,6 +209,8 @@ class AudioProAndTranslationTest {
         var startCalls = 0
         var stopCalls = 0
         var startResult = true
+        var startThrowable: Throwable? = null
+        var emitDownloadingBeforeStart = false
         var startGate: CompletableDeferred<Boolean>? = null
         var lastConfig: TranslationConfig? = null
         val listenPcmChunks = mutableListOf<ByteArray>()
@@ -201,6 +219,15 @@ class AudioProAndTranslationTest {
         override suspend fun startSession(config: TranslationConfig): Boolean {
             startCalls++
             lastConfig = config
+            if (emitDownloadingBeforeStart) {
+                _statuses.emit(
+                    TranslationEngineStatus(
+                        isDownloadingModel = true,
+                        message = "Downloading translation model..."
+                    )
+                )
+            }
+            startThrowable?.let { throw it }
             val gate = startGate
             return gate?.await() ?: startResult
         }
@@ -876,6 +903,184 @@ class AudioProAndTranslationTest {
         assertTrue(coordinator.uiState.value.isAirPodsMicStreaming)
         assertEquals(0, audioRouter.startPhoneMicCalls)
         assertEquals(TranslationBackend.OFFLINE_MLKIT, coordinator.uiState.value.activeBackend)
+    }
+
+    @Test
+    fun testRoutePlaybackControllerDoesNotReleaseOnCallerDuringBlockedWriteAndSuppressesStaleChunksAfterStop() = runBlocking {
+        val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "audiopro-io-test")
+        }
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val ioScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+
+        try {
+            val writeEntered = CountDownLatch(1)
+            val allowWriteReturn = CountDownLatch(1)
+            val tracksCreated = AtomicInteger(0)
+
+            class FakeRouteTrackHandle(
+                private val blockFirstWrite: Boolean
+            ) : RouteTrackHandle {
+                override var isPlaying: Boolean = false
+                override var playbackHeadFrames: Long = 0L
+                val pauseCalls = AtomicInteger(0)
+                val flushCalls = AtomicInteger(0)
+                val stopCalls = AtomicInteger(0)
+                val releaseCalls = AtomicInteger(0)
+                val releasedLatch = CountDownLatch(1)
+                @Volatile
+                var releaseThreadName: String? = null
+                @Volatile
+                var writtenWhileBlocked = false
+                var totalBytesWritten = 0
+
+                override fun play() {
+                    isPlaying = true
+                }
+
+                override fun writeBlocking(bytes: ByteArray, offset: Int, size: Int): Int {
+                    if (blockFirstWrite && !writtenWhileBlocked) {
+                        writtenWhileBlocked = true
+                        writeEntered.countDown()
+                        allowWriteReturn.await(3, TimeUnit.SECONDS)
+                        return 0
+                    }
+                    totalBytesWritten += size
+                    playbackHeadFrames = totalBytesWritten / 2L
+                    return size
+                }
+
+                override fun pause() {
+                    pauseCalls.incrementAndGet()
+                    isPlaying = false
+                }
+
+                override fun flush() {
+                    flushCalls.incrementAndGet()
+                }
+
+                override fun stop() {
+                    stopCalls.incrementAndGet()
+                    isPlaying = false
+                }
+
+                override fun release() {
+                    releaseCalls.incrementAndGet()
+                    releaseThreadName = Thread.currentThread().name
+                    releasedLatch.countDown()
+                }
+            }
+
+            val createdTracks = mutableListOf<Pair<Int, FakeRouteTrackHandle>>()
+
+            val controller = RoutePlaybackController(
+                scope = ioScope,
+                ioDispatcher = ioDispatcher,
+                trackFactory = { _, _ ->
+                    val idx = tracksCreated.incrementAndGet()
+                    val handle = FakeRouteTrackHandle(blockFirstWrite = (idx == 1))
+                    createdTracks += idx to handle
+                    handle
+                }
+            )
+
+            val callerThreadName = Thread.currentThread().name
+            // 1) Start blocked WRITE_BLOCKING stream on ioDispatcher.
+            val streamJob = ioScope.launch {
+                controller.stream(
+                    channel = TranslationChannel.SPEAK_TO_PHONE_SPEAKER,
+                    pcm16Bytes = ByteArray(128) { 0x11 },
+                    sampleRateHz = 24_000
+                )
+            }
+            assertTrue("Timed out waiting to enter writeBlocking", writeEntered.await(3, TimeUnit.SECONDS))
+            val track1 = createdTracks.single().second
+
+            // 2) Call stopAudioPlayback() on non-IO caller thread while writeBlocking is blocked:
+            //    must immediately pause()+flush() WITHOUT calling release() synchronously!
+            controller.stopAudioPlayback()
+            assertEquals(1, track1.pauseCalls.get())
+            assertEquals(1, track1.flushCalls.get())
+            assertEquals(
+                "track.release() must NEVER run synchronously outside route.mutex / on caller thread while writeBlocking runs",
+                0,
+                track1.releaseCalls.get()
+            )
+
+            // 3) Unblock writeBlocking -> release() executes strictly on ioDispatcher after write returns.
+            allowWriteReturn.countDown()
+            streamJob.join()
+            assertTrue(track1.releasedLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(1, track1.releaseCalls.get())
+            assertTrue(track1.releaseThreadName.orEmpty().startsWith("audiopro-io-test"))
+            assertFalse(track1.releaseThreadName == callerThreadName)
+
+            // 4) Stale chunk popped right before stop must NOT reset playbackStopped or allocate a new track!
+            controller.stream(
+                channel = TranslationChannel.SPEAK_TO_PHONE_SPEAKER,
+                pcm16Bytes = ByteArray(128) { 0x22 },
+                sampleRateHz = 24_000
+            )
+            assertEquals(1, tracksCreated.get())
+
+            // 5) Starting the next session explicitly unlocks playback and drains on ioDispatcher.
+            controller.beginPlaybackSession()
+            controller.stream(
+                channel = TranslationChannel.SPEAK_TO_PHONE_SPEAKER,
+                pcm16Bytes = ByteArray(128) { 0x33 },
+                sampleRateHz = 24_000
+            )
+            controller.drain(TranslationChannel.SPEAK_TO_PHONE_SPEAKER)
+            assertEquals(2, tracksCreated.get())
+            val track2 = createdTracks.last().second
+            assertEquals(128, track2.totalBytesWritten)
+            assertTrue(track2.releasedLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(track2.releaseThreadName.orEmpty().startsWith("audiopro-io-test"))
+        } finally {
+            ioScope.cancel()
+            ioDispatcher.close()
+            ioExecutor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun testStartExceptionResetsDownloadingFlagAndCallsBeginPlaybackSession() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport()
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine().apply {
+            emitDownloadingBeforeStart = true
+            startThrowable = IllegalStateException("download interrupted")
+        }
+
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { null },
+            foregroundStateProvider = ForegroundStateProvider { true },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        assertFalse(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertFalse(coordinator.uiState.value.isActive)
+        assertFalse(coordinator.uiState.value.isDownloadingModel)
+        assertEquals(1, offlineEngine.stopCalls)
+        assertTrue(coordinator.uiState.value.statusMessage.orEmpty().contains("download interrupted"))
+        assertEquals(0, audioRouter.beginPlaybackSessionCalls)
+
+        offlineEngine.emitDownloadingBeforeStart = false
+        offlineEngine.startThrowable = null
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertTrue(coordinator.uiState.value.isActive)
+        assertEquals(1, audioRouter.beginPlaybackSessionCalls)
     }
 
     private fun shortsToLeBytes(samples: ShortArray): ByteArray {

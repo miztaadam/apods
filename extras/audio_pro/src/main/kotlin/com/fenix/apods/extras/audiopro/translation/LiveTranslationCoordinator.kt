@@ -34,7 +34,9 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -137,6 +139,7 @@ class EngineTranslationTransport(
 interface TranslationAudioRouter {
     fun startPhoneMicCapture(onPcm16kChunk: (ByteArray) -> Unit): Boolean
     fun stopPhoneMicCapture()
+    fun beginPlaybackSession() {}
     suspend fun playToAirPods(pcm16Bytes: ByteArray, sampleRateHz: Int)
     suspend fun playToPhoneSpeaker(pcm16Bytes: ByteArray, sampleRateHz: Int)
     suspend fun drainPlayback(channel: TranslationChannel) {}
@@ -144,6 +147,251 @@ interface TranslationAudioRouter {
     fun duckMediaVolume()
     fun restoreMediaVolume()
     fun release()
+}
+
+internal interface RouteTrackHandle {
+    val isPlaying: Boolean
+    val playbackHeadFrames: Long
+    fun play()
+    fun writeBlocking(bytes: ByteArray, offset: Int, size: Int): Int
+    fun pause()
+    fun flush()
+    fun stop()
+    fun release()
+}
+
+private class AndroidAudioTrackHandle(
+    private val track: AudioTrack
+) : RouteTrackHandle {
+    override val isPlaying: Boolean
+        get() = track.playState == AudioTrack.PLAYSTATE_PLAYING
+
+    override val playbackHeadFrames: Long
+        get() = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+
+    override fun play() {
+        track.play()
+    }
+
+    override fun writeBlocking(bytes: ByteArray, offset: Int, size: Int): Int =
+        track.write(bytes, offset, size, AudioTrack.WRITE_BLOCKING)
+
+    override fun pause() {
+        track.pause()
+    }
+
+    override fun flush() {
+        track.flush()
+    }
+
+    override fun stop() {
+        track.stop()
+    }
+
+    override fun release() {
+        track.release()
+    }
+}
+
+/**
+ * Coordinates serialized per-route `AudioTrack` reuse, playback-head draining, and non-blocking
+ * stop interrupts so `release()` always executes under `route.mutex` on [ioDispatcher] while an
+ * explicit playback generation prevents stale chunks from reviving playback after stop.
+ */
+internal class RoutePlaybackController(
+    private val scope: CoroutineScope,
+    private val ioDispatcher: CoroutineDispatcher,
+    private val trackFactory: (sampleRateHz: Int, preferredDevice: AudioDeviceInfo?) -> RouteTrackHandle
+) {
+    private class RouteAudioStream {
+        val mutex = Mutex()
+        val trackLock = Any()
+        var track: RouteTrackHandle? = null
+        var sampleRateHz: Int = 0
+        var totalFramesWritten: Long = 0L
+        var trackGeneration: Int = 0
+    }
+
+    private val airPodsStream = RouteAudioStream()
+    private val speakerStream = RouteAudioStream()
+
+    private val sessionLock = Any()
+    private val playbackGeneration = AtomicInteger(0)
+
+    @Volatile
+    private var playbackStopped = false
+
+    fun beginPlaybackSession() {
+        synchronized(sessionLock) {
+            playbackGeneration.incrementAndGet()
+            playbackStopped = false
+        }
+    }
+
+    suspend fun stream(
+        channel: TranslationChannel,
+        pcm16Bytes: ByteArray,
+        sampleRateHz: Int,
+        preferredDeviceProvider: () -> AudioDeviceInfo? = { null }
+    ) = withContext(ioDispatcher) {
+        if (pcm16Bytes.isEmpty()) return@withContext
+        val route = routeFor(channel)
+        val safeRate = sampleRateHz.coerceIn(8_000, 96_000)
+
+        route.mutex.withLock {
+            val activeGen = playbackGeneration.get()
+            if (playbackStopped) return@withLock
+
+            val existing = synchronized(route.trackLock) { route.track }
+            if (existing != null) {
+                if (route.trackGeneration != activeGen) {
+                    releaseRouteTrackLocked(route)
+                } else if (route.sampleRateHz != safeRate) {
+                    drainAndResetRouteLocked(route, activeGen)
+                }
+            }
+
+            if (playbackStopped || playbackGeneration.get() != activeGen) return@withLock
+
+            val track = synchronized(route.trackLock) { route.track } ?: run {
+                val created = trackFactory(safeRate, preferredDeviceProvider())
+                if (playbackStopped || playbackGeneration.get() != activeGen) {
+                    runCatching { created.release() }
+                    return@withLock
+                }
+                synchronized(route.trackLock) {
+                    route.track = created
+                }
+                route.sampleRateHz = safeRate
+                route.totalFramesWritten = 0L
+                route.trackGeneration = activeGen
+                created
+            }
+
+            if (!track.isPlaying) {
+                track.play()
+            }
+
+            try {
+                var offset = 0
+                while (!playbackStopped &&
+                    playbackGeneration.get() == activeGen &&
+                    coroutineContext.isActive &&
+                    offset < pcm16Bytes.size
+                ) {
+                    val chunk = minOf(STREAM_WRITE_CHUNK_BYTES, pcm16Bytes.size - offset)
+                    val written = track.writeBlocking(pcm16Bytes, offset, chunk)
+                    if (written <= 0) break
+                    offset += written
+                    route.totalFramesWritten += (written / 2L)
+                }
+            } finally {
+                if (playbackStopped || playbackGeneration.get() != activeGen || !coroutineContext.isActive) {
+                    releaseRouteTrackLocked(route)
+                }
+            }
+        }
+    }
+
+    suspend fun drain(channel: TranslationChannel) {
+        val route = routeFor(channel)
+        withContext(ioDispatcher) {
+            route.mutex.withLock {
+                val activeGen = playbackGeneration.get()
+                drainAndResetRouteLocked(route, activeGen)
+            }
+        }
+    }
+
+    fun stopAudioPlayback() {
+        val stopGen = synchronized(sessionLock) {
+            playbackStopped = true
+            playbackGeneration.incrementAndGet()
+        }
+        interruptRoute(airPodsStream)
+        interruptRoute(speakerStream)
+        scope.launch(ioDispatcher + NonCancellable) {
+            releaseRouteOnStop(airPodsStream, stopGen)
+            releaseRouteOnStop(speakerStream, stopGen)
+        }
+    }
+
+    private fun interruptRoute(route: RouteAudioStream) {
+        synchronized(route.trackLock) {
+            val track = route.track ?: return
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+        }
+    }
+
+    private suspend fun releaseRouteOnStop(route: RouteAudioStream, stopGen: Int) {
+        route.mutex.withLock {
+            val hasTrack = synchronized(route.trackLock) { route.track != null }
+            if (hasTrack && (playbackStopped || route.trackGeneration < stopGen)) {
+                releaseRouteTrackLocked(route)
+            }
+        }
+    }
+
+    private suspend fun drainAndResetRouteLocked(route: RouteAudioStream, expectedGen: Int) {
+        val track = synchronized(route.trackLock) { route.track } ?: return
+        val writtenFrames = route.totalFramesWritten
+        val rate = route.sampleRateHz.coerceAtLeast(8_000)
+
+        try {
+            if (route.trackGeneration == expectedGen &&
+                !playbackStopped &&
+                playbackGeneration.get() == expectedGen &&
+                writtenFrames > 0L
+            ) {
+                // In MODE_STREAM, stop() marks end-of-stream so buffered audio drains cleanly.
+                runCatching { track.stop() }
+                val startHead = runCatching { track.playbackHeadFrames }.getOrDefault(writtenFrames)
+                val remainingFrames = (writtenFrames - startHead).coerceAtLeast(0L)
+                if (remainingFrames > 0L) {
+                    val maxWaitMs = ((remainingFrames * 1_000L) / rate + 350L).coerceIn(150L, 4_000L)
+                    var elapsedMs = 0L
+                    while (!playbackStopped &&
+                        playbackGeneration.get() == expectedGen &&
+                        currentCoroutineContext().isActive &&
+                        elapsedMs < maxWaitMs
+                    ) {
+                        val head = runCatching { track.playbackHeadFrames }.getOrDefault(writtenFrames)
+                        if (head >= writtenFrames) break
+                        delay(DRAIN_POLL_INTERVAL_MS)
+                        elapsedMs += DRAIN_POLL_INTERVAL_MS
+                    }
+                }
+            }
+        } finally {
+            releaseRouteTrackLocked(route)
+        }
+    }
+
+    private fun releaseRouteTrackLocked(route: RouteAudioStream) {
+        val track = synchronized(route.trackLock) {
+            val existing = route.track
+            route.track = null
+            existing
+        } ?: return
+        route.sampleRateHz = 0
+        route.totalFramesWritten = 0L
+        route.trackGeneration = 0
+        runCatching { track.pause() }
+        runCatching { track.flush() }
+        runCatching { track.stop() }
+        runCatching { track.release() }
+    }
+
+    private fun routeFor(channel: TranslationChannel): RouteAudioStream = when (channel) {
+        TranslationChannel.LISTEN_TO_AIRPODS -> airPodsStream
+        TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> speakerStream
+    }
+
+    private companion object {
+        const val STREAM_WRITE_CHUNK_BYTES: Int = 4096
+        const val DRAIN_POLL_INTERVAL_MS: Long = 15L
+    }
 }
 
 /**
@@ -157,14 +405,6 @@ class AndroidTranslationAudioRouter(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : TranslationAudioRouter {
 
-    private class RouteAudioStream {
-        val mutex = Mutex()
-        @Volatile
-        var track: AudioTrack? = null
-        var sampleRateHz: Int = 0
-        var totalFramesWritten: Long = 0L
-    }
-
     private val appContext = context.applicationContext
     private val audioManager: AudioManager? =
         appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -173,11 +413,13 @@ class AndroidTranslationAudioRouter(
     private var micRecordJob: Job? = null
     private var activeRecorder: AudioRecord? = null
 
-    private val airPodsStream = RouteAudioStream()
-    private val speakerStream = RouteAudioStream()
-
-    @Volatile
-    private var playbackStopped = false
+    private val playbackController = RoutePlaybackController(
+        scope = scope,
+        ioDispatcher = ioDispatcher,
+        trackFactory = { sampleRateHz, preferredDevice ->
+            AndroidAudioTrackHandle(createRouteTrack(sampleRateHz, preferredDevice))
+        }
+    )
 
     private val duckLock = Any()
     private var savedMusicVolume: Int? = null
@@ -267,79 +509,39 @@ class AndroidTranslationAudioRouter(
         }
     }
 
+    override fun beginPlaybackSession() {
+        playbackController.beginPlaybackSession()
+    }
+
     override suspend fun playToAirPods(pcm16Bytes: ByteArray, sampleRateHz: Int) {
-        val preferredBt = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-        }
-        streamToRoute(
-            route = airPodsStream,
+        playbackController.stream(
+            channel = TranslationChannel.LISTEN_TO_AIRPODS,
             pcm16Bytes = pcm16Bytes,
             sampleRateHz = sampleRateHz,
-            preferredDevice = preferredBt
+            preferredDeviceProvider = {
+                audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+            }
         )
     }
 
     override suspend fun playToPhoneSpeaker(pcm16Bytes: ByteArray, sampleRateHz: Int) {
-        val speaker = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-        }
-        streamToRoute(
-            route = speakerStream,
+        playbackController.stream(
+            channel = TranslationChannel.SPEAK_TO_PHONE_SPEAKER,
             pcm16Bytes = pcm16Bytes,
             sampleRateHz = sampleRateHz,
-            preferredDevice = speaker
+            preferredDeviceProvider = {
+                audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+            }
         )
     }
 
     override suspend fun drainPlayback(channel: TranslationChannel) {
-        val route = when (channel) {
-            TranslationChannel.LISTEN_TO_AIRPODS -> airPodsStream
-            TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> speakerStream
-        }
-        withContext(ioDispatcher) {
-            route.mutex.withLock {
-                drainAndResetRouteLocked(route)
-            }
-        }
-    }
-
-    private suspend fun streamToRoute(
-        route: RouteAudioStream,
-        pcm16Bytes: ByteArray,
-        sampleRateHz: Int,
-        preferredDevice: AudioDeviceInfo?
-    ) = withContext(ioDispatcher) {
-        if (pcm16Bytes.isEmpty()) return@withContext
-        playbackStopped = false
-        val safeRate = sampleRateHz.coerceIn(8_000, 96_000)
-
-        route.mutex.withLock {
-            if (playbackStopped) return@withLock
-            val existing = route.track
-            if (existing != null && route.sampleRateHz != safeRate) {
-                drainAndResetRouteLocked(route)
-            }
-
-            val track = route.track ?: createRouteTrack(safeRate, preferredDevice).also {
-                route.track = it
-                route.sampleRateHz = safeRate
-                route.totalFramesWritten = 0L
-            }
-
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                track.play()
-            }
-
-            var offset = 0
-            while (!playbackStopped && coroutineContext.isActive && offset < pcm16Bytes.size) {
-                val chunk = minOf(STREAM_WRITE_CHUNK_BYTES, pcm16Bytes.size - offset)
-                val written = track.write(pcm16Bytes, offset, chunk, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) break
-                offset += written
-                route.totalFramesWritten += (written / 2L)
-            }
-        }
+        playbackController.drain(channel)
     }
 
     private fun createRouteTrack(
@@ -377,56 +579,8 @@ class AndroidTranslationAudioRouter(
             }
     }
 
-    private suspend fun drainAndResetRouteLocked(route: RouteAudioStream) {
-        val track = route.track ?: return
-        val writtenFrames = route.totalFramesWritten
-        val rate = route.sampleRateHz.coerceAtLeast(8_000)
-
-        try {
-            if (!playbackStopped && writtenFrames > 0L) {
-                // In MODE_STREAM, stop() marks end-of-stream so buffered audio drains cleanly.
-                runCatching { track.stop() }
-                val startHead = runCatching {
-                    track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
-                }.getOrDefault(writtenFrames)
-                val remainingFrames = (writtenFrames - startHead).coerceAtLeast(0L)
-                if (remainingFrames > 0L) {
-                    val maxWaitMs = ((remainingFrames * 1_000L) / rate + 350L).coerceIn(150L, 4_000L)
-                    var elapsedMs = 0L
-                    while (!playbackStopped && elapsedMs < maxWaitMs) {
-                        val head = runCatching {
-                            track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
-                        }.getOrDefault(writtenFrames)
-                        if (head >= writtenFrames) break
-                        delay(DRAIN_POLL_INTERVAL_MS)
-                        elapsedMs += DRAIN_POLL_INTERVAL_MS
-                    }
-                }
-            }
-        } finally {
-            route.track = null
-            route.sampleRateHz = 0
-            route.totalFramesWritten = 0L
-            runCatching { track.stop() }
-            runCatching { track.release() }
-        }
-    }
-
     override fun stopAudioPlayback() {
-        playbackStopped = true
-        stopRouteImmediate(airPodsStream)
-        stopRouteImmediate(speakerStream)
-    }
-
-    private fun stopRouteImmediate(route: RouteAudioStream) {
-        val track = route.track ?: return
-        route.track = null
-        route.sampleRateHz = 0
-        route.totalFramesWritten = 0L
-        runCatching { track.pause() }
-        runCatching { track.flush() }
-        runCatching { track.stop() }
-        runCatching { track.release() }
+        playbackController.stopAudioPlayback()
     }
 
     override fun duckMediaVolume() {
@@ -484,8 +638,6 @@ class AndroidTranslationAudioRouter(
     private companion object {
         const val PHONE_MIC_SAMPLE_RATE_HZ: Int = 16_000
         const val PHONE_MIC_CHUNK_BYTES: Int = 1280 // 40ms @ 16kHz 16-bit mono
-        const val STREAM_WRITE_CHUNK_BYTES: Int = 4096
-        const val DRAIN_POLL_INTERVAL_MS: Long = 15L
         const val DUCK_RATIO: Float = 0.25f
     }
 }
@@ -713,14 +865,22 @@ class LiveTranslationCoordinator(
         val started = try {
             plan.engine.startSession(plan.config)
         } catch (ce: CancellationException) {
-            stateMutex.withLock {
-                if (sessionToken.get() == plan.token) {
-                    isStarting = false
-                    cancelEngineCollectors()
-                    activeEngine = null
+            withContext(NonCancellable) {
+                stateMutex.withLock {
+                    if (sessionToken.get() == plan.token) {
+                        isStarting = false
+                        cancelEngineCollectors()
+                        activeEngine = null
+                        _uiState.update {
+                            it.copy(
+                                isActive = false,
+                                isDownloadingModel = false
+                            )
+                        }
+                    }
                 }
+                runCatching { plan.engine.stopSession() }
             }
-            runCatching { plan.engine.stopSession() }
             throw ce
         } catch (t: Throwable) {
             stateMutex.withLock {
@@ -728,11 +888,16 @@ class LiveTranslationCoordinator(
                     isStarting = false
                     cancelEngineCollectors()
                     activeEngine = null
+                    _uiState.update {
+                        it.copy(
+                            isActive = false,
+                            isDownloadingModel = false,
+                            statusMessage = "Translation backend error: ${t.message ?: "start failed"}"
+                        )
+                    }
                 }
             }
-            _uiState.update {
-                it.copy(statusMessage = "Translation backend error: ${t.message ?: "start failed"}")
-            }
+            runCatching { plan.engine.stopSession() }
             return false
         }
 
@@ -817,6 +982,7 @@ class LiveTranslationCoordinator(
                 }
             }
             runCatching { audioRouter.duckMediaVolume() }
+            runCatching { audioRouter.beginPlaybackSession() }
 
             _uiState.update {
                 it.copy(
