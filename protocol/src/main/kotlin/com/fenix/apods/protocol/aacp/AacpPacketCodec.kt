@@ -342,8 +342,8 @@ object AacpPacketCodec {
     private fun decodeInformation(raw: ByteArray, opcode: Byte): AacpEvent {
         if (raw.size < 8) return AacpEvent.Unknown(opcode, raw.copyOf())
         val fields = ArrayList<String>(11)
-        var start = 8
-        for (i in 8 until raw.size) {
+        var start = informationStringsOffset(raw)
+        for (i in start until raw.size) {
             if (raw[i] == 0x00.toByte()) {
                 fields.add(String(raw, start, i - start, Charsets.UTF_8))
                 start = i + 1
@@ -390,6 +390,23 @@ object AacpPacketCodec {
             pos += 4 + keyLen
         }
         return AacpEvent.MagicKeys(irk = irk, encKey = encKey)
+    }
+
+    /**
+     * AirPods Pro 3 send `04 00 04 00 1D 00 | 02 | len16 LE | 04 00 | strings…`, where len16 counts
+     * every byte from offset 9. Strings then start at offset 11; anything else keeps the legacy
+     * offset 8. The length may exceed what is present if a split frame was flushed early.
+     */
+    fun informationStringsOffset(raw: ByteArray): Int {
+        if (raw.size >= 11 &&
+            raw[6] == 0x02.toByte() &&
+            raw[9] == 0x04.toByte() &&
+            raw[10] == 0x00.toByte()
+        ) {
+            val len = (raw[7].toInt() and 0xFF) or ((raw[8].toInt() and 0xFF) shl 8)
+            if (len >= raw.size - 9) return 11
+        }
+        return 8
     }
 
     private fun decodeStemPress(raw: ByteArray, opcode: Byte): AacpEvent {

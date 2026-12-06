@@ -425,6 +425,44 @@ class AacpFramerAndCodecTest {
         assertArrayEquals(connectPacket, connectFrames[0])
     }
 
+    @Test
+    fun testDecodeInformationFromAirPodsPro3WireLayout() {
+        // Structure of a real AirPods Pro 3 (A3064) 0x1D packet captured on the X10, 2026-12-06:
+        // 04 00 04 00 1D 00 | 02 | len16 LE (bytes from offset 9) | 04 00 | NUL-terminated strings,
+        // then a 32-byte binary blob and two trailing strings. Name and serials are placeholders.
+        val strings = listOf(
+            "Test’s Pro 3", "A3064", "Apple Inc.", "XX0000000A",
+            "91.3431046004000000.29", "91.3431046004000000.29", "1.0.0",
+            "com.apple.accessory.updater.app.71", "XXXXX00000X0000XXA", "XXXXX00000X0000XXB", "9503472"
+        )
+        val nul = byteArrayOf(0x00)
+        val stringBytes = strings.fold(ByteArray(0)) { acc, s -> acc + s.toByteArray(Charsets.UTF_8) + nul }
+        val blob = ByteArray(32) { (0xA1 + it).toByte() }
+        val trailer = "1234567890".toByteArray() + nul + "1234567890".toByteArray() + nul
+        val afterLength = byteArrayOf(0x04, 0x00) + stringBytes + blob + trailer
+        val len = afterLength.size // length field counts every byte from offset 9
+        val packet = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x1D, 0x00, 0x02, (len and 0xFF).toByte(), (len shr 8).toByte()) +
+            afterLength
+
+        val event = AacpPacketCodec.decode(packet) as AacpEvent.DeviceInfo
+        assertEquals(
+            DeviceMetadata(
+                name = "Test’s Pro 3",
+                modelNumber = "A3064",
+                manufacturer = "Apple Inc.",
+                serialNumber = "XX0000000A",
+                firmwareVersion1 = "91.3431046004000000.29",
+                firmwareVersion2 = "91.3431046004000000.29",
+                hardwareRevision = "1.0.0",
+                updaterId = "com.apple.accessory.updater.app.71",
+                leftSerialNumber = "XXXXX00000X0000XXA",
+                rightSerialNumber = "XXXXX00000X0000XXB",
+                version3 = "9503472"
+            ),
+            event.metadata
+        )
+    }
+
     private fun buildInformationPacket(
         name: String,
         modelNumber: String,

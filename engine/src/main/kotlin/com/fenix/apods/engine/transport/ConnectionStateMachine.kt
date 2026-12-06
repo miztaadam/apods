@@ -785,7 +785,8 @@ class ConnectionStateMachine(
         if (bytes.last() != 0x00.toByte()) return false
 
         var nulCount = 0
-        for (i in (headerIndex + 8) until bytes.size) {
+        val stringsOffset = AacpPacketCodec.informationStringsOffset(bytes.copyOfRange(headerIndex, bytes.size))
+        for (i in (headerIndex + stringsOffset) until bytes.size) {
             if (bytes[i] == 0x00.toByte()) {
                 nulCount++
             }
