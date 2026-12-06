@@ -194,17 +194,16 @@ fun AudioScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("On-Chip 3-Band EQ", style = MaterialTheme.typography.titleMedium)
+                            Text("3-Band EQ", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "Stored in AirPods hardware DSP",
+                                text = phoneEqStatus(eq.enabled, uiState.phoneEqAttachedSessions),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Switch(
                             checked = eq.enabled,
-                            onCheckedChange = onCustomEqEnabledChanged,
-                            enabled = isReady
+                            onCheckedChange = onCustomEqEnabledChanged
                         )
                     }
 
@@ -231,7 +230,6 @@ fun AudioScreen(
                             FilterChip(
                                 selected = selected,
                                 onClick = { onApplyCustomEqPreset(preset) },
-                                enabled = isReady,
                                 shape = RoundedCornerShape(999.dp),
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
@@ -253,21 +251,21 @@ fun AudioScreen(
                     LabeledIntSlider(
                         label = "Low",
                         value = eq.low,
-                        enabled = isReady && eq.enabled,
+                        enabled = eq.enabled,
                         accentColor = eqAccent,
                         onValueChange = { onCustomEqBandsChanged(it, eq.mid, eq.high) }
                     )
                     LabeledIntSlider(
                         label = "Mid",
                         value = eq.mid,
-                        enabled = isReady && eq.enabled,
+                        enabled = eq.enabled,
                         accentColor = eqAccent,
                         onValueChange = { onCustomEqBandsChanged(eq.low, it, eq.high) }
                     )
                     LabeledIntSlider(
                         label = "High",
                         value = eq.high,
-                        enabled = isReady && eq.enabled,
+                        enabled = eq.enabled,
                         accentColor = eqAccent,
                         onValueChange = { onCustomEqBandsChanged(eq.low, eq.mid, it) }
                     )
@@ -911,4 +909,12 @@ private fun rememberSpatializerStatus(context: Context): SpatializerStatus {
     }
 
     return status
+}
+
+/** Status line for the phone-side EQ card. */
+internal fun phoneEqStatus(enabled: Boolean, attachedSessions: Int): String = when {
+    !enabled -> "Applied on this phone to music apps"
+    attachedSessions == 0 -> "On. Starts when a music app plays"
+    attachedSessions == 1 -> "On for 1 music app"
+    else -> "On for $attachedSessions music apps"
 }

@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.fenix.apods.engine.ApodsEngine
+import com.fenix.apods.engine.audio.PhoneEqualizer
 import com.fenix.apods.engine.audio.ProfileResult
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.EarDetectionPolicy
@@ -130,6 +131,8 @@ data class ApodsUiState(
     val adaptiveStrengthSlider: Int = 50,
     val ppeCapSlider: Int = 0,
     val customEqDraft: CustomEq = CustomEq(enabled = false, low = 50, mid = 50, high = 50),
+    /** Music sessions the phone-side EQ is currently applied to. */
+    val phoneEqAttachedSessions: Int = 0,
     val accommodationDraft: HeadphoneAccommodation = HeadphoneAccommodation(
         eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 50f },
         mediaEnabled = false,
@@ -150,6 +153,7 @@ interface ApodsActions {
     val diagnostics: StateFlow<List<PacketLogEntry>>
     val events: SharedFlow<AacpEvent>
     val confirmedControls: StateFlow<Map<ControlId, ByteArray>>
+    val phoneEq: StateFlow<PhoneEqualizer.State>
     var earDetectionPolicy: EarDetectionPolicy
     var autoConnectEnabled: Boolean
     var shizukuFallbackEnabled: Boolean
@@ -169,7 +173,7 @@ interface ApodsActions {
     suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult
     suspend fun setPpeCapLevel(capLevel: Int): CommandResult
     suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult
-    suspend fun setCustomEq(eq: CustomEq): Boolean
+    fun setPhoneEq(eq: CustomEq)
     suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean
     suspend fun renameAirPods(name: String): Boolean
     suspend fun setControl(id: ControlId, value: ByteArray): CommandResult
@@ -186,6 +190,7 @@ class EngineApodsActions(
     override val diagnostics: StateFlow<List<PacketLogEntry>> = engine.diagnostics
     override val events: SharedFlow<AacpEvent> = engine.events
     override val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = engine.confirmedControls
+    override val phoneEq: StateFlow<PhoneEqualizer.State> = engine.phoneEqualizer.state
 
     override var earDetectionPolicy: EarDetectionPolicy
         get() = engine.earDetectionPolicy
@@ -223,7 +228,7 @@ class EngineApodsActions(
     override suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult = engine.setPpe(enabled, capLevel)
     override suspend fun setPpeCapLevel(capLevel: Int): CommandResult = engine.setPpeCapLevel(capLevel)
     override suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult = engine.setDynamicEndOfCharge(enabled)
-    override suspend fun setCustomEq(eq: CustomEq): Boolean = engine.setCustomEq(eq)
+    override fun setPhoneEq(eq: CustomEq) = engine.phoneEqualizer.update(eq)
     override suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean =
         engine.setHeadphoneAccommodation(accommodation)
     override suspend fun renameAirPods(name: String): Boolean = engine.renameAirPods(name)
@@ -252,7 +257,6 @@ class ApodsViewModel(
 
     val diagnostics: StateFlow<List<PacketLogEntry>> = actions.diagnostics
 
-    private var lastObservedHardwareCustomEq: CustomEq = actions.snapshot.value.customEq
     private var lastObservedHardwareAccommodation: HeadphoneAccommodation? =
         actions.snapshot.value.headphoneAccommodation
     private var accommodationDirty: Boolean = false
@@ -273,7 +277,8 @@ class ApodsViewModel(
             snapshot = actions.snapshot.value,
             adaptiveStrengthSlider = actions.snapshot.value.adaptiveStrength.coerceIn(0, 100),
             ppeCapSlider = actions.snapshot.value.ppeCapLevel.coerceIn(0, 100),
-            customEqDraft = actions.snapshot.value.customEq,
+            customEqDraft = actions.phoneEq.value.settings,
+            phoneEqAttachedSessions = actions.phoneEq.value.attachedSessions,
             accommodationDraft = actions.snapshot.value.headphoneAccommodation
                 ?: HeadphoneAccommodation(
                     eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 50f },
@@ -292,12 +297,12 @@ class ApodsViewModel(
     private var localErrorBanner: String? = null
     private var adaptiveDebounceJob: Job? = null
     private var ppeCapDebounceJob: Job? = null
-    private var customEqDebounceJob: Job? = null
     private var chimeVolumeDebounceJob: Job? = null
     private var inCaseToneVolumeDebounceJob: Job? = null
 
     init {
         observeSnapshot()
+        observePhoneEq()
         observeConfirmedControls()
         observeEvents()
     }
@@ -305,11 +310,6 @@ class ApodsViewModel(
     private fun observeSnapshot() {
         viewModelScope.launch {
             actions.snapshot.collect { snap ->
-                val hwCustomEqChanged = snap.customEq != lastObservedHardwareCustomEq
-                if (hwCustomEqChanged) {
-                    lastObservedHardwareCustomEq = snap.customEq
-                }
-
                 val incomingAcc = snap.headphoneAccommodation
                 val hwAccChanged = incomingAcc != null && incomingAcc != lastObservedHardwareAccommodation
                 if (hwAccChanged) {
@@ -329,12 +329,6 @@ class ApodsViewModel(
                         snap.ppeCapLevel.coerceIn(0, 100)
                     }
 
-                    val resolvedCustomEq = if (hwCustomEqChanged && customEqDebounceJob?.isActive != true) {
-                        snap.customEq
-                    } else {
-                        current.customEqDraft
-                    }
-
                     val resolvedAccommodation = if (hwAccChanged && !accommodationDirty) {
                         incomingAcc
                     } else {
@@ -346,10 +340,19 @@ class ApodsViewModel(
                         pendingListeningMode = resolvedPending,
                         adaptiveStrengthSlider = resolvedAdaptive,
                         ppeCapSlider = resolvedPpeCap,
-                        customEqDraft = resolvedCustomEq,
                         accommodationDraft = resolvedAccommodation,
                         errorBanner = localErrorBanner ?: snap.lastErrorBanner
                     )
+                }
+            }
+        }
+    }
+
+    private fun observePhoneEq() {
+        viewModelScope.launch {
+            actions.phoneEq.collect { eq ->
+                _uiState.update {
+                    it.copy(customEqDraft = eq.settings, phoneEqAttachedSessions = eq.attachedSessions)
                 }
             }
         }
@@ -570,8 +573,7 @@ class ApodsViewModel(
 
     fun setCustomEqEnabled(enabled: Boolean) {
         val next = _uiState.value.customEqDraft.copy(enabled = enabled)
-        _uiState.update { it.copy(customEqDraft = next) }
-        scheduleCustomEqDispatch(next)
+        applyPhoneEq(next)
     }
 
     fun applyCustomEqPreset(preset: CustomEqPreset) {
@@ -581,11 +583,7 @@ class ApodsViewModel(
             mid = preset.mid,
             high = preset.high
         )
-        _uiState.update { it.copy(customEqDraft = next) }
-        customEqDebounceJob?.cancel()
-        customEqDebounceJob = viewModelScope.launch {
-            dispatchCustomEq(next)
-        }
+        applyPhoneEq(next)
     }
 
     fun onCustomEqBandsChanged(low: Int, mid: Int, high: Int) {
@@ -594,25 +592,13 @@ class ApodsViewModel(
             mid = mid.coerceIn(0, 100),
             high = high.coerceIn(0, 100)
         )
+        applyPhoneEq(next)
+    }
+
+    /** The EQ runs on the phone, so it applies at once and needs no AirPods connection. */
+    private fun applyPhoneEq(next: CustomEq) {
         _uiState.update { it.copy(customEqDraft = next) }
-        scheduleCustomEqDispatch(next)
-    }
-
-    private fun scheduleCustomEqDispatch(eq: CustomEq) {
-        customEqDebounceJob?.cancel()
-        customEqDebounceJob = viewModelScope.launch {
-            delay(SLIDER_DEBOUNCE_MS)
-            dispatchCustomEq(eq)
-        }
-    }
-
-    private suspend fun dispatchCustomEq(eq: CustomEq) {
-        val sent = actions.setCustomEq(eq)
-        if (!sent) {
-            setLocalError("Connect AirPods before applying Custom EQ")
-        } else {
-            clearLocalError()
-        }
+        actions.setPhoneEq(next)
     }
 
     fun updateAccommodationToggles(mediaEnabled: Boolean, phoneEnabled: Boolean) {

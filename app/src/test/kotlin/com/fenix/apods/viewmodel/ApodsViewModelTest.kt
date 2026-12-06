@@ -1,5 +1,6 @@
 package com.fenix.apods.viewmodel
 
+import com.fenix.apods.engine.audio.PhoneEqualizer
 import com.fenix.apods.engine.audio.ProfileDriverTier
 import com.fenix.apods.engine.audio.ProfileResult
 import com.fenix.apods.engine.store.ApodsSnapshot
@@ -72,6 +73,10 @@ class ApodsViewModelTest {
 
         private val _confirmedControls = MutableStateFlow(initialConfirmedControls)
         override val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = _confirmedControls.asStateFlow()
+        private val _phoneEq = MutableStateFlow(
+            PhoneEqualizer.State(CustomEq(enabled = false, low = 50, mid = 50, high = 50), attachedSessions = 0)
+        )
+        override val phoneEq: StateFlow<PhoneEqualizer.State> = _phoneEq.asStateFlow()
 
         override var earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
         override var autoConnectEnabled: Boolean = true
@@ -86,7 +91,7 @@ class ApodsViewModelTest {
         val adaptiveStrengthCalls = mutableListOf<Int>()
         val ppeCalls = mutableListOf<Pair<Boolean, Int>>()
         val ppeCapLevelCalls = mutableListOf<Int>()
-        val customEqCalls = mutableListOf<CustomEq>()
+        val phoneEqCalls = mutableListOf<CustomEq>()
         val accommodationCalls = mutableListOf<HeadphoneAccommodation>()
         val controlCalls = mutableListOf<Pair<ControlId, ByteArray>>()
         var controlResult: CommandResult = CommandResult.Confirmed(byteArrayOf(0x01))
@@ -178,12 +183,13 @@ class ApodsViewModelTest {
         override suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult =
             CommandResult.Confirmed(byteArrayOf(if (enabled) 0x01 else 0x02))
 
-        override suspend fun setCustomEq(eq: CustomEq): Boolean {
-            customEqCalls += eq
-            if (echoEqAndAccommodationToSnapshot) {
-                _snapshot.value = _snapshot.value.copy(customEq = eq)
-            }
-            return true
+        override fun setPhoneEq(eq: CustomEq) {
+            phoneEqCalls += eq
+            _phoneEq.value = _phoneEq.value.copy(settings = eq)
+        }
+
+        fun setPhoneEqAttachedSessions(count: Int) {
+            _phoneEq.value = _phoneEq.value.copy(attachedSessions = count)
         }
 
         override suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean {
@@ -294,8 +300,8 @@ class ApodsViewModelTest {
         runCurrent()
 
         val expectedEq = CustomEq(enabled = true, low = 100, mid = 55, high = 0)
-        assertTrue(actions.customEqCalls.contains(expectedEq))
-        assertEquals(expectedEq, vm.uiState.value.snapshot.customEq)
+        assertEquals(expectedEq, actions.phoneEqCalls.last())
+        assertEquals(expectedEq, vm.uiState.value.customEqDraft)
 
         val bands = floatArrayOf(10f, 20f, 30f, 40f, 50f, 60f, 70f, 150f)
         vm.updateAccommodationToggles(mediaEnabled = true, phoneEnabled = false)
@@ -418,7 +424,8 @@ class ApodsViewModelTest {
         actions.updateSnapshot { it.copy(headphoneAccommodation = freshHwAcc, customEq = freshHwEq) }
         runCurrent()
         assertEquals(71f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
-        assertEquals(freshHwEq, vm.uiState.value.customEqDraft)
+        // The EQ runs on the phone now, so a CUSTOM_EQ report from the AirPods must not replace it.
+        assertEquals(expectedPreset, vm.uiState.value.customEqDraft)
     }
 
     @Test
@@ -711,5 +718,32 @@ class ApodsViewModelTest {
 
         assertNull(vm.uiState.value.pendingListeningMode)
         assertEquals("Socket closed", vm.uiState.value.errorBanner)
+    }
+    @Test
+    fun testPhoneEqAppliesWithoutAirPodsAndReportsAttachedSessions() = runTest(testDispatcher) {
+        val actions = FakeApodsActions(
+            initialSnapshot = ApodsSnapshot(connectionPhase = ConnectionPhase.DISCONNECTED)
+        )
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        vm.applyCustomEqPreset(CustomEqPreset.BASS_BOOST)
+        runCurrent()
+
+        val expected = CustomEq(
+            enabled = true,
+            low = CustomEqPreset.BASS_BOOST.low,
+            mid = CustomEqPreset.BASS_BOOST.mid,
+            high = CustomEqPreset.BASS_BOOST.high
+        )
+        assertEquals(listOf(expected), actions.phoneEqCalls)
+        assertNull(vm.uiState.value.errorBanner)
+
+        actions.setPhoneEqAttachedSessions(2)
+        runCurrent()
+        assertEquals(2, vm.uiState.value.phoneEqAttachedSessions)
+        assertEquals(expected, vm.uiState.value.customEqDraft)
+        assertEquals("On for 2 music apps", com.fenix.apods.ui.screens.phoneEqStatus(true, 2))
+        assertEquals("On. Starts when a music app plays", com.fenix.apods.ui.screens.phoneEqStatus(true, 0))
     }
 }

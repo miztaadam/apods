@@ -827,4 +827,92 @@ class ApodsStateReconcilerTest {
             clean.substring(idx * 2, idx * 2 + 2).toInt(16).toByte()
         }
     }
+    private fun budsAdvert(inEar: Boolean, lidOpen: Boolean = false) = BleAdResult(
+        batteries = emptyList(),
+        leftInEar = inEar,
+        rightInEar = inEar,
+        lidOpen = lidOpen,
+        primaryIsLeft = true,
+        modelId = 0x2720,
+        source = DataSource.BLE_BUDS
+    )
+
+    /** Connects with both buds worn, then drops the link the way a timeout or firmware reset does. */
+    private fun dropWhileWorn(reconciler: ApodsStateReconciler, clock: FakeMonotonicClock) {
+        reconciler.setTargetDevice(MAC, "Alex's Pro 3")
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        reconciler.onAacpEvent(AacpEvent.EarDetection(EarPlacement.IN_EAR, EarPlacement.IN_EAR))
+        clock.elapsedMs += 1_000L
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+    }
+
+    private fun dropoutTriggers(effects: List<ReconcilerEffect>) =
+        effects.filterIsInstance<ReconcilerEffect.TriggerAutoConnect>().filter { it.reason == "link_dropout" }
+
+    @Test
+    fun linkDropWhileWornReconnectsWhenBudsAdvertiseInEarAndStopsAfterTheWindow() = runTest {
+        val clock = FakeMonotonicClock()
+        val reconciler = ApodsStateReconciler(clock = clock)
+        val effects = mutableListOf<ReconcilerEffect>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) { reconciler.effects.collect { effects.add(it) } }
+        dropWhileWorn(reconciler, clock)
+        val droppedAt = clock.elapsedMs
+
+        clock.elapsedMs = droppedAt + 1_000L
+        reconciler.onBleAdvertisement(MAC, budsAdvert(inEar = true), -40)
+        assertEquals(listOf(ReconcilerEffect.TriggerAutoConnect(MAC, "link_dropout")), dropoutTriggers(effects))
+
+        // Retries are spaced out while the buds keep advertising.
+        clock.elapsedMs = droppedAt + 2_000L
+        reconciler.onBleAdvertisement(MAC, budsAdvert(inEar = true), -40)
+        assertEquals(1, dropoutTriggers(effects).size)
+        clock.elapsedMs = droppedAt + 6_500L
+        reconciler.onBleAdvertisement(MAC, budsAdvert(inEar = true), -40)
+        assertEquals(2, dropoutTriggers(effects).size)
+
+        // A failed attempt does not extend the window.
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.CONNECTING_AUDIO)
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+        clock.elapsedMs = droppedAt + 61_000L
+        reconciler.onBleAdvertisement(MAC, budsAdvert(inEar = true), -40)
+        assertEquals(2, dropoutTriggers(effects).size)
+        job.cancel()
+    }
+
+    @Test
+    fun linkDropDoesNotReconnectBudsThatAreOutOfTheEars() = runTest {
+        val clock = FakeMonotonicClock()
+        val reconciler = ApodsStateReconciler(clock = clock)
+        val effects = mutableListOf<ReconcilerEffect>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) { reconciler.effects.collect { effects.add(it) } }
+        dropWhileWorn(reconciler, clock)
+
+        clock.elapsedMs += 5_000L
+        reconciler.onBleAdvertisement(MAC, budsAdvert(inEar = false), -40)
+        assertTrue(effects.filterIsInstance<ReconcilerEffect.TriggerAutoConnect>().isEmpty())
+        job.cancel()
+    }
+
+    @Test
+    fun manualDisconnectDoesNotStartADropoutReconnect() = runTest {
+        val clock = FakeMonotonicClock()
+        val reconciler = ApodsStateReconciler(clock = clock)
+        val effects = mutableListOf<ReconcilerEffect>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) { reconciler.effects.collect { effects.add(it) } }
+        reconciler.setTargetDevice(MAC, "Alex's Pro 3")
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        reconciler.onAacpEvent(AacpEvent.EarDetection(EarPlacement.IN_EAR, EarPlacement.IN_EAR))
+        reconciler.suppressAutoConnectFor(3_000L)
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+
+        // Even after the manual suppression expires, worn buds are left alone.
+        clock.elapsedMs += 4_000L
+        reconciler.onBleAdvertisement(MAC, budsAdvert(inEar = true), -40)
+        assertTrue(dropoutTriggers(effects).isEmpty())
+        job.cancel()
+    }
+
+    private companion object {
+        const val MAC = "AA:BB:CC:DD:EE:FF"
+    }
 }

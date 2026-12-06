@@ -25,6 +25,7 @@ import androidx.core.content.ContextCompat
 import com.fenix.apods.engine.audio.AndroidMediaPlaybackBridge
 import com.fenix.apods.engine.audio.AndroidProfileConnectionDriver
 import com.fenix.apods.engine.audio.EarDetectionAudioController
+import com.fenix.apods.engine.audio.PhoneEqualizer
 import com.fenix.apods.engine.audio.ProfileConnectionDriver
 import com.fenix.apods.engine.audio.ProfileDriverTier
 import com.fenix.apods.engine.audio.ProfileResult
@@ -52,7 +53,6 @@ import com.fenix.apods.protocol.model.BatteryReading
 import com.fenix.apods.protocol.model.ChargeStatus
 import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.DataSource
-import com.fenix.apods.protocol.model.CustomEq
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
 import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.protocol.model.PodComponent
@@ -187,8 +187,12 @@ class ApodsEngine private constructor(
         application.getSharedPreferences(LAST_KNOWN_PREFS, Context.MODE_PRIVATE)
     }
 
+    /** Phone-side 3-band EQ; the on-chip `CUSTOM_EQ` command drops the AirPods' link. */
+    val phoneEqualizer = PhoneEqualizer(application)
+
     init {
         HiddenApiBridge.ensureExemptions()
+        phoneEqualizer.start()
         observeStateMachine()
         observeReconcilerEffects()
         restoreLastKnownCaseBattery()
@@ -413,9 +417,6 @@ class ApodsEngine private constructor(
 
     suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult =
         setConfigBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, enabled)
-
-    suspend fun setCustomEq(eq: CustomEq): Boolean =
-        stateMachine.sendFireAndForget(AacpPacketCodec.encodeCustomEq(eq))
 
     suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean =
         stateMachine.sendFireAndForget(AacpPacketCodec.encodeHeadphoneAccommodation(accommodation))
@@ -1264,6 +1265,7 @@ class ApodsEngine private constructor(
                             (snap.lidOpen ||
                                 reason == "ear_detected" ||
                                 reason == "aacp_in_ear" ||
+                                reason == "link_dropout" ||
                                 reason == REASON_ACL_CONNECTED)
                         if (stillEligible) {
                             logAutoConnect("Retrying audio connect ($reason) for $mac")

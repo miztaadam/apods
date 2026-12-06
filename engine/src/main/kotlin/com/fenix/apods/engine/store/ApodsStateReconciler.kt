@@ -84,7 +84,9 @@ class ApodsStateReconciler(
     private val lidPopupCooldownMs: Long = 8_000L,
     private val autoConnectCooldownMs: Long = 2_000L,
     private val lidOpenRetryIntervalMs: Long = 4_000L,
-    private val postDisconnectBleGuardMs: Long = 2_500L
+    private val postDisconnectBleGuardMs: Long = 2_500L,
+    private val dropoutReconnectWindowMs: Long = 60_000L,
+    private val dropoutRetryIntervalMs: Long = 5_000L
 ) {
     private val lock = Any()
     private var lastLidPopupElapsedMs: Long? = null
@@ -94,6 +96,14 @@ class ApodsStateReconciler(
     private var manualDisconnectUntilElapsedMs: Long = 0L
     private var postDisconnectBleGuardUntilElapsedMs: Long = 0L
     private var lastAacpEarPlacement: Pair<EarPlacement, EarPlacement>? = null
+
+    /**
+     * Until this time, a bud the BLE advert reports in an ear triggers a reconnect. Set when an
+     * established session drops without a manual Disconnect (link timeout, AirPods firmware reset,
+     * out of range): the buds stay in the ear, so neither a lid opening nor a fresh in-ear change
+     * would ever reconnect them.
+     */
+    private var dropoutReconnectUntilElapsedMs: Long = 0L
 
     private val _snapshot = MutableStateFlow(ApodsSnapshot())
     val snapshot: StateFlow<ApodsSnapshot> = _snapshot.asStateFlow()
@@ -124,6 +134,19 @@ class ApodsStateReconciler(
             } else if (phase == ConnectionPhase.READY) {
                 postDisconnectBleGuardUntilElapsedMs = 0L
             }
+            val nowMs = clock.elapsedRealtimeMs()
+            if (phase == ConnectionPhase.READY) {
+                dropoutReconnectUntilElapsedMs = 0L
+            } else if (phase == ConnectionPhase.DISCONNECTED &&
+                (current.connectionPhase == ConnectionPhase.READY ||
+                    current.connectionPhase == ConnectionPhase.RECONNECTING) &&
+                nowMs >= manualDisconnectUntilElapsedMs &&
+                nowMs >= dropoutReconnectUntilElapsedMs
+            ) {
+                // A failed reconnect attempt must not extend the window, so it is only armed when
+                // none is running.
+                dropoutReconnectUntilElapsedMs = nowMs + dropoutReconnectWindowMs
+            }
             if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.READY) {
                 openLidAutoConnectAttempts = 0
             }
@@ -149,6 +172,8 @@ class ApodsStateReconciler(
             if (targetUntil > manualDisconnectUntilElapsedMs) {
                 manualDisconnectUntilElapsedMs = targetUntil
             }
+            // A manual Disconnect ends any dropout reconnect window.
+            dropoutReconnectUntilElapsedMs = 0L
         }
     }
 
@@ -366,6 +391,20 @@ class ApodsStateReconciler(
             if (!triggeredAutoConnect && freshInEar) {
                 lastAutoConnectElapsedMs = nowMs
                 effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_EAR_DETECTED))
+                triggeredAutoConnect = true
+            }
+            val budInEar = ad.leftInEar == true || ad.rightInEar == true
+            if (!triggeredAutoConnect &&
+                budInEar &&
+                canAutoConnect &&
+                !inPostDisconnectGuard &&
+                nowMs < dropoutReconnectUntilElapsedMs
+            ) {
+                val lastAuto = lastAutoConnectElapsedMs
+                if (lastAuto == null || (nowMs - lastAuto) >= dropoutRetryIntervalMs) {
+                    lastAutoConnectElapsedMs = nowMs
+                    effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_LINK_DROPOUT))
+                }
             }
         }
         for (effect in effectsToEmit) {
@@ -548,5 +587,6 @@ class ApodsStateReconciler(
         const val MAX_OPEN_LID_AUTO_CONNECT_ATTEMPTS = 3
         const val REASON_LID_OPEN = "lid_open"
         const val REASON_EAR_DETECTED = "ear_detected"
+        const val REASON_LINK_DROPOUT = "link_dropout"
     }
 }
