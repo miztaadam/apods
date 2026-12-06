@@ -51,6 +51,7 @@ import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.ui.components.BatteryRingsCard
 import com.fenix.apods.ui.components.ListeningModeBar
 import com.fenix.apods.ui.components.StatusBanner
+import com.fenix.apods.ui.components.apodsDeviceGlowColor
 import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.ApodsTheme
 import com.fenix.apods.ui.theme.rememberSpecularBorderBrush
@@ -81,15 +82,7 @@ class QsDialogActivity : ComponentActivity() {
                     snapshot.connectionPhase == ConnectionPhase.CONNECTING_AACP ||
                     snapshot.connectionPhase == ConnectionPhase.HANDSHAKING ||
                     snapshot.connectionPhase == ConnectionPhase.RECONNECTING
-                val glowAccent = when (snapshot.connectionPhase) {
-                    ConnectionPhase.READY -> ApodsColors.ReadyGreen
-                    ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
-                    ConnectionPhase.CONNECTING_AUDIO,
-                    ConnectionPhase.CONNECTING_AACP,
-                    ConnectionPhase.HANDSHAKING,
-                    ConnectionPhase.RECONNECTING -> ApodsColors.WarningAmber
-                    ConnectionPhase.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
-                }
+                val glowAccent = apodsDeviceGlowColor(snapshot.connectionPhase)
                 val statusLabel = when (snapshot.connectionPhase) {
                     ConnectionPhase.READY -> "Connected · Ready"
                     ConnectionPhase.BLE_NEARBY -> "Detected nearby"
@@ -118,7 +111,7 @@ class QsDialogActivity : ComponentActivity() {
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) { /* consume card clicks */ },
-                        shape = RoundedCornerShape(28.dp),
+                        shape = MaterialTheme.shapes.extraLarge,
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, rememberSpecularBorderBrush()),
                         shadowElevation = 18.dp

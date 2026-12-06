@@ -92,6 +92,7 @@ import com.fenix.apods.system.NotificationActionReceiver
 import com.fenix.apods.ui.components.AirPodsVectorArt
 import com.fenix.apods.ui.components.BatteryRingsCard
 import com.fenix.apods.ui.components.ListeningModeBar
+import com.fenix.apods.ui.components.apodsDeviceGlowColor
 import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.ApodsTheme
@@ -325,15 +326,7 @@ private fun CasePopupCard(
         snapshot.connectionPhase == ConnectionPhase.CONNECTING_AACP ||
         snapshot.connectionPhase == ConnectionPhase.HANDSHAKING ||
         snapshot.connectionPhase == ConnectionPhase.RECONNECTING
-    val glowAccent = when (snapshot.connectionPhase) {
-        ConnectionPhase.READY -> ApodsColors.ReadyGreen
-        ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
-        ConnectionPhase.CONNECTING_AUDIO,
-        ConnectionPhase.CONNECTING_AACP,
-        ConnectionPhase.HANDSHAKING,
-        ConnectionPhase.RECONNECTING -> ApodsColors.WarningAmber
-        ConnectionPhase.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val glowAccent = apodsDeviceGlowColor(snapshot.connectionPhase)
 
     LaunchedEffect(Unit) {
         dragY.animateTo(0f, animationSpec = ApodsMotion.sheetSpring(reducedMotion))
@@ -398,7 +391,7 @@ private fun CasePopupCard(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) { /* consume clicks inside card */ },
-            shape = RoundedCornerShape(30.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, rememberSpecularBorderBrush()),
             shadowElevation = 18.dp

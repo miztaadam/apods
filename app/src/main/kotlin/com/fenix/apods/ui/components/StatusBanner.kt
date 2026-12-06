@@ -62,7 +62,7 @@ fun StatusBanner(
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = MaterialTheme.shapes.medium,
             color = containerColor,
             contentColor = contentColor,
             border = BorderStroke(1.dp, borderColor)

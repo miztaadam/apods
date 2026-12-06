@@ -1,5 +1,6 @@
 package com.fenix.apods.extras.audiopro
 
+import androidx.compose.runtime.ReadOnlyComposable
 import android.Manifest
 import android.app.Activity
 import android.content.Context
@@ -132,7 +133,8 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 private val StudioIndigo = Color(0xFF5E5CE6)
-private val StudioCyan = Color(0xFF5AC8FA)
+private val StudioCyan: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.secondary
 private val TranslateReadyGreen = Color(0xFF30D158)
 private val TranslateWarningAmber = Color(0xFFFF9F0A)
 private val TranslateActiveRed = Color(0xFFFF453A)
@@ -287,7 +289,7 @@ fun LiveTranslationScreen(
                 },
                 actions = {
                     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-                    val cyanAccent = if (isDark) StudioCyan else MaterialTheme.colorScheme.secondary
+                    val cyanAccent = MaterialTheme.colorScheme.secondary
                     val backend = uiState.activeBackend
                     val badgeLabel = when {
                         uiState.isActive && backend != null -> backend.label
@@ -470,7 +472,7 @@ fun LiveTranslationScreen(
             if (uiState.turns.isEmpty()) {
                 item(key = "tx_empty_transcript", contentType = "empty") {
                     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-                    val cyanAccent = if (isDark) StudioCyan else MaterialTheme.colorScheme.secondary
+                    val cyanAccent = MaterialTheme.colorScheme.secondary
                     SpecularTranslationCard {
                         Column(
                             modifier = Modifier
@@ -617,7 +619,7 @@ private fun SpecularTranslationCard(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
+        shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, borderBrush),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
@@ -638,7 +640,7 @@ private fun TranslationStatusBanner(
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = MaterialTheme.shapes.medium,
             color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(
                 1.dp,
@@ -677,7 +679,7 @@ private fun LanguagePairPillCard(
     val cfg = uiState.config
     val controlsEnabled = !uiState.isActive
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val cyanAccent = if (isDark) StudioCyan else MaterialTheme.colorScheme.secondary
+    val cyanAccent = MaterialTheme.colorScheme.secondary
     var swapTurns by remember { mutableIntStateOf(0) }
     val swapRotationState = animateFloatAsState(
         targetValue = swapTurns * 180f,
@@ -808,7 +810,7 @@ private fun LanguagePairPillCard(
             Spacer(modifier = Modifier.height(8.dp))
 
             Surface(
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(
                     1.dp,
@@ -834,7 +836,7 @@ private fun LanguagePairPillCard(
                         Surface(
                             onClick = { onSelectBackend(backend) },
                             enabled = controlsEnabled,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = MaterialTheme.shapes.small,
                             color = when {
                                 selected && controlsEnabled -> StudioIndigo
                                 selected -> MaterialTheme.colorScheme.surfaceContainerHigh
@@ -893,7 +895,7 @@ private fun LanguagePillSelector(
         Surface(
             onClick = { if (enabled) expanded = true },
             enabled = enabled,
-            shape = RoundedCornerShape(18.dp),
+            shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(
                 1.dp,
@@ -987,7 +989,7 @@ private fun InterpreterControlsCard(
     onToggleSpeakTap: () -> Unit
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val cyanAccent = if (isDark) StudioCyan else MaterialTheme.colorScheme.secondary
+    val cyanAccent = MaterialTheme.colorScheme.secondary
     val readyGreen = if (isDark) TranslateReadyGreen else Color(0xFF1B8A3A)
     val amberWarning = if (isDark) TranslateWarningAmber else Color(0xFFB25E00)
 
@@ -1004,7 +1006,7 @@ private fun InterpreterControlsCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .interpreterAmbientGlow(activeGlowAlpha)
+                .interpreterAmbientGlow(activeGlowAlpha, cyanAccent)
         ) {
             Column(
                 modifier = Modifier
@@ -1085,7 +1087,7 @@ private fun InterpreterControlsCard(
                     )
                 }
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f),
                     border = BorderStroke(
                         1.dp,
@@ -1188,7 +1190,7 @@ private fun SpeakPushToTalkBar(
     val currentStartHold by rememberUpdatedState(onStartSpeakHold)
     val currentStopHold by rememberUpdatedState(onStopSpeakHold)
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val cyanAccent = if (isDark) StudioCyan else MaterialTheme.colorScheme.secondary
+    val cyanAccent = MaterialTheme.colorScheme.secondary
 
     val pressScaleState = animateFloatAsState(
         targetValue = if (isSpeakingActive) 0.975f else 1f,
@@ -1214,7 +1216,7 @@ private fun SpeakPushToTalkBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Surface(
-            shape = RoundedCornerShape(18.dp),
+            shape = MaterialTheme.shapes.large,
             color = if (isSpeakingActive) {
                 StudioIndigo
             } else {
@@ -1239,7 +1241,7 @@ private fun SpeakPushToTalkBar(
                     val speakGlow = Brush.horizontalGradient(
                         listOf(
                             StudioIndigo.copy(alpha = 0.35f),
-                            StudioCyan.copy(alpha = 0.28f)
+                            cyanAccent.copy(alpha = 0.28f)
                         )
                     )
                     onDrawBehind {
@@ -1324,7 +1326,7 @@ private fun SpeakPushToTalkBar(
 
         OutlinedButton(
             onClick = onToggleSpeakTap,
-            shape = RoundedCornerShape(18.dp),
+            shape = MaterialTheme.shapes.large,
             border = BorderStroke(
                 1.dp,
                 if (isSpeakingRemote) {
@@ -1351,14 +1353,14 @@ private fun SpeakPushToTalkBar(
     }
 }
 
-private fun Modifier.interpreterAmbientGlow(alphaState: State<Float>): Modifier = drawWithCache {
+private fun Modifier.interpreterAmbientGlow(alphaState: State<Float>, cyan: Color): Modifier = drawWithCache {
     val indigoGlow = Brush.radialGradient(
         colors = listOf(StudioIndigo.copy(alpha = 0.20f), Color.Transparent),
         center = Offset(size.width * 0.16f, size.height * 0.14f),
         radius = (size.maxDimension * 0.72f).coerceAtLeast(1f)
     )
     val cyanGlow = Brush.radialGradient(
-        colors = listOf(StudioCyan.copy(alpha = 0.14f), Color.Transparent),
+        colors = listOf(cyan.copy(alpha = 0.14f), Color.Transparent),
         center = Offset(size.width * 0.86f, size.height * 0.18f),
         radius = (size.maxDimension * 0.65f).coerceAtLeast(1f)
     )
@@ -1486,7 +1488,7 @@ private fun SessionHardwareCard(
 @Composable
 private fun TranscriptTurnBubble(turn: TranscriptTurn) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val cyanAccent = if (isDark) StudioCyan else MaterialTheme.colorScheme.secondary
+    val cyanAccent = MaterialTheme.colorScheme.secondary
     val isOperator = turn.channel == TranslationChannel.SPEAK_TO_PHONE_SPEAKER
     val align = if (isOperator) Alignment.CenterEnd else Alignment.CenterStart
 

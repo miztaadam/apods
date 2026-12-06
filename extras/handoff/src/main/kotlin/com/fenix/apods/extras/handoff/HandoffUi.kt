@@ -1,5 +1,6 @@
 package com.fenix.apods.extras.handoff
 
+import androidx.compose.runtime.ReadOnlyComposable
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -89,8 +90,10 @@ import java.net.InetSocketAddress
 import java.net.Socket
 
 private val HandoffOnlineGreen = Color(0xFF30D158)
-private val HandoffAccentBlue = Color(0xFF0A84FF)
-private val HandoffCyan = Color(0xFF5AC8FA)
+private val HandoffAccentBlue: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.primary
+private val HandoffCyan: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.secondary
 private val HandoffAmber = Color(0xFFFF9F0A)
 
 private sealed interface PeerPingState {
@@ -120,7 +123,7 @@ fun PeerHandoffStatusPill(
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val onlineGreen = if (isDark) HandoffOnlineGreen else Color(0xFF157A34)
     val offlineAmber = if (isDark) HandoffAmber else Color(0xFFB25E00)
-    val accentCyan = if (isDark) HandoffAccentBlue else Color(0xFF006788)
+    val accentCyan = HandoffAccentBlue
 
     val dotColor = when {
         state.peers.isEmpty() -> accentCyan
@@ -168,7 +171,7 @@ fun PeerHandoffStatusPill(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = MaterialTheme.shapes.large,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, borderBrush),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
@@ -342,7 +345,7 @@ fun HandoffSettingsScreen(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
+        shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, borderBrush),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
@@ -557,7 +560,7 @@ fun HandoffSettingsScreen(
                     value = localNameDraft,
                     onValueChange = { localNameDraft = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     colors = textFieldColors,
                     label = { Text("Device Label") },
                     modifier = Modifier.weight(1f)
@@ -588,7 +591,7 @@ fun HandoffSettingsScreen(
                     value = advertiseIpDraft,
                     onValueChange = { advertiseIpDraft = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     colors = textFieldColors,
                     label = { Text("Tailscale / LAN IP for QR") },
                     placeholder = { Text("100.x.y.z or LAN IP") },
@@ -680,7 +683,7 @@ fun HandoffSettingsScreen(
                 exit = shrinkVertically() + fadeOut()
             ) {
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = MaterialTheme.shapes.large,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(
                         1.dp,
@@ -699,7 +702,7 @@ fun HandoffSettingsScreen(
                         val bmp = qrBitmap
                         if (bmp != null) {
                             Surface(
-                                shape = RoundedCornerShape(18.dp),
+                                shape = MaterialTheme.shapes.large,
                                 color = Color.White,
                                 border = BorderStroke(1.dp, Color(0xFFE3E8F0))
                             ) {
@@ -774,7 +777,7 @@ fun HandoffSettingsScreen(
                     value = importUriDraft,
                     onValueChange = { importUriDraft = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     colors = textFieldColors,
                     label = { Text("Paste apods-pair://v1?...") },
                     modifier = Modifier.weight(1f)
@@ -873,7 +876,7 @@ fun HandoffSettingsScreen(
                     value = ignoredPkgDraft,
                     onValueChange = { ignoredPkgDraft = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     colors = textFieldColors,
                     label = { Text("Package name (e.g. com.instagram.android)") },
                     modifier = Modifier.weight(1f)
@@ -976,13 +979,13 @@ private fun PeerRow(
     var pingState by remember(peer.deviceId) { mutableStateOf<PeerPingState>(PeerPingState.Idle) }
     val online = presence?.isOnline == true
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val cyanChipTint = if (isDark) HandoffCyan else Color(0xFF006788)
+    val cyanChipTint = HandoffCyan
     val greenChipTint = if (isDark) HandoffOnlineGreen else Color(0xFF157A34)
     val amberChipTint = if (isDark) HandoffAmber else Color(0xFFB25E00)
     val statusDotColor = if (online) greenChipTint else amberChipTint
 
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             1.dp,
@@ -1135,7 +1138,7 @@ private fun PeerRow(
                         )
                         PeerPingState.Probing -> EndpointStatusChip(
                             label = "Pinging…",
-                            tint = if (isDark) HandoffAccentBlue else Color(0xFF006788)
+                            tint = HandoffAccentBlue
                         )
                         PeerPingState.Idle -> Unit
                     }
@@ -1152,7 +1155,7 @@ private fun PeerRow(
                     value = endpointDraft,
                     onValueChange = { endpointDraft = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = MaterialTheme.colorScheme.primary,
                         unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)

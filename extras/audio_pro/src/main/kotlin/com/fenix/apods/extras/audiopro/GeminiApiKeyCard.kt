@@ -102,7 +102,7 @@ fun GeminiApiKeyCard(
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
+        shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         border = BorderStroke(1.dp, borderBrush),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
@@ -205,7 +205,7 @@ fun GeminiApiKeyCard(
 
             if (isConfigured) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(
                         1.dp,
@@ -257,7 +257,7 @@ fun GeminiApiKeyCard(
                 value = draftKey,
                 onValueChange = { draftKey = it },
                 singleLine = true,
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 label = { Text("Paste Gemini API Key") },
                 keyboardOptions = KeyboardOptions(
                     autoCorrectEnabled = false,
