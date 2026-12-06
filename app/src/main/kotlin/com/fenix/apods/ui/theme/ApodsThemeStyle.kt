@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -180,6 +181,16 @@ internal fun ApodsThemeStyle.shapes(): Shapes = when (this) {
     ApodsThemeStyle.GLACIER -> shapesOf(8, 12, 18, 24, 28)
     ApodsThemeStyle.ORCHID -> shapesOf(10, 14, 20, 26, 32)
     ApodsThemeStyle.WALLPAPER -> shapesOf(8, 12, 16, 24, 28)
+}
+
+/** Corner size for home screen widgets: the theme's card corners. */
+internal fun ApodsThemeStyle.widgetCornerRadius(): Dp = when (this) {
+    ApodsThemeStyle.OBSIDIAN -> 24.dp
+    ApodsThemeStyle.MIDNIGHT -> 22.dp
+    ApodsThemeStyle.EMBER -> 18.dp
+    ApodsThemeStyle.GLACIER -> 28.dp
+    ApodsThemeStyle.ORCHID -> 32.dp
+    ApodsThemeStyle.WALLPAPER -> 28.dp
 }
 
 private fun shapesOf(xs: Int, s: Int, m: Int, l: Int, xl: Int) = Shapes(
