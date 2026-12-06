@@ -11,12 +11,14 @@ import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.aacp.MicAccessUnit
 import com.fenix.apods.protocol.aacp.MicrophoneFrameParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -37,6 +39,7 @@ import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Transport abstraction decoupling [WavRecorder] from Android [ApodsEngine] for tests. */
 interface RecorderTransport {
@@ -241,12 +244,21 @@ class AndroidWavAudioPlayer(
         try {
             track.play()
             var offset = dataOffset
+            var bytesWrittenTotal = 0L
             val end = dataOffset + dataLength
             while (!stopped && coroutineContext.isActive && offset < end) {
                 val chunk = minOf(minBuf, end - offset)
                 val written = track.write(bytes, offset, chunk, AudioTrack.WRITE_BLOCKING)
                 if (written <= 0) break
                 offset += written
+                bytesWrittenTotal += written.toLong()
+            }
+
+            if (!stopped && coroutineContext.isActive && bytesWrittenTotal > 0L) {
+                val totalFrames = bytesWrittenTotal / 2L
+                // In MODE_STREAM, stop() marks end-of-stream so buffered audio drains cleanly.
+                runCatching { track.stop() }
+                waitForPlaybackHeadDrain(track, totalFrames, sampleRate)
             }
         } finally {
             synchronized(trackLock) {
@@ -267,6 +279,26 @@ class AndroidWavAudioPlayer(
         }
     }
 
+    private suspend fun waitForPlaybackHeadDrain(
+        track: AudioTrack,
+        totalFrames: Long,
+        sampleRateHz: Int
+    ) {
+        val currentHead = runCatching { track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL }.getOrDefault(totalFrames)
+        val remainingFrames = (totalFrames - currentHead).coerceAtLeast(0L)
+        if (remainingFrames == 0L) return
+
+        val boundedWaitMs = ((remainingFrames * 1_000L) / sampleRateHz.coerceAtLeast(8_000) + 350L)
+            .coerceIn(150L, 4_000L)
+        var elapsedMs = 0L
+        while (!stopped && elapsedMs < boundedWaitMs) {
+            val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL }.getOrDefault(totalFrames)
+            if (head >= totalFrames) break
+            delay(DRAIN_POLL_INTERVAL_MS)
+            elapsedMs += DRAIN_POLL_INTERVAL_MS
+        }
+    }
+
     private fun parseWavMetadata(bytes: ByteArray): Triple<Int, Int, Int> {
         if (bytes.size < WavRecorder.WAV_HEADER_SIZE) {
             return Triple(WavRecorder.SAMPLE_RATE_HZ, 0, 0)
@@ -275,6 +307,10 @@ class AndroidWavAudioPlayer(
         val sampleRate = buf.getInt(24).takeIf { it in 8_000..192_000 } ?: WavRecorder.SAMPLE_RATE_HZ
         val dataSize = buf.getInt(40).coerceIn(0, bytes.size - WavRecorder.WAV_HEADER_SIZE)
         return Triple(sampleRate, WavRecorder.WAV_HEADER_SIZE, dataSize)
+    }
+
+    private companion object {
+        const val DRAIN_POLL_INTERVAL_MS: Long = 15L
     }
 }
 
@@ -288,7 +324,8 @@ class WavRecorder(
     private val player: WavAudioPlayer,
     private val decoderFactory: () -> EldFrameDecoder,
     private val scope: CoroutineScope,
-    private val clockEpochMs: () -> Long = System::currentTimeMillis
+    private val clockEpochMs: () -> Long = System::currentTimeMillis,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     constructor(
         context: Context,
@@ -303,6 +340,9 @@ class WavRecorder(
     )
 
     private val stateMutex = Mutex()
+    private val recordingSessionToken = AtomicInteger(0)
+    private val micFrameQueue = Channel<Pair<Int, List<MicAccessUnit>>>(Channel.UNLIMITED)
+
     private var activeWriter: RecordingSessionWriter? = null
     private var activeDecoder: EldFrameDecoder? = null
     private var recordingStartedAtMs: Long = 0L
@@ -311,8 +351,7 @@ class WavRecorder(
 
     private val _uiState = MutableStateFlow(
         WavRecorderUiState(
-            isAirPodsReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY,
-            recordings = runCatching { storage.listRecordings() }.getOrDefault(emptyList())
+            isAirPodsReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
         )
     )
     val uiState: StateFlow<WavRecorderUiState> = _uiState.asStateFlow()
@@ -320,10 +359,14 @@ class WavRecorder(
     init {
         observeConnection()
         observeMicEvents()
+        observeMicQueue()
+        scope.launch(ioDispatcher) {
+            refreshRecordingsNow()
+        }
     }
 
     suspend fun startRecording(): Boolean = stateMutex.withLock {
-        if (_uiState.value.isRecording) return true
+        if (_uiState.value.isRecording) return@withLock true
 
         if (transport.snapshot.value.connectionPhase != ConnectionPhase.READY) {
             _uiState.update {
@@ -332,58 +375,75 @@ class WavRecorder(
                     statusMessage = "Connect AirPods Pro 3 before starting 64 kHz recording"
                 )
             }
-            return false
+            return@withLock false
         }
 
         stopPlaybackLocked()
 
-        val decoder = try {
-            decoderFactory()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            _uiState.update {
-                it.copy(statusMessage = "AAC-ELD decoder unavailable: ${t.message ?: "codec error"}")
-            }
-            return false
-        }
-
         val nowMs = clockEpochMs()
         val fileName = formatRecordingFileName(nowMs)
-        val writer = try {
-            storage.openSession(fileName, nowMs)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            runCatching { decoder.close() }
-            _uiState.update {
-                it.copy(statusMessage = "Cannot open recording file: ${t.message ?: "storage error"}")
+        val initResources = withContext(ioDispatcher) {
+            val decoder = try {
+                decoderFactory()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                return@withContext Result.failure<Pair<EldFrameDecoder, RecordingSessionWriter>>(
+                    IllegalStateException("AAC-ELD decoder unavailable: ${t.message ?: "codec error"}", t)
+                )
             }
-            return false
+
+            val writer = try {
+                storage.openSession(fileName, nowMs)
+            } catch (ce: CancellationException) {
+                runCatching { decoder.close() }
+                throw ce
+            } catch (t: Throwable) {
+                runCatching { decoder.close() }
+                return@withContext Result.failure(
+                    IllegalStateException("Cannot open recording file: ${t.message ?: "storage error"}", t)
+                )
+            }
+
+            Result.success(decoder to writer)
+        }
+
+        val (decoder, writer) = initResources.getOrElse { err ->
+            _uiState.update { it.copy(statusMessage = err.message ?: "Recorder setup failed") }
+            return@withLock false
         }
 
         val started = try {
             transport.sendPacket(MicrophoneFrameParser.encodeStartStream())
         } catch (ce: CancellationException) {
+            withContext(ioDispatcher) {
+                runCatching { writer.abort() }
+                runCatching { decoder.close() }
+            }
             throw ce
         } catch (t: Throwable) {
-            writer.abort()
-            runCatching { decoder.close() }
+            withContext(ioDispatcher) {
+                runCatching { writer.abort() }
+                runCatching { decoder.close() }
+            }
             _uiState.update {
                 it.copy(statusMessage = "Failed to start mic stream: ${t.message ?: "transport error"}")
             }
-            return false
+            return@withLock false
         }
 
         if (!started) {
-            writer.abort()
-            runCatching { decoder.close() }
+            withContext(ioDispatcher) {
+                runCatching { writer.abort() }
+                runCatching { decoder.close() }
+            }
             _uiState.update {
                 it.copy(statusMessage = "AirPods did not accept 64 kHz mic stream command")
             }
-            return false
+            return@withLock false
         }
 
+        recordingSessionToken.incrementAndGet()
         activeDecoder = decoder
         activeWriter = writer
         recordingStartedAtMs = nowMs
@@ -439,8 +499,11 @@ class WavRecorder(
                 if (_uiState.value.playingFileId == recording.id) {
                     stopPlaybackLocked()
                 }
-                val deleted = runCatching { storage.deleteRecording(recording) }.getOrDefault(false)
-                val updatedList = runCatching { storage.listRecordings() }.getOrDefault(emptyList())
+                val (deleted, updatedList) = withContext(ioDispatcher) {
+                    val ok = runCatching { storage.deleteRecording(recording) }.getOrDefault(false)
+                    val list = runCatching { storage.listRecordings() }.getOrDefault(emptyList())
+                    ok to list
+                }
                 _uiState.update {
                     it.copy(
                         recordings = updatedList,
@@ -452,12 +515,18 @@ class WavRecorder(
     }
 
     fun refreshRecordings() {
-        val list = runCatching { storage.listRecordings() }.getOrDefault(emptyList())
-        _uiState.update { it.copy(recordings = list) }
+        scope.launch(ioDispatcher) {
+            refreshRecordingsNow()
+        }
     }
 
     fun clearStatusMessage() {
         _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    private fun refreshRecordingsNow() {
+        val list = runCatching { storage.listRecordings() }.getOrDefault(emptyList())
+        _uiState.update { it.copy(recordings = list) }
     }
 
     private fun observeConnection() {
@@ -483,22 +552,31 @@ class WavRecorder(
     private fun observeMicEvents() {
         scope.launch {
             transport.events.collect { event ->
-                if (event is AacpEvent.MicrophoneFrames) {
-                    handleMicrophoneFrames(event)
+                if (event is AacpEvent.MicrophoneFrames && _uiState.value.isRecording) {
+                    micFrameQueue.trySend(recordingSessionToken.get() to event.frames)
                 }
             }
         }
     }
 
-    private suspend fun handleMicrophoneFrames(event: AacpEvent.MicrophoneFrames) {
+    private fun observeMicQueue() {
+        scope.launch(ioDispatcher) {
+            for ((token, frames) in micFrameQueue) {
+                if (token != recordingSessionToken.get() || !_uiState.value.isRecording) continue
+                handleMicrophoneFrames(token, frames)
+            }
+        }
+    }
+
+    private suspend fun handleMicrophoneFrames(token: Int, frames: List<MicAccessUnit>) {
         stateMutex.withLock {
-            if (!_uiState.value.isRecording) return
+            if (token != recordingSessionToken.get() || !_uiState.value.isRecording) return
             val decoder = activeDecoder ?: return
             val writer = activeWriter ?: return
 
             var latestRms = _uiState.value.currentLevel
             try {
-                for (unit in event.frames) {
+                for (unit in frames) {
                     val pcmBytes = decoder.decodeToPcm64k(unit.aacEldBytes)
                     if (pcmBytes.isNotEmpty()) {
                         writer.appendPcm(pcmBytes)
@@ -531,6 +609,7 @@ class WavRecorder(
         reasonMessage: String?
     ): SavedRecording? {
         if (!_uiState.value.isRecording) return null
+        recordingSessionToken.incrementAndGet()
         timerJob?.cancel()
         timerJob = null
 
@@ -539,23 +618,30 @@ class WavRecorder(
         activeDecoder = null
         activeWriter = null
 
+        while (micFrameQueue.tryReceive().isSuccess) {
+            // Discard unconsumed tail frames from ended session.
+        }
+
         if (sendStopPacket && transport.snapshot.value.connectionPhase == ConnectionPhase.READY) {
             runCatching { transport.sendPacket(MicrophoneFrameParser.encodeStopStream()) }
         }
 
-        runCatching { decoder?.close() }
-        var saveError: String? = null
-        val saved = try {
-            writer?.finish()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            writer?.abort()
-            saveError = "Failed to finalize WAV file: ${t.message ?: "I/O error"}"
-            null
+        val (saved, saveError, updatedList) = withContext(ioDispatcher) {
+            runCatching { decoder?.close() }
+            var err: String? = null
+            val rec = try {
+                writer?.finish()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                runCatching { writer?.abort() }
+                err = "Failed to finalize WAV file: ${t.message ?: "I/O error"}"
+                null
+            }
+            val list = runCatching { storage.listRecordings() }.getOrDefault(_uiState.value.recordings)
+            Triple(rec, err, list)
         }
 
-        val updatedList = runCatching { storage.listRecordings() }.getOrDefault(_uiState.value.recordings)
         val message = saveError ?: reasonMessage ?: if (saved == null) {
             "No audio frames received from AirPods microphone"
         } else {

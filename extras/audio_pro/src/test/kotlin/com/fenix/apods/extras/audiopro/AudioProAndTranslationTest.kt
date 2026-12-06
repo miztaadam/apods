@@ -1,12 +1,13 @@
 package com.fenix.apods.extras.audiopro
 
+import com.fenix.apods.engine.RawGestureConfigCoordinator
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.CommandResult
 import com.fenix.apods.engine.transport.ConnectionPhase
-import com.fenix.apods.extras.audiopro.EldFrameDecoder
 import com.fenix.apods.extras.audiopro.translation.ForegroundStateProvider
 import com.fenix.apods.extras.audiopro.translation.GeminiKeyProvider
 import com.fenix.apods.extras.audiopro.translation.GeminiLiveTranslationEngine
+import com.fenix.apods.extras.audiopro.translation.InMemoryTranslationPreferencesStore
 import com.fenix.apods.extras.audiopro.translation.LiveTranslationCoordinator
 import com.fenix.apods.extras.audiopro.translation.OfflineMlKitTranslationEngine
 import com.fenix.apods.extras.audiopro.translation.TranscriptTurn
@@ -20,6 +21,7 @@ import com.fenix.apods.extras.audiopro.translation.TranslationEngineStatus
 import com.fenix.apods.extras.audiopro.translation.TranslationStemTrigger
 import com.fenix.apods.extras.audiopro.translation.TranslationTransport
 import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.aacp.AacpPacketCodec
 import com.fenix.apods.protocol.aacp.MicAccessUnit
 import com.fenix.apods.protocol.aacp.MicrophoneFrameParser
 import com.fenix.apods.protocol.model.ControlId
@@ -36,7 +38,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
@@ -61,7 +65,8 @@ class AudioProAndTranslationTest {
         initialSnapshot: ApodsSnapshot = ApodsSnapshot(
             connectionPhase = ConnectionPhase.READY,
             listeningMode = ListeningMode.ANC
-        )
+        ),
+        private val rawGestureCoordinator: RawGestureConfigCoordinator? = null
     ) : TranslationTransport {
         private val _snapshot = MutableStateFlow(initialSnapshot)
         override val snapshot: StateFlow<ApodsSnapshot> = _snapshot.asStateFlow()
@@ -93,6 +98,26 @@ class AudioProAndTranslationTest {
             _snapshot.value = _snapshot.value.copy(listeningMode = mode)
             return CommandResult.Confirmed(byteArrayOf(mode.wireByte))
         }
+
+        override suspend fun updateRawGestureSubscription(
+            owner: String,
+            single: Boolean,
+            double: Boolean,
+            triple: Boolean,
+            long: Boolean
+        ): Boolean {
+            return if (rawGestureCoordinator != null) {
+                rawGestureCoordinator.updateSubscription(
+                    owner = owner,
+                    single = single,
+                    double = double,
+                    triple = triple,
+                    long = long
+                )
+            } else {
+                super.updateRawGestureSubscription(owner, single, double, triple, long)
+            }
+        }
     }
 
     private class FakeTranslationAudioRouter : TranslationAudioRouter {
@@ -101,11 +126,13 @@ class AudioProAndTranslationTest {
         var duckCalls = 0
         var restoreCalls = 0
         var releaseCalls = 0
+        var drainSpeakerCalls = 0
         var phoneMicEnabled = true
 
         private var phoneMicCallback: ((ByteArray) -> Unit)? = null
         val airPodsPlayedChunks = mutableListOf<Pair<ByteArray, Int>>()
         val speakerPlayedChunks = mutableListOf<Pair<ByteArray, Int>>()
+        val speakerGates = ArrayDeque<CompletableDeferred<Unit>>()
         var pendingSpeakerGate: CompletableDeferred<Unit>? = null
 
         override fun startPhoneMicCapture(onPcm16kChunk: (ByteArray) -> Unit): Boolean {
@@ -130,7 +157,14 @@ class AudioProAndTranslationTest {
 
         override suspend fun playToPhoneSpeaker(pcm16Bytes: ByteArray, sampleRateHz: Int) {
             speakerPlayedChunks += pcm16Bytes.copyOf() to sampleRateHz
-            pendingSpeakerGate?.await()
+            val gate = if (speakerGates.isNotEmpty()) speakerGates.removeFirst() else pendingSpeakerGate
+            gate?.await()
+        }
+
+        override suspend fun drainPlayback(channel: TranslationChannel) {
+            if (channel == TranslationChannel.SPEAK_TO_PHONE_SPEAKER) {
+                drainSpeakerCalls++
+            }
         }
 
         override fun duckMediaVolume() {
@@ -158,13 +192,17 @@ class AudioProAndTranslationTest {
 
         var startCalls = 0
         var stopCalls = 0
+        var startResult = true
+        var startGate: CompletableDeferred<Boolean>? = null
         var lastConfig: TranslationConfig? = null
         val listenPcmChunks = mutableListOf<ByteArray>()
         val speakPcmChunks = mutableListOf<ByteArray>()
 
-        override suspend fun startSession(config: TranslationConfig) {
+        override suspend fun startSession(config: TranslationConfig): Boolean {
             startCalls++
             lastConfig = config
+            val gate = startGate
+            return gate?.await() ?: startResult
         }
 
         override suspend fun feedListenPcm(pcm16kBytes: ByteArray) {
@@ -204,7 +242,6 @@ class AudioProAndTranslationTest {
 
     @Test
     fun testPcm64kTo16kDownsamplerPreservesDurationAndValidInt16Range() {
-        // Exact 4:1 sample & byte ratio: 6400 samples @ 64kHz (100ms) -> 1600 samples @ 16kHz (100ms)
         val inputSamples64k = ShortArray(6400)
         for (i in inputSamples64k.indices) {
             val angle = 2.0 * PI * 1000.0 * i / 64_000.0
@@ -218,11 +255,9 @@ class AudioProAndTranslationTest {
         val outputSamples16k = leBytesToShorts(outputBytes16k)
         assertEquals("Exact 4:1 sample ratio required (100ms)", 1600, outputSamples16k.size)
 
-        // Sine amplitude preservation at 1kHz (4-tap box filter gain ~0.994)
         val peak = outputSamples16k.maxOf { abs(it.toInt()) }
         assertTrue("Expected peak near 19800, was $peak", peak in 19_000..20_100)
 
-        // Constant DC preservation and boundary Int16 clamping
         val maxPosBytes = shortsToLeBytes(ShortArray(16) { Short.MAX_VALUE })
         val maxPosOut = leBytesToShorts(PcmResampler.downsample64kTo16k(maxPosBytes))
         assertEquals(4, maxPosOut.size)
@@ -253,192 +288,407 @@ class AudioProAndTranslationTest {
         assertEquals(36 + dataBytes, buf.getInt(4))
         assertEquals("WAVE", String(header, 8, 4, Charsets.US_ASCII))
         assertEquals("fmt ", String(header, 12, 4, Charsets.US_ASCII))
-        assertEquals(16, buf.getInt(16)) // PCM subchunk1 size
-        assertEquals(1.toShort(), buf.getShort(20)) // AudioFormat PCM = 1
-        assertEquals(1.toShort(), buf.getShort(22)) // Channels = 1 (mono)
-        assertEquals(64_000, buf.getInt(24)) // SampleRate = 64000
-        assertEquals(128_000, buf.getInt(28)) // ByteRate = 64000 * 1 * 2 = 128000
-        assertEquals(2.toShort(), buf.getShort(32)) // BlockAlign = 2
-        assertEquals(16.toShort(), buf.getShort(34)) // BitsPerSample = 16
+        assertEquals(16, buf.getInt(16))
+        assertEquals(1.toShort(), buf.getShort(20))
+        assertEquals(1.toShort(), buf.getShort(22))
+        assertEquals(64_000, buf.getInt(24))
+        assertEquals(128_000, buf.getInt(28))
+        assertEquals(2.toShort(), buf.getShort(32))
+        assertEquals(16.toShort(), buf.getShort(34))
         assertEquals("data", String(header, 36, 4, Charsets.US_ASCII))
         assertEquals(dataBytes, buf.getInt(40))
     }
 
     @Test
-    fun testBackgroundStemTriggerUsesPureL2capMicWithoutPhoneMic() =
-        runTest(StandardTestDispatcher()) {
-            val transport = FakeTranslationTransport()
-            val audioRouter = FakeTranslationAudioRouter()
-            val geminiEngine = FakeTranslationEngine()
-            val offlineEngine = FakeTranslationEngine()
-            val decoder = FakeEldFrameDecoder(outputPerUnitBytes = ByteArray(16) { 0x22 })
+    fun testBackgroundStemTriggerUsesPureL2capMicWithoutPhoneMic() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport()
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
+        val decoder = FakeEldFrameDecoder(outputPerUnitBytes = ByteArray(16) { 0x22 })
 
-            val coordinator = LiveTranslationCoordinator(
-                transport = transport,
-                audioRouter = audioRouter,
-                geminiKeyProvider = GeminiKeyProvider { "test-gemini-key" },
-                foregroundStateProvider = ForegroundStateProvider { false },
-                geminiEngine = geminiEngine,
-                offlineEngine = offlineEngine,
-                eldDecoderFactory = { decoder },
-                scope = backgroundScope
-            )
-            runCurrent()
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { "test-gemini-key" },
+            foregroundStateProvider = ForegroundStateProvider { false },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { decoder },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
 
-            // Trigger while backgrounded / screen-locked (isForeground = false)
-            assertTrue(coordinator.onStemTrigger(isForeground = false))
-            runCurrent()
+        assertTrue(coordinator.onStemTrigger(isForeground = false))
+        runCurrent()
 
-            assertEquals(
-                "Android 15-17 background mic rule violated: phone mic must NEVER start from background",
-                0,
-                audioRouter.startPhoneMicCalls
-            )
-            assertTrue(
-                "Background stem trigger must start AirPods 64kHz AAC-ELD L2CAP stream (0x58)",
-                transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStartStream()) }
-            )
-            assertTrue(transport.requestedListeningModes.contains(ListeningMode.TRANSPARENCY))
-            assertEquals(1, audioRouter.duckCalls)
-            assertTrue(coordinator.uiState.value.isActive)
-            assertTrue(coordinator.uiState.value.isAirPodsMicStreaming)
+        assertEquals(
+            "Android 15-17 background mic rule violated: phone mic must NEVER start from background",
+            0,
+            audioRouter.startPhoneMicCalls
+        )
+        assertTrue(
+            "Background stem trigger must start AirPods 64kHz AAC-ELD L2CAP stream (0x58)",
+            transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStartStream()) }
+        )
+        assertTrue(transport.requestedListeningModes.contains(ListeningMode.TRANSPARENCY))
+        assertEquals(1, audioRouter.duckCalls)
+        assertTrue(coordinator.uiState.value.isActive)
+        assertTrue(coordinator.uiState.value.isAirPodsMicStreaming)
 
-            // Incoming 0x58 AAC-ELD frame decodes, downsamples 64k -> 16k, and feeds engine
-            transport.emitEvent(
-                AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(42u, byteArrayOf(0x01, 0x02, 0x03))))
-            )
-            runCurrent()
-            assertEquals(1, decoder.decodedInputs.size)
-            assertEquals(1, geminiEngine.listenPcmChunks.size)
-            assertEquals(4, geminiEngine.listenPcmChunks.single().size)
+        transport.emitEvent(
+            AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(42u, byteArrayOf(0x01, 0x02, 0x03))))
+        )
+        runCurrent()
+        assertEquals(1, decoder.decodedInputs.size)
+        assertEquals(1, geminiEngine.listenPcmChunks.size)
+        assertEquals(4, geminiEngine.listenPcmChunks.single().size)
 
-            coordinator.stopTranslation()
-            runCurrent()
-            assertTrue(
-                "Stop must send MicrophoneFrameParser.encodeStopStream()",
-                transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStopStream()) }
-            )
-            assertEquals(ListeningMode.ANC, transport.requestedListeningModes.last())
-            assertEquals(1, audioRouter.restoreCalls)
-            assertTrue(decoder.closed)
-        }
+        coordinator.stopTranslation()
+        runCurrent()
+        assertTrue(
+            "Stop must send MicrophoneFrameParser.encodeStopStream()",
+            transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStopStream()) }
+        )
+        assertEquals(ListeningMode.ANC, transport.requestedListeningModes.last())
+        assertEquals(1, audioRouter.restoreCalls)
+        assertTrue(decoder.closed)
+    }
 
     @Test
-    fun testSpeakerPlaybackMutesListenCaptureToPreventFeedbackLoop() =
-        runTest(StandardTestDispatcher()) {
-            val transport = FakeTranslationTransport()
-            val audioRouter = FakeTranslationAudioRouter()
-            val geminiEngine = FakeTranslationEngine()
-            val offlineEngine = FakeTranslationEngine()
+    fun testSpeakerPlaybackMutesListenCaptureToPreventFeedbackLoop() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport()
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
 
-            val coordinator = LiveTranslationCoordinator(
-                transport = transport,
-                audioRouter = audioRouter,
-                geminiKeyProvider = GeminiKeyProvider { "test-gemini-key" },
-                foregroundStateProvider = ForegroundStateProvider { true },
-                geminiEngine = geminiEngine,
-                offlineEngine = offlineEngine,
-                eldDecoderFactory = { FakeEldFrameDecoder() },
-                scope = backgroundScope
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { "test-gemini-key" },
+            foregroundStateProvider = ForegroundStateProvider { true },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertEquals(1, audioRouter.startPhoneMicCalls)
+
+        audioRouter.emitPhoneMicPcm(byteArrayOf(1, 2, 3, 4))
+        runCurrent()
+        assertEquals(1, geminiEngine.listenPcmChunks.size)
+
+        val speakerGate = CompletableDeferred<Unit>()
+        audioRouter.pendingSpeakerGate = speakerGate
+        geminiEngine.emitAudio(
+            TranslatedAudioChunk(
+                channel = TranslationChannel.SPEAK_TO_PHONE_SPEAKER,
+                pcm16Bytes = byteArrayOf(10, 20, 30, 40),
+                sampleRateHz = 24_000
             )
-            runCurrent()
+        )
+        runCurrent()
 
-            assertTrue(coordinator.startTranslation(isForeground = true))
-            runCurrent()
-            assertEquals(1, audioRouter.startPhoneMicCalls)
+        assertTrue(coordinator.uiState.value.isSpeakerPlaybackActive)
 
-            // Normal Listen capture passes through
-            audioRouter.emitPhoneMicPcm(byteArrayOf(1, 2, 3, 4))
-            runCurrent()
-            assertEquals(1, geminiEngine.listenPcmChunks.size)
+        audioRouter.emitPhoneMicPcm(byteArrayOf(5, 6, 7, 8))
+        audioRouter.emitPhoneMicPcm(byteArrayOf(9, 10, 11, 12))
+        runCurrent()
+        assertEquals(1, geminiEngine.listenPcmChunks.size)
 
-            // Start Speak playback to built-in speaker and hold it open
-            val speakerGate = CompletableDeferred<Unit>()
-            audioRouter.pendingSpeakerGate = speakerGate
+        speakerGate.complete(Unit)
+        runCurrent()
+        // Remains muted during the 150ms acoustic echo tail hold
+        assertTrue(coordinator.uiState.value.isSpeakerPlaybackActive)
+        advanceTimeBy(150L)
+        runCurrent()
+        assertFalse(coordinator.uiState.value.isSpeakerPlaybackActive)
+
+        audioRouter.emitPhoneMicPcm(byteArrayOf(13, 14, 15, 16))
+        runCurrent()
+        assertEquals(2, geminiEngine.listenPcmChunks.size)
+        assertArrayEquals(byteArrayOf(13, 14, 15, 16), geminiEngine.listenPcmChunks[1])
+    }
+
+    @Test
+    fun testSpeakerEchoGuardStaysMutedAcrossThreeQueuedChunksAndTailHold() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport()
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
+
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { "test-gemini-key" },
+            foregroundStateProvider = ForegroundStateProvider { true },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher,
+            speakerEchoTailHoldMs = 150L
+        )
+        runCurrent()
+
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+
+        val gate1 = CompletableDeferred<Unit>()
+        val gate2 = CompletableDeferred<Unit>()
+        val gate3 = CompletableDeferred<Unit>()
+        audioRouter.speakerGates.addLast(gate1)
+        audioRouter.speakerGates.addLast(gate2)
+        audioRouter.speakerGates.addLast(gate3)
+
+        // Enqueue 3 speaker chunks simultaneously
+        repeat(3) { idx ->
             geminiEngine.emitAudio(
                 TranslatedAudioChunk(
                     channel = TranslationChannel.SPEAK_TO_PHONE_SPEAKER,
-                    pcm16Bytes = byteArrayOf(10, 20, 30, 40),
+                    pcm16Bytes = byteArrayOf(idx.toByte(), 2, 3, 4),
                     sampleRateHz = 24_000
                 )
             )
-            runCurrent()
-
-            assertTrue(
-                "Echo guard must mark speaker playback active while speaker AudioTrack plays",
-                coordinator.uiState.value.isSpeakerPlaybackActive
-            )
-
-            // Listen PCM frames arriving while speaker playback is active MUST be muted/dropped
-            audioRouter.emitPhoneMicPcm(byteArrayOf(5, 6, 7, 8))
-            audioRouter.emitPhoneMicPcm(byteArrayOf(9, 10, 11, 12))
-            runCurrent()
-            assertEquals(
-                "Listen capture must stay muted during phone speaker playback",
-                1,
-                geminiEngine.listenPcmChunks.size
-            )
-
-            // Complete speaker playback -> Listen capture resumes cleanly
-            speakerGate.complete(Unit)
-            runCurrent()
-            assertFalse(coordinator.uiState.value.isSpeakerPlaybackActive)
-
-            audioRouter.emitPhoneMicPcm(byteArrayOf(13, 14, 15, 16))
-            runCurrent()
-            assertEquals(2, geminiEngine.listenPcmChunks.size)
-            assertArrayEquals(byteArrayOf(13, 14, 15, 16), geminiEngine.listenPcmChunks[1])
         }
+        runCurrent()
+        assertTrue(coordinator.uiState.value.isSpeakerPlaybackActive)
+
+        // Complete chunk 1 -> must NOT unmute while chunks 2 & 3 are still queued
+        gate1.complete(Unit)
+        runCurrent()
+        assertTrue("Echo guard must stay muted between chunk 1 and chunk 2", coordinator.uiState.value.isSpeakerPlaybackActive)
+        audioRouter.emitPhoneMicPcm(byteArrayOf(21, 22, 23, 24))
+        runCurrent()
+        assertEquals(0, geminiEngine.listenPcmChunks.size)
+
+        // Complete chunk 2 -> must NOT unmute while chunk 3 is pending
+        gate2.complete(Unit)
+        runCurrent()
+        assertTrue("Echo guard must stay muted between chunk 2 and chunk 3", coordinator.uiState.value.isSpeakerPlaybackActive)
+        audioRouter.emitPhoneMicPcm(byteArrayOf(25, 26, 27, 28))
+        runCurrent()
+        assertEquals(0, geminiEngine.listenPcmChunks.size)
+
+        // Complete chunk 3 -> drains playback and holds mute across 150ms acoustic tail
+        gate3.complete(Unit)
+        runCurrent()
+        assertEquals(1, audioRouter.drainSpeakerCalls)
+        assertTrue("Must remain muted before 150ms tail elapses", coordinator.uiState.value.isSpeakerPlaybackActive)
+        advanceTimeBy(100L)
+        runCurrent()
+        assertTrue("Must still be muted at 100ms < 150ms", coordinator.uiState.value.isSpeakerPlaybackActive)
+        audioRouter.emitPhoneMicPcm(byteArrayOf(29, 30, 31, 32))
+        runCurrent()
+        assertEquals(0, geminiEngine.listenPcmChunks.size)
+
+        // Advance past 150ms -> unmutes cleanly and resumes Listen capture
+        advanceTimeBy(50L)
+        runCurrent()
+        assertFalse(coordinator.uiState.value.isSpeakerPlaybackActive)
+        audioRouter.emitPhoneMicPcm(byteArrayOf(33, 34, 35, 36))
+        runCurrent()
+        assertEquals(1, geminiEngine.listenPcmChunks.size)
+        assertArrayEquals(byteArrayOf(33, 34, 35, 36), geminiEngine.listenPcmChunks.single())
+    }
 
     @Test
-    fun testFallsBackToOfflineEngineWhenApiKeyMissing() =
-        runTest(StandardTestDispatcher()) {
-            var storedKey: String? = null
-            val transport = FakeTranslationTransport()
-            val audioRouter = FakeTranslationAudioRouter()
-            val geminiEngine = FakeTranslationEngine()
-            val offlineEngine = FakeTranslationEngine()
+    fun testFailedEngineStartAndZeroAudioInputRollBackCleanly() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport(
+            initialSnapshot = ApodsSnapshot(connectionPhase = ConnectionPhase.DISCONNECTED)
+        )
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
 
-            val coordinator = LiveTranslationCoordinator(
-                transport = transport,
-                audioRouter = audioRouter,
-                geminiKeyProvider = GeminiKeyProvider { storedKey },
-                foregroundStateProvider = ForegroundStateProvider { true },
-                geminiEngine = geminiEngine,
-                offlineEngine = offlineEngine,
-                eldDecoderFactory = { FakeEldFrameDecoder() },
-                scope = backgroundScope
-            )
-            runCurrent()
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { null },
+            foregroundStateProvider = ForegroundStateProvider { true },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
 
-            // Null API key under AUTO -> offline ML Kit cleanly with zero errors
-            assertTrue(coordinator.startTranslation(isForeground = true))
-            runCurrent()
-            assertEquals(1, offlineEngine.startCalls)
-            assertEquals(0, geminiEngine.startCalls)
-            assertEquals(TranslationBackend.OFFLINE_MLKIT, coordinator.uiState.value.activeBackend)
-            assertNotNull(coordinator.uiState.value.statusMessage)
-            coordinator.stopTranslation()
-            runCurrent()
+        // 1) Engine startSession returns false (e.g. ML Kit unsupported language / model download error)
+        offlineEngine.startResult = false
+        assertFalse(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertFalse(coordinator.uiState.value.isActive)
+        assertEquals(0, audioRouter.startPhoneMicCalls)
+        assertEquals(0, audioRouter.duckCalls)
+        assertTrue(transport.requestedListeningModes.isEmpty())
+        assertEquals(1, offlineEngine.stopCalls)
+        assertNotNull(coordinator.uiState.value.statusMessage)
 
-            // Blank whitespace API key under AUTO -> still offline ML Kit
-            storedKey = "   "
-            assertTrue(coordinator.startTranslation(isForeground = true))
-            runCurrent()
-            assertEquals(2, offlineEngine.startCalls)
-            assertEquals(0, geminiEngine.startCalls)
-            assertEquals(TranslationBackend.OFFLINE_MLKIT, coordinator.uiState.value.activeBackend)
-            coordinator.stopTranslation()
-            runCurrent()
+        // 2) Zero-input start: phone mic unavailable AND AirPods disconnected -> must rollback cleanly
+        offlineEngine.startResult = true
+        audioRouter.phoneMicEnabled = false
+        assertFalse(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertFalse(coordinator.uiState.value.isActive)
+        assertEquals(0, audioRouter.duckCalls)
+        assertEquals(2, offlineEngine.stopCalls)
+        assertEquals(1, audioRouter.startPhoneMicCalls)
+        assertNotNull(coordinator.uiState.value.statusMessage)
 
-            // Present API key under AUTO -> Gemini Live
-            storedKey = "AIzaSyTestLiveKey1234"
-            assertTrue(coordinator.startTranslation(isForeground = true))
-            runCurrent()
-            assertEquals(1, geminiEngine.startCalls)
-            assertEquals(2, offlineEngine.startCalls)
-            assertEquals(TranslationBackend.GEMINI_LIVE, coordinator.uiState.value.activeBackend)
+        // 3) Non-blocking start: stopTranslation() cancels in-flight download without deadlocking behind stateMutex
+        audioRouter.startPhoneMicCalls = 0
+        audioRouter.phoneMicEnabled = true
+        val downloadGate = CompletableDeferred<Boolean>()
+        offlineEngine.startGate = downloadGate
+        var startReturn: Boolean? = null
+        val startJob = launch {
+            startReturn = coordinator.startTranslation(isForeground = true)
         }
+        runCurrent()
+        // Calling stopTranslation while startSession is awaiting MUST return immediately (no deadlock)
+        coordinator.stopTranslation()
+        runCurrent()
+        downloadGate.complete(true)
+        runCurrent()
+        startJob.join()
+        assertEquals(false, startReturn)
+        assertFalse(coordinator.uiState.value.isActive)
+        assertEquals(0, audioRouter.startPhoneMicCalls)
+
+        // 4) Background transition with zero L2CAP fallback stops active phone-mic session cleanly
+        audioRouter.stopPhoneMicCalls = 0
+        offlineEngine.startGate = null
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertTrue(coordinator.uiState.value.isActive)
+        assertTrue(coordinator.uiState.value.isPhoneMicActive)
+
+        coordinator.setUiForeground(false)
+        runCurrent()
+        assertFalse(
+            "Session with zero active inputs after backgrounding must stop cleanly",
+            coordinator.uiState.value.isActive
+        )
+        assertFalse(coordinator.uiState.value.isPhoneMicActive)
+        assertTrue(audioRouter.stopPhoneMicCalls >= 1)
+    }
+
+    @Test
+    fun testSharedRawGestureConfigMergesCameraRemoteAndLiveTranslationWithoutClobbering() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val sentPackets = mutableListOf<ByteArray>()
+        val rawGestureCoordinator = RawGestureConfigCoordinator { packet ->
+            sentPackets += packet.copyOf()
+            true
+        }
+        val transport = FakeTranslationTransport(rawGestureCoordinator = rawGestureCoordinator)
+        val prefs = InMemoryTranslationPreferencesStore()
+
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = FakeTranslationAudioRouter(),
+            geminiKeyProvider = GeminiKeyProvider { null },
+            foregroundStateProvider = ForegroundStateProvider { false },
+            geminiEngine = FakeTranslationEngine(),
+            offlineEngine = FakeTranslationEngine(),
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            preferencesStore = prefs,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        // Camera Remote registers SINGLE stem press
+        assertTrue(rawGestureCoordinator.updateSubscription(owner = "camera_remote", single = true))
+        assertArrayEquals(
+            AacpPacketCodec.encodeRawGesturesConfig(single = true, double = false, triple = false, long = false),
+            sentPackets.last()
+        )
+
+        // Live Translation sets TRIPLE_PRESS -> preserves Camera Remote's SINGLE bit and persists preference
+        coordinator.setStemTrigger(TranslationStemTrigger.TRIPLE_PRESS)
+        runCurrent()
+        assertEquals(TranslationStemTrigger.TRIPLE_PRESS, prefs.stemTrigger)
+        assertArrayEquals(
+            AacpPacketCodec.encodeRawGesturesConfig(single = true, double = false, triple = true, long = false),
+            sentPackets.last()
+        )
+
+        // Camera Remote switches to DOUBLE -> preserves Live Translation's TRIPLE bit
+        assertTrue(rawGestureCoordinator.updateSubscription(owner = "camera_remote", double = true))
+        assertArrayEquals(
+            AacpPacketCodec.encodeRawGesturesConfig(single = false, double = true, triple = true, long = false),
+            sentPackets.last()
+        )
+
+        // Live Translation disables trigger -> preserves Camera Remote's DOUBLE bit
+        coordinator.setStemTrigger(TranslationStemTrigger.OFF)
+        runCurrent()
+        assertEquals(TranslationStemTrigger.OFF, prefs.stemTrigger)
+        assertArrayEquals(
+            AacpPacketCodec.encodeRawGesturesConfig(single = false, double = true, triple = false, long = false),
+            sentPackets.last()
+        )
+    }
+
+    @Test
+    fun testFallsBackToOfflineEngineWhenApiKeyMissing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var storedKey: String? = null
+        val transport = FakeTranslationTransport()
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
+
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { storedKey },
+            foregroundStateProvider = ForegroundStateProvider { true },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertEquals(1, offlineEngine.startCalls)
+        assertEquals(0, geminiEngine.startCalls)
+        assertEquals(TranslationBackend.OFFLINE_MLKIT, coordinator.uiState.value.activeBackend)
+        assertNotNull(coordinator.uiState.value.statusMessage)
+        coordinator.stopTranslation()
+        runCurrent()
+
+        storedKey = "   "
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertEquals(2, offlineEngine.startCalls)
+        assertEquals(0, geminiEngine.startCalls)
+        assertEquals(TranslationBackend.OFFLINE_MLKIT, coordinator.uiState.value.activeBackend)
+        coordinator.stopTranslation()
+        runCurrent()
+
+        storedKey = "AIzaSyTestLiveKey1234"
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertEquals(1, geminiEngine.startCalls)
+        assertEquals(2, offlineEngine.startCalls)
+        assertEquals(TranslationBackend.GEMINI_LIVE, coordinator.uiState.value.activeBackend)
+    }
 
     @Test
     fun testGeminiLiveSetupJsonRealtimeInputAndServerContentParsing() {
@@ -507,125 +757,126 @@ class AudioProAndTranslationTest {
     }
 
     @Test
-    fun testWavRecorderWritesRiffHeaderAndIsolatesDecoderErrors() =
-        runTest(StandardTestDispatcher()) {
-            val transport = FakeTranslationTransport()
-            val writtenBytes = mutableListOf<Byte>()
-            val savedList = mutableListOf<SavedRecording>()
-            var headerDataSizePatched: Int? = null
-            var decoderThrow: Throwable? = null
+    fun testWavRecorderWritesRiffHeaderAndIsolatesDecoderErrors() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport()
+        val writtenBytes = mutableListOf<Byte>()
+        val savedList = mutableListOf<SavedRecording>()
+        var headerDataSizePatched: Int? = null
+        var decoderThrow: Throwable? = null
 
-            val fakeStorage = object : RecordingStorage {
-                override fun openSession(fileName: String, createdAtEpochMs: Long): RecordingSessionWriter {
-                    writtenBytes.clear()
-                    return object : RecordingSessionWriter {
-                        var pcmCount = 0
-                        override fun appendPcm(pcmBytes: ByteArray) {
-                            pcmCount += pcmBytes.size
-                            writtenBytes.addAll(pcmBytes.toList())
-                        }
-
-                        override fun finish(): SavedRecording? {
-                            headerDataSizePatched = pcmCount
-                            if (pcmCount <= 0) return null
-                            val rec = SavedRecording(
-                                id = fileName,
-                                fileName = fileName,
-                                filePath = "/tmp/$fileName",
-                                sizeBytes = (WavRecorder.WAV_HEADER_SIZE + pcmCount).toLong(),
-                                durationMs = WavRecorder.computeDurationMs(pcmCount.toLong()),
-                                createdAtEpochMs = createdAtEpochMs
-                            )
-                            savedList.add(0, rec)
-                            return rec
-                        }
-
-                        override fun abort() = Unit
+        val fakeStorage = object : RecordingStorage {
+            override fun openSession(fileName: String, createdAtEpochMs: Long): RecordingSessionWriter {
+                writtenBytes.clear()
+                return object : RecordingSessionWriter {
+                    var pcmCount = 0
+                    override fun appendPcm(pcmBytes: ByteArray) {
+                        pcmCount += pcmBytes.size
+                        writtenBytes.addAll(pcmBytes.toList())
                     }
+
+                    override fun finish(): SavedRecording? {
+                        headerDataSizePatched = pcmCount
+                        if (pcmCount <= 0) return null
+                        val rec = SavedRecording(
+                            id = fileName,
+                            fileName = fileName,
+                            filePath = "/tmp/$fileName",
+                            sizeBytes = (WavRecorder.WAV_HEADER_SIZE + pcmCount).toLong(),
+                            durationMs = WavRecorder.computeDurationMs(pcmCount.toLong()),
+                            createdAtEpochMs = createdAtEpochMs
+                        )
+                        savedList.add(0, rec)
+                        return rec
+                    }
+
+                    override fun abort() = Unit
                 }
-
-                override fun listRecordings(): List<SavedRecording> = savedList.toList()
-                override fun deleteRecording(recording: SavedRecording): Boolean = savedList.remove(recording)
             }
 
-            val fakePlayer = object : WavAudioPlayer {
-                override suspend fun playWavFile(filePath: String) = Unit
-                override fun stop() = Unit
-            }
-
-            val recorder = WavRecorder(
-                transport = object : RecorderTransport {
-                    override val snapshot = transport.snapshot
-                    override val events = transport.events
-                    override suspend fun sendPacket(raw: ByteArray): Boolean = transport.sendPacket(raw)
-                },
-                storage = fakeStorage,
-                player = fakePlayer,
-                decoderFactory = {
-                    object : EldFrameDecoder {
-                        override fun decodeToPcm64k(aacEldBytes: ByteArray): ByteArray {
-                            decoderThrow?.let { throw it }
-                            return ByteArray(64) { 0x33 }
-                        }
-
-                        override fun close() = Unit
-                    }
-                },
-                scope = backgroundScope
-            )
-            runCurrent()
-
-            assertTrue(recorder.startRecording())
-            runCurrent()
-            assertTrue(transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStartStream()) })
-
-            transport.emitEvent(AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(1u, byteArrayOf(1, 2)))))
-            runCurrent()
-            assertEquals(64, writtenBytes.size)
-
-            // Inject MediaCodec failure -> must isolate into UI state, stop gracefully, and finalize WAV
-            decoderThrow = IllegalStateException("MediaCodec reset")
-            transport.emitEvent(AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(2u, byteArrayOf(3, 4)))))
-            runCurrent()
-
-            assertFalse(recorder.uiState.value.isRecording)
-            assertEquals(64, headerDataSizePatched)
-            assertEquals(1, recorder.uiState.value.recordings.size)
-            assertNotNull(recorder.uiState.value.statusMessage)
-            assertTrue(transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStopStream()) })
+            override fun listRecordings(): List<SavedRecording> = savedList.toList()
+            override fun deleteRecording(recording: SavedRecording): Boolean = savedList.remove(recording)
         }
+
+        val fakePlayer = object : WavAudioPlayer {
+            override suspend fun playWavFile(filePath: String) = Unit
+            override fun stop() = Unit
+        }
+
+        val recorder = WavRecorder(
+            transport = object : RecorderTransport {
+                override val snapshot = transport.snapshot
+                override val events = transport.events
+                override suspend fun sendPacket(raw: ByteArray): Boolean = transport.sendPacket(raw)
+            },
+            storage = fakeStorage,
+            player = fakePlayer,
+            decoderFactory = {
+                object : EldFrameDecoder {
+                    override fun decodeToPcm64k(aacEldBytes: ByteArray): ByteArray {
+                        decoderThrow?.let { throw it }
+                        return ByteArray(64) { 0x33 }
+                    }
+
+                    override fun close() = Unit
+                }
+            },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        assertTrue(recorder.startRecording())
+        runCurrent()
+        assertTrue(transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStartStream()) })
+
+        transport.emitEvent(AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(1u, byteArrayOf(1, 2)))))
+        runCurrent()
+        assertEquals(64, writtenBytes.size)
+
+        decoderThrow = IllegalStateException("MediaCodec reset")
+        transport.emitEvent(AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(2u, byteArrayOf(3, 4)))))
+        runCurrent()
+
+        assertFalse(recorder.uiState.value.isRecording)
+        assertEquals(64, headerDataSizePatched)
+        assertEquals(1, recorder.uiState.value.recordings.size)
+        assertNotNull(recorder.uiState.value.statusMessage)
+        assertTrue(transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStopStream()) })
+    }
 
     @Test
-    fun testAacpTripleStemPressInBackgroundTriggersPureL2capTranslation() =
-        runTest(StandardTestDispatcher()) {
-            val transport = FakeTranslationTransport()
-            val audioRouter = FakeTranslationAudioRouter()
-            val geminiEngine = FakeTranslationEngine()
-            val offlineEngine = FakeTranslationEngine()
+    fun testAacpTripleStemPressInBackgroundTriggersPureL2capTranslation() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport()
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
 
-            val coordinator = LiveTranslationCoordinator(
-                transport = transport,
-                audioRouter = audioRouter,
-                geminiKeyProvider = GeminiKeyProvider { null },
-                foregroundStateProvider = ForegroundStateProvider { false },
-                geminiEngine = geminiEngine,
-                offlineEngine = offlineEngine,
-                eldDecoderFactory = { FakeEldFrameDecoder() },
-                scope = backgroundScope
-            )
-            runCurrent()
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { null },
+            foregroundStateProvider = ForegroundStateProvider { false },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
 
-            coordinator.setStemTrigger(TranslationStemTrigger.TRIPLE_PRESS)
-            runCurrent()
+        coordinator.setStemTrigger(TranslationStemTrigger.TRIPLE_PRESS)
+        runCurrent()
 
-            transport.emitEvent(AacpEvent.StemPress(StemPressEvent(StemPressType.TRIPLE, PodSide.LEFT)))
-            runCurrent()
+        transport.emitEvent(AacpEvent.StemPress(StemPressEvent(StemPressType.TRIPLE, PodSide.LEFT)))
+        runCurrent()
 
-            assertTrue(coordinator.uiState.value.isActive)
-            assertTrue(coordinator.uiState.value.isAirPodsMicStreaming)
-            assertEquals(0, audioRouter.startPhoneMicCalls)
-            assertEquals(TranslationBackend.OFFLINE_MLKIT, coordinator.uiState.value.activeBackend)
-        }
+        assertTrue(coordinator.uiState.value.isActive)
+        assertTrue(coordinator.uiState.value.isAirPodsMicStreaming)
+        assertEquals(0, audioRouter.startPhoneMicCalls)
+        assertEquals(TranslationBackend.OFFLINE_MLKIT, coordinator.uiState.value.activeBackend)
+    }
 
     private fun shortsToLeBytes(samples: ShortArray): ByteArray {
         val out = ByteArray(samples.size * 2)

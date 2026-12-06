@@ -92,7 +92,7 @@ interface TranslationEngine {
     val statuses: Flow<TranslationEngineStatus>
         get() = emptyFlow()
 
-    suspend fun startSession(config: TranslationConfig)
+    suspend fun startSession(config: TranslationConfig): Boolean
     suspend fun feedListenPcm(pcm16kBytes: ByteArray)
     suspend fun feedSpeakPcm(pcm16kBytes: ByteArray)
     suspend fun finishTurn(channel: TranslationChannel) {}

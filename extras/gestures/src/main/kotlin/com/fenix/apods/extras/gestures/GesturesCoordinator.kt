@@ -37,6 +37,21 @@ interface GesturesTransport {
     val snapshot: StateFlow<ApodsSnapshot>
     val events: SharedFlow<AacpEvent>
     suspend fun sendPacket(raw: ByteArray): Boolean
+
+    suspend fun updateRawGestureSubscription(
+        owner: String,
+        single: Boolean = false,
+        double: Boolean = false,
+        triple: Boolean = false,
+        long: Boolean = false
+    ): Boolean = sendPacket(
+        AacpPacketCodec.encodeRawGesturesConfig(
+            single = single,
+            double = double,
+            triple = triple,
+            long = long
+        )
+    )
 }
 
 class EngineGesturesTransport(
@@ -45,6 +60,19 @@ class EngineGesturesTransport(
     override val snapshot: StateFlow<ApodsSnapshot> = engine.snapshot
     override val events: SharedFlow<AacpEvent> = engine.events
     override suspend fun sendPacket(raw: ByteArray): Boolean = engine.sendFireAndForget(raw)
+    override suspend fun updateRawGestureSubscription(
+        owner: String,
+        single: Boolean,
+        double: Boolean,
+        triple: Boolean,
+        long: Boolean
+    ): Boolean = engine.updateRawGestureSubscription(
+        owner = owner,
+        single = single,
+        double = double,
+        triple = triple,
+        long = long
+    )
 }
 
 /** Notification alert hook invoked when [PostureMonitor] detects sustained neck slouching. */
@@ -386,13 +414,31 @@ class GesturesCoordinator(
 
                 if (needsCameraConfigSync) {
                     val trigger = _uiState.value.cameraStemTrigger
-                    val configPacket = AacpPacketCodec.encodeRawGesturesConfig(
-                        single = trigger == CameraStemTrigger.SINGLE,
-                        double = trigger == CameraStemTrigger.DOUBLE,
-                        triple = false,
-                        long = false
-                    )
-                    if (sendSafely(configPacket, "Failed to configure stem camera trigger")) {
+                    val synced = try {
+                        val ok = transport.updateRawGestureSubscription(
+                            owner = CAMERA_REMOTE_GESTURE_OWNER,
+                            single = trigger == CameraStemTrigger.SINGLE,
+                            double = trigger == CameraStemTrigger.DOUBLE,
+                            triple = false,
+                            long = false
+                        )
+                        if (!ok) {
+                            _uiState.update {
+                                it.copy(statusMessage = "Failed to configure stem camera trigger: AirPods rejected packet")
+                            }
+                        }
+                        ok
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = "Failed to configure stem camera trigger: ${t.message ?: "transport error"}"
+                            )
+                        }
+                        false
+                    }
+                    if (synced) {
                         needsCameraConfigSync = false
                     }
                 }
@@ -570,5 +616,6 @@ class GesturesCoordinator(
 
     companion object {
         const val MOTION_INTERVAL_MICROS: Long = 20_000L
+        const val CAMERA_REMOTE_GESTURE_OWNER: String = "camera_remote"
     }
 }

@@ -112,6 +112,9 @@ class ApodsEngine private constructor(
         bridge = AndroidMediaPlaybackBridge(application),
         clock = monotonicClock
     )
+    private val rawGestureCoordinator = RawGestureConfigCoordinator { packet ->
+        stateMachine.sendFireAndForget(packet)
+    }
     private val bleScanner = ApodsBleScanner(
         context = application,
         scope = engineScope,
@@ -270,6 +273,24 @@ class ApodsEngine private constructor(
 
     suspend fun sendFireAndForget(raw: ByteArray): Boolean =
         stateMachine.sendFireAndForget(raw)
+
+    /**
+     * Registers or updates this owner's `RAW_GESTURES_CONFIG` (`0x39`) stem-press subscription bits
+     * and dispatches the merged union mask across all active modules.
+     */
+    suspend fun updateRawGestureSubscription(
+        owner: String,
+        single: Boolean = false,
+        double: Boolean = false,
+        triple: Boolean = false,
+        long: Boolean = false
+    ): Boolean = rawGestureCoordinator.updateSubscription(
+        owner = owner,
+        single = single,
+        double = double,
+        triple = triple,
+        long = long
+    )
 
     suspend fun disconnectForHandoff(): ProfileResult = connectMutex.withLock {
         reconciler.setHandoffSuppressed(true)
@@ -541,8 +562,10 @@ class ApodsEngine private constructor(
         engineScope.launch {
             stateMachine.connectionPhase.collect { phase ->
                 reconciler.onConnectionPhaseChanged(phase)
-                if (phase == ConnectionPhase.DISCONNECTED) {
-                    earController.reset()
+                when (phase) {
+                    ConnectionPhase.DISCONNECTED -> earController.reset()
+                    ConnectionPhase.READY -> rawGestureCoordinator.syncCurrent()
+                    else -> Unit
                 }
             }
         }
@@ -845,6 +868,73 @@ class ApodsEngine private constructor(
         fun getInstance(context: Context): ApodsEngine =
             getInstance(context.applicationContext as Application)
     }
+}
+
+/**
+ * Thread-safe coordinator merging `RAW_GESTURES_CONFIG` (`0x39`) stem-press bitmasks across
+ * independent feature owners (`"camera_remote"`, `"live_translation"`) without cross-module coupling.
+ */
+class RawGestureConfigCoordinator(
+    private val sendPacket: suspend (ByteArray) -> Boolean
+) {
+    data class Mask(
+        val single: Boolean = false,
+        val double: Boolean = false,
+        val triple: Boolean = false,
+        val long: Boolean = false
+    ) {
+        val isEmpty: Boolean
+            get() = !single && !double && !triple && !long
+    }
+
+    private val mutex = Mutex()
+    private val owners = LinkedHashMap<String, Mask>()
+
+    suspend fun updateSubscription(
+        owner: String,
+        single: Boolean = false,
+        double: Boolean = false,
+        triple: Boolean = false,
+        long: Boolean = false
+    ): Boolean = mutex.withLock {
+        val mask = Mask(single = single, double = double, triple = triple, long = long)
+        synchronized(owners) {
+            if (mask.isEmpty) {
+                owners.remove(owner)
+            } else {
+                owners[owner] = mask
+            }
+        }
+        sendMergedLocked()
+    }
+
+    suspend fun syncCurrent(): Boolean = mutex.withLock {
+        val hasOwners = synchronized(owners) { owners.isNotEmpty() }
+        if (!hasOwners) return@withLock true
+        sendMergedLocked()
+    }
+
+    fun currentMergedMask(): Mask = synchronized(owners) {
+        mergeLocked()
+    }
+
+    private suspend fun sendMergedLocked(): Boolean {
+        val merged = synchronized(owners) { mergeLocked() }
+        val packet = AacpPacketCodec.encodeRawGesturesConfig(
+            single = merged.single,
+            double = merged.double,
+            triple = merged.triple,
+            long = merged.long
+        )
+        return sendPacket(packet)
+    }
+
+    private fun mergeLocked(): Mask = Mask(
+        single = owners.values.any { it.single },
+        double = owners.values.any { it.double },
+        triple = owners.values.any { it.triple },
+        long = owners.values.any { it.long }
+    )
 }
 
 internal suspend fun runAudioConnectAttempt(

@@ -65,7 +65,7 @@ class GeminiLiveTranslationEngine(
     private var listenSocketSession: ChannelSocketSession? = null
     private var speakSocketSession: ChannelSocketSession? = null
 
-    override suspend fun startSession(config: TranslationConfig) {
+    override suspend fun startSession(config: TranslationConfig): Boolean {
         stopSession()
         val apiKey = try {
             apiKeyProvider()?.trim().orEmpty()
@@ -78,7 +78,7 @@ class GeminiLiveTranslationEngine(
                     isError = true
                 )
             )
-            return
+            return false
         }
         if (apiKey.isEmpty()) {
             _statuses.tryEmit(
@@ -87,7 +87,7 @@ class GeminiLiveTranslationEngine(
                     isError = true
                 )
             )
-            return
+            return false
         }
 
         val listenSession: ChannelSocketSession
@@ -111,6 +111,7 @@ class GeminiLiveTranslationEngine(
         _statuses.tryEmit(TranslationEngineStatus("Connecting to Gemini Live…"))
         listenSession.connect()
         speakSession?.connect()
+        return true
     }
 
     override suspend fun feedListenPcm(pcm16kBytes: ByteArray) {

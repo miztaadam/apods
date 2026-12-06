@@ -14,6 +14,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.CommandResult
@@ -23,6 +24,7 @@ import com.fenix.apods.extras.audiopro.EldFrameDecoder
 import com.fenix.apods.extras.audiopro.Stream64kTo16kResampler
 import com.fenix.apods.protocol.aacp.AacpEvent
 import com.fenix.apods.protocol.aacp.AacpPacketCodec
+import com.fenix.apods.protocol.aacp.MicAccessUnit
 import com.fenix.apods.protocol.aacp.MicrophoneFrameParser
 import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.ListeningMode
@@ -33,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -56,12 +59,56 @@ fun interface ForegroundStateProvider {
     fun isForeground(): Boolean
 }
 
+interface TranslationPreferencesStore {
+    var stemTrigger: TranslationStemTrigger
+}
+
+class InMemoryTranslationPreferencesStore(
+    override var stemTrigger: TranslationStemTrigger = TranslationStemTrigger.OFF
+) : TranslationPreferencesStore
+
+class SharedPreferencesTranslationStore(
+    context: Context
+) : TranslationPreferencesStore {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    override var stemTrigger: TranslationStemTrigger
+        get() {
+            val raw = prefs.getString(KEY_STEM_TRIGGER, null)
+            return TranslationStemTrigger.entries.firstOrNull { it.name == raw }
+                ?: TranslationStemTrigger.OFF
+        }
+        set(value) {
+            prefs.edit { putString(KEY_STEM_TRIGGER, value.name) }
+        }
+
+    private companion object {
+        const val PREFS_NAME = "apods_audio_pro_prefs"
+        const val KEY_STEM_TRIGGER = "stem_trigger"
+    }
+}
+
 interface TranslationTransport {
     val snapshot: StateFlow<ApodsSnapshot>
     val events: SharedFlow<AacpEvent>
     val confirmedControls: StateFlow<Map<ControlId, ByteArray>>
     suspend fun sendPacket(raw: ByteArray): Boolean
     suspend fun setListeningMode(mode: ListeningMode): CommandResult
+
+    suspend fun updateRawGestureSubscription(
+        owner: String,
+        single: Boolean = false,
+        double: Boolean = false,
+        triple: Boolean = false,
+        long: Boolean = false
+    ): Boolean = sendPacket(
+        AacpPacketCodec.encodeRawGesturesConfig(
+            single = single,
+            double = double,
+            triple = triple,
+            long = long
+        )
+    )
 }
 
 class EngineTranslationTransport(
@@ -72,6 +119,19 @@ class EngineTranslationTransport(
     override val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = engine.confirmedControls
     override suspend fun sendPacket(raw: ByteArray): Boolean = engine.sendFireAndForget(raw)
     override suspend fun setListeningMode(mode: ListeningMode): CommandResult = engine.setListeningMode(mode)
+    override suspend fun updateRawGestureSubscription(
+        owner: String,
+        single: Boolean,
+        double: Boolean,
+        triple: Boolean,
+        long: Boolean
+    ): Boolean = engine.updateRawGestureSubscription(
+        owner = owner,
+        single = single,
+        double = double,
+        triple = triple,
+        long = long
+    )
 }
 
 interface TranslationAudioRouter {
@@ -79,6 +139,7 @@ interface TranslationAudioRouter {
     fun stopPhoneMicCapture()
     suspend fun playToAirPods(pcm16Bytes: ByteArray, sampleRateHz: Int)
     suspend fun playToPhoneSpeaker(pcm16Bytes: ByteArray, sampleRateHz: Int)
+    suspend fun drainPlayback(channel: TranslationChannel) {}
     fun stopAudioPlayback() {}
     fun duckMediaVolume()
     fun restoreMediaVolume()
@@ -86,15 +147,23 @@ interface TranslationAudioRouter {
 }
 
 /**
- * Android 15–17 audio router handling foreground-only phone `AudioRecord`, A2DP output for
- * incoming translated speech, `AudioDeviceInfo.TYPE_BUILTIN_SPEAKER` output for Operator replies,
- * and smooth media ducking/restoration.
+ * Android 15–17 audio router handling foreground-only phone `AudioRecord`, persistent streaming
+ * `AudioTrack` instances per output route (`AIRPODS` A2DP vs `TYPE_BUILTIN_SPEAKER`) with
+ * playback-head drain synchronization, and smooth media ducking/restoration.
  */
 class AndroidTranslationAudioRouter(
     context: Context,
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : TranslationAudioRouter {
+
+    private class RouteAudioStream {
+        val mutex = Mutex()
+        @Volatile
+        var track: AudioTrack? = null
+        var sampleRateHz: Int = 0
+        var totalFramesWritten: Long = 0L
+    }
 
     private val appContext = context.applicationContext
     private val audioManager: AudioManager? =
@@ -104,8 +173,8 @@ class AndroidTranslationAudioRouter(
     private var micRecordJob: Job? = null
     private var activeRecorder: AudioRecord? = null
 
-    private val trackLock = Any()
-    private var activeTrack: AudioTrack? = null
+    private val airPodsStream = RouteAudioStream()
+    private val speakerStream = RouteAudioStream()
 
     @Volatile
     private var playbackStopped = false
@@ -203,7 +272,8 @@ class AndroidTranslationAudioRouter(
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                 it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
         }
-        playPcmBlocking(
+        streamToRoute(
+            route = airPodsStream,
             pcm16Bytes = pcm16Bytes,
             sampleRateHz = sampleRateHz,
             preferredDevice = preferredBt
@@ -214,14 +284,28 @@ class AndroidTranslationAudioRouter(
         val speaker = audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
         }
-        playPcmBlocking(
+        streamToRoute(
+            route = speakerStream,
             pcm16Bytes = pcm16Bytes,
             sampleRateHz = sampleRateHz,
             preferredDevice = speaker
         )
     }
 
-    private suspend fun playPcmBlocking(
+    override suspend fun drainPlayback(channel: TranslationChannel) {
+        val route = when (channel) {
+            TranslationChannel.LISTEN_TO_AIRPODS -> airPodsStream
+            TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> speakerStream
+        }
+        withContext(ioDispatcher) {
+            route.mutex.withLock {
+                drainAndResetRouteLocked(route)
+            }
+        }
+    }
+
+    private suspend fun streamToRoute(
+        route: RouteAudioStream,
         pcm16Bytes: ByteArray,
         sampleRateHz: Int,
         preferredDevice: AudioDeviceInfo?
@@ -229,13 +313,47 @@ class AndroidTranslationAudioRouter(
         if (pcm16Bytes.isEmpty()) return@withContext
         playbackStopped = false
         val safeRate = sampleRateHz.coerceIn(8_000, 96_000)
+
+        route.mutex.withLock {
+            if (playbackStopped) return@withLock
+            val existing = route.track
+            if (existing != null && route.sampleRateHz != safeRate) {
+                drainAndResetRouteLocked(route)
+            }
+
+            val track = route.track ?: createRouteTrack(safeRate, preferredDevice).also {
+                route.track = it
+                route.sampleRateHz = safeRate
+                route.totalFramesWritten = 0L
+            }
+
+            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                track.play()
+            }
+
+            var offset = 0
+            while (!playbackStopped && coroutineContext.isActive && offset < pcm16Bytes.size) {
+                val chunk = minOf(STREAM_WRITE_CHUNK_BYTES, pcm16Bytes.size - offset)
+                val written = track.write(pcm16Bytes, offset, chunk, AudioTrack.WRITE_BLOCKING)
+                if (written <= 0) break
+                offset += written
+                route.totalFramesWritten += (written / 2L)
+            }
+        }
+    }
+
+    private fun createRouteTrack(
+        sampleRateHz: Int,
+        preferredDevice: AudioDeviceInfo?
+    ): AudioTrack {
         val minBuf = AudioTrack.getMinBufferSize(
-            safeRate,
+            sampleRateHz,
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4096)
-
-        val track = AudioTrack.Builder()
+        // Larger ring buffer keeps multi-chunk streaming smooth without underrun gaps.
+        val bufferBytes = maxOf(minBuf * 2, (sampleRateHz * 2) / 4)
+        return AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -244,36 +362,51 @@ class AndroidTranslationAudioRouter(
             )
             .setAudioFormat(
                 AudioFormat.Builder()
-                    .setSampleRate(safeRate)
+                    .setSampleRate(sampleRateHz)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .build()
             )
-            .setBufferSizeInBytes(minBuf)
+            .setBufferSizeInBytes(bufferBytes)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+            .also { track ->
+                if (preferredDevice != null) {
+                    runCatching { track.preferredDevice = preferredDevice }
+                }
+            }
+    }
 
-        if (preferredDevice != null) {
-            runCatching { track.preferredDevice = preferredDevice }
-        }
-
-        synchronized(trackLock) {
-            activeTrack = track
-        }
+    private suspend fun drainAndResetRouteLocked(route: RouteAudioStream) {
+        val track = route.track ?: return
+        val writtenFrames = route.totalFramesWritten
+        val rate = route.sampleRateHz.coerceAtLeast(8_000)
 
         try {
-            track.play()
-            var offset = 0
-            while (!playbackStopped && coroutineContext.isActive && offset < pcm16Bytes.size) {
-                val chunk = minOf(minBuf, pcm16Bytes.size - offset)
-                val written = track.write(pcm16Bytes, offset, chunk, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) break
-                offset += written
+            if (!playbackStopped && writtenFrames > 0L) {
+                // In MODE_STREAM, stop() marks end-of-stream so buffered audio drains cleanly.
+                runCatching { track.stop() }
+                val startHead = runCatching {
+                    track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                }.getOrDefault(writtenFrames)
+                val remainingFrames = (writtenFrames - startHead).coerceAtLeast(0L)
+                if (remainingFrames > 0L) {
+                    val maxWaitMs = ((remainingFrames * 1_000L) / rate + 350L).coerceIn(150L, 4_000L)
+                    var elapsedMs = 0L
+                    while (!playbackStopped && elapsedMs < maxWaitMs) {
+                        val head = runCatching {
+                            track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                        }.getOrDefault(writtenFrames)
+                        if (head >= writtenFrames) break
+                        delay(DRAIN_POLL_INTERVAL_MS)
+                        elapsedMs += DRAIN_POLL_INTERVAL_MS
+                    }
+                }
             }
         } finally {
-            synchronized(trackLock) {
-                if (activeTrack === track) activeTrack = null
-            }
+            route.track = null
+            route.sampleRateHz = 0
+            route.totalFramesWritten = 0L
             runCatching { track.stop() }
             runCatching { track.release() }
         }
@@ -281,12 +414,19 @@ class AndroidTranslationAudioRouter(
 
     override fun stopAudioPlayback() {
         playbackStopped = true
-        synchronized(trackLock) {
-            activeTrack?.let { track ->
-                runCatching { track.pause() }
-                runCatching { track.flush() }
-            }
-        }
+        stopRouteImmediate(airPodsStream)
+        stopRouteImmediate(speakerStream)
+    }
+
+    private fun stopRouteImmediate(route: RouteAudioStream) {
+        val track = route.track ?: return
+        route.track = null
+        route.sampleRateHz = 0
+        route.totalFramesWritten = 0L
+        runCatching { track.pause() }
+        runCatching { track.flush() }
+        runCatching { track.stop() }
+        runCatching { track.release() }
     }
 
     override fun duckMediaVolume() {
@@ -344,6 +484,8 @@ class AndroidTranslationAudioRouter(
     private companion object {
         const val PHONE_MIC_SAMPLE_RATE_HZ: Int = 16_000
         const val PHONE_MIC_CHUNK_BYTES: Int = 1280 // 40ms @ 16kHz 16-bit mono
+        const val STREAM_WRITE_CHUNK_BYTES: Int = 4096
+        const val DRAIN_POLL_INTERVAL_MS: Long = 15L
         const val DUCK_RATIO: Float = 0.25f
     }
 }
@@ -376,8 +518,9 @@ data class LiveTranslationUiState(
  *
  * Enforces:
  * - Android 15–17 background mic safety: `startPhoneMicCapture` is NEVER called when `!isForeground`.
- * - Acoustic echo guard: Listen capture frames arriving while built-in speaker playback is active
- *   are muted/dropped until playback finishes.
+ * - Non-blocking start: `stateMutex` is never held across ML Kit downloads or TTS init.
+ * - Acoustic echo guard: Listen capture stays muted across consecutive queued speaker chunks,
+ *   through hardware playback-head drain, and across a [speakerEchoTailHoldMs] acoustic tail.
  * - `AUTO` backend falls back seamlessly to offline ML Kit when Gemini API key is missing/blank.
  */
 class LiveTranslationCoordinator(
@@ -388,17 +531,26 @@ class LiveTranslationCoordinator(
     private val geminiEngine: TranslationEngine,
     private val offlineEngine: TranslationEngine,
     private val eldDecoderFactory: () -> EldFrameDecoder,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val preferencesStore: TranslationPreferencesStore = InMemoryTranslationPreferencesStore(),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val speakerEchoTailHoldMs: Long = DEFAULT_SPEAKER_ECHO_TAIL_HOLD_MS
 ) {
     private val stateMutex = Mutex()
+    private val echoGuardLock = Any()
     private val resampler = Stream64kTo16kResampler()
-    private val activeSpeakerPlaybackCount = AtomicInteger(0)
+    private val pendingSpeakerChunks = AtomicInteger(0)
+    private val pendingListenChunks = AtomicInteger(0)
+    private val sessionToken = AtomicInteger(0)
 
     private var activeEngine: TranslationEngine? = null
     private var engineCollectorJobs: List<Job> = emptyList()
     private var activeDecoder: EldFrameDecoder? = null
     private var savedListeningMode: ListeningMode? = null
     private var usePhoneMicForListen: Boolean = false
+    private var isStarting: Boolean = false
+    private var backgroundedDuringStart: Boolean = false
+    private var speakerTailUnmuteJob: Job? = null
 
     @Volatile
     private var listenMutedForSpeakerPlayback: Boolean = false
@@ -410,12 +562,14 @@ class LiveTranslationCoordinator(
     var isUiForeground: Boolean = false
         private set
 
-    private val sessionToken = AtomicInteger(0)
     private val playbackQueue = Channel<Pair<Int, TranslatedAudioChunk>>(Channel.UNLIMITED)
+    private val micFrameQueue = Channel<Pair<Int, List<MicAccessUnit>>>(Channel.UNLIMITED)
+    private val phoneMicQueue = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
 
     private val _uiState = MutableStateFlow(
         LiveTranslationUiState(
-            isAirPodsReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
+            isAirPodsReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY,
+            stemTrigger = preferencesStore.stemTrigger
         )
     )
     val uiState: StateFlow<LiveTranslationUiState> = _uiState.asStateFlow()
@@ -423,6 +577,15 @@ class LiveTranslationCoordinator(
     init {
         observeTransport()
         observePlaybackQueue()
+        observeMicFrameQueue()
+        observePhoneMicQueue()
+        if (preferencesStore.stemTrigger != TranslationStemTrigger.OFF &&
+            transport.snapshot.value.connectionPhase == ConnectionPhase.READY
+        ) {
+            scope.launch {
+                syncStemTriggerConfig(preferencesStore.stemTrigger)
+            }
+        }
     }
 
     fun updateConfig(transform: (TranslationConfig) -> TranslationConfig) {
@@ -444,6 +607,7 @@ class LiveTranslationCoordinator(
     }
 
     fun setStemTrigger(trigger: TranslationStemTrigger) {
+        runCatching { preferencesStore.stemTrigger = trigger }
         _uiState.update { it.copy(stemTrigger = trigger) }
         if (transport.snapshot.value.connectionPhase == ConnectionPhase.READY) {
             scope.launch {
@@ -459,8 +623,8 @@ class LiveTranslationCoordinator(
     suspend fun onStemTrigger(
         isForeground: Boolean = foregroundStateProvider.isForeground()
     ): Boolean {
-        val currentlyActive = stateMutex.withLock { _uiState.value.isActive }
-        return if (currentlyActive) {
+        val shouldStop = stateMutex.withLock { _uiState.value.isActive || isStarting }
+        return if (shouldStop) {
             stopTranslation()
             false
         } else {
@@ -470,128 +634,216 @@ class LiveTranslationCoordinator(
 
     suspend fun startTranslation(
         isForeground: Boolean = foregroundStateProvider.isForeground()
-    ): Boolean = stateMutex.withLock {
-        if (_uiState.value.isActive) return true
+    ): Boolean {
+        // Phase 1: validate & prepare under stateMutex, then release BEFORE blocking model download / init.
+        val startPlan = stateMutex.withLock {
+            if (_uiState.value.isActive || isStarting) {
+                return@withLock null to _uiState.value.isActive
+            }
 
-        val config = _uiState.value.config
-        val apiKey = try {
-            geminiKeyProvider.getGeminiApiKey()?.trim().orEmpty()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            ""
-        }
+            val config = _uiState.value.config
+            val apiKey = try {
+                geminiKeyProvider.getGeminiApiKey()?.trim().orEmpty()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                ""
+            }
 
-        val (selectedEngine, resolvedBackend, fallbackNotice) = when (config.backend) {
-            TranslationBackend.GEMINI_LIVE -> {
-                if (apiKey.isEmpty()) {
-                    _uiState.update {
-                        it.copy(
-                            statusMessage = "Add a Gemini API key in Settings or choose Auto / Offline ML Kit"
-                        )
+            val (selectedEngine, resolvedBackend, fallbackNotice) = when (config.backend) {
+                TranslationBackend.GEMINI_LIVE -> {
+                    if (apiKey.isEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = "Add a Gemini API key in Settings or choose Auto / Offline ML Kit"
+                            )
+                        }
+                        return@withLock null to false
                     }
-                    return false
-                }
-                Triple(geminiEngine, TranslationBackend.GEMINI_LIVE, null)
-            }
-
-            TranslationBackend.OFFLINE_MLKIT -> {
-                Triple(offlineEngine, TranslationBackend.OFFLINE_MLKIT, null)
-            }
-
-            TranslationBackend.AUTO -> {
-                if (apiKey.isEmpty()) {
-                    Triple(
-                        offlineEngine,
-                        TranslationBackend.OFFLINE_MLKIT,
-                        "Gemini API key not set — using offline ML Kit translation"
-                    )
-                } else {
                     Triple(geminiEngine, TranslationBackend.GEMINI_LIVE, null)
                 }
+
+                TranslationBackend.OFFLINE_MLKIT -> {
+                    Triple(offlineEngine, TranslationBackend.OFFLINE_MLKIT, null)
+                }
+
+                TranslationBackend.AUTO -> {
+                    if (apiKey.isEmpty()) {
+                        Triple(
+                            offlineEngine,
+                            TranslationBackend.OFFLINE_MLKIT,
+                            "Gemini API key not set — using offline ML Kit translation"
+                        )
+                    } else {
+                        Triple(geminiEngine, TranslationBackend.GEMINI_LIVE, null)
+                    }
+                }
             }
+
+            val isReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
+            if (!isForeground && !isReady) {
+                _uiState.update {
+                    it.copy(
+                        isAirPodsReady = false,
+                        statusMessage = "AirPods must be connected for background L2CAP translation"
+                    )
+                }
+                return@withLock null to false
+            }
+
+            isStarting = true
+            backgroundedDuringStart = false
+            val token = sessionToken.incrementAndGet()
+            activeEngine = selectedEngine
+            _uiState.update { it.copy(statusMessage = null) }
+            startEngineCollectors(selectedEngine, token)
+
+            StartPlan(
+                token = token,
+                config = config,
+                engine = selectedEngine,
+                backend = resolvedBackend,
+                fallbackNotice = fallbackNotice
+            ) to false
         }
 
-        val isReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
-        if (!isForeground && !isReady) {
-            _uiState.update {
-                it.copy(
-                    isAirPodsReady = false,
-                    statusMessage = "AirPods must be connected for background L2CAP translation"
-                )
-            }
-            return false
-        }
+        val plan = startPlan.first ?: return startPlan.second
 
-        val currentToken = sessionToken.incrementAndGet()
-        activeEngine = selectedEngine
-        startEngineCollectors(selectedEngine, currentToken)
-
-        try {
-            selectedEngine.startSession(config)
+        // Phase 2: await engine startup / ML Kit download WITHOUT holding stateMutex.
+        val started = try {
+            plan.engine.startSession(plan.config)
         } catch (ce: CancellationException) {
+            stateMutex.withLock {
+                if (sessionToken.get() == plan.token) {
+                    isStarting = false
+                    cancelEngineCollectors()
+                    activeEngine = null
+                }
+            }
+            runCatching { plan.engine.stopSession() }
             throw ce
         } catch (t: Throwable) {
-            cancelEngineCollectors()
-            activeEngine = null
+            stateMutex.withLock {
+                if (sessionToken.get() == plan.token) {
+                    isStarting = false
+                    cancelEngineCollectors()
+                    activeEngine = null
+                }
+            }
             _uiState.update {
-                it.copy(
-                    statusMessage = "Translation backend error: ${t.message ?: "start failed"}"
-                )
+                it.copy(statusMessage = "Translation backend error: ${t.message ?: "start failed"}")
             }
             return false
         }
 
-        if (isReady) {
-            val prevMode = transport.snapshot.value.listeningMode
-            if (prevMode != ListeningMode.TRANSPARENCY) {
-                savedListeningMode = prevMode
-                runCatching { transport.setListeningMode(ListeningMode.TRANSPARENCY) }
-            }
-        }
-        runCatching { audioRouter.duckMediaVolume() }
-
-        var phoneMicStarted = false
-        var airPodsMicStarted = false
-        if (isForeground) {
-            phoneMicStarted = runCatching {
-                audioRouter.startPhoneMicCapture { pcm16k ->
-                    handlePhoneListenPcm(pcm16k)
+        if (!started) {
+            stateMutex.withLock {
+                if (sessionToken.get() == plan.token) {
+                    isStarting = false
+                    cancelEngineCollectors()
+                    activeEngine = null
+                    _uiState.update {
+                        it.copy(
+                            isActive = false,
+                            isDownloadingModel = false,
+                            statusMessage = it.statusMessage ?: "Translation backend failed to initialize"
+                        )
+                    }
                 }
-            }.getOrDefault(false)
-            usePhoneMicForListen = phoneMicStarted
-            if (!phoneMicStarted && isReady) {
-                airPodsMicStarted = startAirPodsMicStreamLocked()
             }
-        } else {
-            // Android 15-17 Background Rule: strictly L2CAP 0x58 stream, NEVER start phone AudioRecord.
-            usePhoneMicForListen = false
-            airPodsMicStarted = startAirPodsMicStreamLocked()
-            if (!airPodsMicStarted) {
-                stopTranslationLocked(restoreMode = true)
+            runCatching { plan.engine.stopSession() }
+            return false
+        }
+
+        // Phase 3: attach audio inputs under stateMutex; rollback cleanly if cancelled or zero inputs!
+        var rollbackNeeded = false
+        val result = stateMutex.withLock {
+            if (sessionToken.get() != plan.token) {
+                isStarting = false
+                rollbackNeeded = true
+                return@withLock false
+            }
+            isStarting = false
+
+            val effectiveForeground = isForeground && !backgroundedDuringStart
+            val isReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
+
+            var phoneMicStarted = false
+            var airPodsMicStarted = false
+            if (effectiveForeground) {
+                phoneMicStarted = runCatching {
+                    audioRouter.startPhoneMicCapture { pcm16k ->
+                        handlePhoneListenPcm(plan.token, pcm16k)
+                    }
+                }.getOrDefault(false)
+                usePhoneMicForListen = phoneMicStarted
+                if (!phoneMicStarted && isReady) {
+                    airPodsMicStarted = startAirPodsMicStreamLocked()
+                }
+            } else {
+                // Android 15-17 Background Rule: strictly L2CAP 0x58 stream, NEVER start phone AudioRecord.
+                usePhoneMicForListen = false
+                if (isReady) {
+                    airPodsMicStarted = startAirPodsMicStreamLocked()
+                }
+            }
+
+            if (!phoneMicStarted && !airPodsMicStarted) {
+                rollbackNeeded = true
+                cancelEngineCollectors()
+                activeEngine = null
+                usePhoneMicForListen = false
                 _uiState.update {
-                    it.copy(statusMessage = "Failed to start AirPods 64 kHz L2CAP microphone stream")
+                    it.copy(
+                        isActive = false,
+                        isPhoneMicActive = false,
+                        isAirPodsMicStreaming = false,
+                        isDownloadingModel = false,
+                        statusMessage = if (effectiveForeground) {
+                            "No microphone input available — grant Mic permission or connect AirPods Pro 3"
+                        } else {
+                            "Failed to start AirPods 64 kHz L2CAP microphone stream"
+                        }
+                    )
                 }
-                return false
+                return@withLock false
             }
+
+            if (isReady) {
+                val prevMode = transport.snapshot.value.listeningMode
+                if (prevMode != ListeningMode.TRANSPARENCY) {
+                    savedListeningMode = prevMode
+                    runCatching { transport.setListeningMode(ListeningMode.TRANSPARENCY) }
+                }
+            }
+            runCatching { audioRouter.duckMediaVolume() }
+
+            _uiState.update {
+                it.copy(
+                    isActive = true,
+                    isPhoneMicActive = phoneMicStarted,
+                    isAirPodsMicStreaming = airPodsMicStarted,
+                    isSpeakingToPhoneSpeaker = false,
+                    isDownloadingModel = false,
+                    activeBackend = plan.backend,
+                    statusMessage = plan.fallbackNotice ?: it.statusMessage
+                )
+            }
+            true
         }
 
-        _uiState.update {
-            it.copy(
-                isActive = true,
-                isPhoneMicActive = phoneMicStarted,
-                isAirPodsMicStreaming = airPodsMicStarted,
-                isSpeakingToPhoneSpeaker = false,
-                activeBackend = resolvedBackend,
-                statusMessage = fallbackNotice ?: it.statusMessage
-            )
+        if (rollbackNeeded) {
+            runCatching { plan.engine.stopSession() }
         }
-        true
+        return result
     }
 
     suspend fun stopTranslation() {
-        stateMutex.withLock {
+        val engineToStop = stateMutex.withLock {
             stopTranslationLocked(restoreMode = true)
+        }
+        if (engineToStop != null) {
+            runCatching { engineToStop.stopSession() }
         }
     }
 
@@ -641,44 +893,67 @@ class LiveTranslationCoordinator(
     fun setUiForeground(foreground: Boolean) {
         isUiForeground = foreground
         scope.launch {
+            var engineToStop: TranslationEngine? = null
             stateMutex.withLock {
+                if (isStarting && !foreground) {
+                    backgroundedDuringStart = true
+                }
                 if (!_uiState.value.isActive) return@withLock
                 if (!foreground && _uiState.value.isPhoneMicActive) {
                     // Android 15-17 background transition: immediately drop phone mic capture.
                     runCatching { audioRouter.stopPhoneMicCapture() }
                     usePhoneMicForListen = false
-                    val l2capStarted = if (transport.snapshot.value.connectionPhase == ConnectionPhase.READY &&
-                        !_uiState.value.isAirPodsMicStreaming
-                    ) {
-                        startAirPodsMicStreamLocked()
+                    val l2capStarted = if (transport.snapshot.value.connectionPhase == ConnectionPhase.READY) {
+                        _uiState.value.isAirPodsMicStreaming || startAirPodsMicStreamLocked()
                     } else {
-                        _uiState.value.isAirPodsMicStreaming
+                        false
                     }
-                    _uiState.update {
-                        it.copy(
-                            isPhoneMicActive = false,
-                            isAirPodsMicStreaming = l2capStarted
-                        )
+                    if (!l2capStarted) {
+                        engineToStop = stopTranslationLocked(restoreMode = true)
+                        _uiState.update {
+                            it.copy(
+                                statusMessage = "Live Translation stopped — phone mic paused in background and AirPods unavailable"
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isPhoneMicActive = false,
+                                isAirPodsMicStreaming = true
+                            )
+                        }
                     }
                 }
+            }
+            engineToStop?.let { engine ->
+                runCatching { engine.stopSession() }
             }
         }
     }
 
-    private fun handlePhoneListenPcm(pcm16kBytes: ByteArray) {
-        if (!_uiState.value.isActive) return
+    private fun handlePhoneListenPcm(token: Int, pcm16kBytes: ByteArray) {
+        if (!_uiState.value.isActive || sessionToken.get() != token) return
         if (listenMutedForSpeakerPlayback || isSpeakHoldActive) {
             // Acoustic echo guard: drop listen frames while phone speaker plays or Operator speaks.
             return
         }
-        val engine = activeEngine ?: return
-        scope.launch {
-            runCatching { engine.feedListenPcm(pcm16kBytes) }
-                .onFailure { t ->
-                    if (t !is CancellationException) {
-                        surfaceError("Listen stream error", t)
-                    }
+        phoneMicQueue.trySend(token to pcm16kBytes)
+    }
+
+    private fun observePhoneMicQueue() {
+        scope.launch(ioDispatcher) {
+            for ((token, pcm16kBytes) in phoneMicQueue) {
+                if (!_uiState.value.isActive || sessionToken.get() != token) continue
+                if (listenMutedForSpeakerPlayback || isSpeakHoldActive) continue
+                val engine = activeEngine ?: continue
+                try {
+                    engine.feedListenPcm(pcm16kBytes)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    surfaceError("Listen stream error", t)
                 }
+            }
         }
     }
 
@@ -689,16 +964,20 @@ class LiveTranslationCoordinator(
                 .distinctUntilChanged()
                 .collect { phase ->
                     val ready = phase == ConnectionPhase.READY
+                    var engineToStop: TranslationEngine? = null
                     stateMutex.withLock {
                         _uiState.update { it.copy(isAirPodsReady = ready) }
                         if (!ready && _uiState.value.isActive && !_uiState.value.isPhoneMicActive) {
-                            stopTranslationLocked(restoreMode = false)
+                            engineToStop = stopTranslationLocked(restoreMode = false)
                             _uiState.update {
                                 it.copy(statusMessage = "AirPods disconnected — Live Translation stopped")
                             }
                         } else if (!ready && _uiState.value.isAirPodsMicStreaming) {
                             stopAirPodsMicStreamLocked()
                         }
+                    }
+                    engineToStop?.let { engine ->
+                        runCatching { engine.stopSession() }
                     }
                     if (ready && _uiState.value.stemTrigger != TranslationStemTrigger.OFF) {
                         syncStemTriggerConfig(_uiState.value.stemTrigger)
@@ -709,7 +988,11 @@ class LiveTranslationCoordinator(
         scope.launch {
             transport.events.collect { event ->
                 when (event) {
-                    is AacpEvent.MicrophoneFrames -> handleAirPodsMicFrames(event)
+                    is AacpEvent.MicrophoneFrames -> {
+                        if (_uiState.value.isActive && _uiState.value.isAirPodsMicStreaming) {
+                            micFrameQueue.trySend(sessionToken.get() to event.frames)
+                        }
+                    }
                     is AacpEvent.StemPress -> handleStemPress(event.event.type)
                     else -> Unit
                 }
@@ -717,18 +1000,29 @@ class LiveTranslationCoordinator(
         }
     }
 
-    private suspend fun handleAirPodsMicFrames(event: AacpEvent.MicrophoneFrames) {
-        val pcm16kChunks = ArrayList<ByteArray>(event.frames.size)
+    private fun observeMicFrameQueue() {
+        scope.launch(ioDispatcher) {
+            for ((token, frames) in micFrameQueue) {
+                if (token != sessionToken.get() || !_uiState.value.isActive) continue
+                handleAirPodsMicFrames(token, frames)
+            }
+        }
+    }
+
+    private suspend fun handleAirPodsMicFrames(token: Int, frames: List<MicAccessUnit>) {
+        val pcm16kChunks = ArrayList<ByteArray>(frames.size)
         val speaking = isSpeakHoldActive
 
         stateMutex.withLock {
-            if (!_uiState.value.isActive || !_uiState.value.isAirPodsMicStreaming) return
+            if (token != sessionToken.get() || !_uiState.value.isActive || !_uiState.value.isAirPodsMicStreaming) {
+                return
+            }
             if (!speaking && listenMutedForSpeakerPlayback) {
                 return
             }
             val decoder = activeDecoder ?: return
             try {
-                for (unit in event.frames) {
+                for (unit in frames) {
                     val pcm64k = decoder.decodeToPcm64k(unit.aacEldBytes)
                     if (pcm64k.isNotEmpty()) {
                         val pcm16k = resampler.process(pcm64k)
@@ -748,6 +1042,7 @@ class LiveTranslationCoordinator(
 
         val engine = activeEngine ?: return
         for (chunk in pcm16kChunks) {
+            if (sessionToken.get() != token || !_uiState.value.isActive) break
             try {
                 if (speaking) {
                     engine.feedSpeakPcm(chunk)
@@ -778,27 +1073,52 @@ class LiveTranslationCoordinator(
         cancelEngineCollectors()
         val transcriptJob = scope.launch {
             engine.transcripts.collect { turn ->
-                upsertTurn(turn)
+                if (sessionToken.get() == token) {
+                    upsertTurn(turn)
+                }
             }
         }
         val audioJob = scope.launch {
             engine.translatedAudio.collect { chunk ->
-                if (_uiState.value.isActive && sessionToken.get() == token && chunk.pcm16Bytes.isNotEmpty()) {
+                if (sessionToken.get() == token && chunk.pcm16Bytes.isNotEmpty()) {
                     if (chunk.channel == TranslationChannel.SPEAK_TO_PHONE_SPEAKER) {
-                        listenMutedForSpeakerPlayback = true
+                        synchronized(echoGuardLock) {
+                            speakerTailUnmuteJob?.cancel()
+                            speakerTailUnmuteJob = null
+                            pendingSpeakerChunks.incrementAndGet()
+                            listenMutedForSpeakerPlayback = true
+                        }
                         _uiState.update { it.copy(isSpeakerPlaybackActive = true) }
+                    } else {
+                        pendingListenChunks.incrementAndGet()
                     }
-                    playbackQueue.trySend(token to chunk)
+                    val enqueued = playbackQueue.trySend(token to chunk).isSuccess
+                    if (!enqueued) {
+                        if (chunk.channel == TranslationChannel.SPEAK_TO_PHONE_SPEAKER) {
+                            synchronized(echoGuardLock) {
+                                if (pendingSpeakerChunks.decrementAndGet() <= 0) {
+                                    pendingSpeakerChunks.set(0)
+                                    scheduleSpeakerTailUnmuteLocked(token)
+                                }
+                            }
+                        } else {
+                            if (pendingListenChunks.decrementAndGet() <= 0) {
+                                pendingListenChunks.set(0)
+                            }
+                        }
+                    }
                 }
             }
         }
         val statusJob = scope.launch {
             engine.statuses.collect { status ->
-                _uiState.update {
-                    it.copy(
-                        isDownloadingModel = status.isDownloadingModel,
-                        statusMessage = status.message
-                    )
+                if (sessionToken.get() == token) {
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingModel = status.isDownloadingModel,
+                            statusMessage = status.message
+                        )
+                    }
                 }
             }
         }
@@ -811,9 +1131,20 @@ class LiveTranslationCoordinator(
     }
 
     private fun observePlaybackQueue() {
-        scope.launch {
+        scope.launch(ioDispatcher) {
             for ((token, chunk) in playbackQueue) {
-                if (!_uiState.value.isActive || sessionToken.get() != token) continue
+                if (sessionToken.get() != token || !_uiState.value.isActive) {
+                    if (chunk.channel == TranslationChannel.SPEAK_TO_PHONE_SPEAKER) {
+                        if (pendingSpeakerChunks.decrementAndGet() <= 0) {
+                            pendingSpeakerChunks.set(0)
+                        }
+                    } else {
+                        if (pendingListenChunks.decrementAndGet() <= 0) {
+                            pendingListenChunks.set(0)
+                        }
+                    }
+                    continue
+                }
                 when (chunk.channel) {
                     TranslationChannel.LISTEN_TO_AIRPODS -> {
                         try {
@@ -822,12 +1153,20 @@ class LiveTranslationCoordinator(
                             throw ce
                         } catch (t: Throwable) {
                             surfaceError("AirPods audio playback error", t)
+                        } finally {
+                            if (pendingListenChunks.decrementAndGet() <= 0) {
+                                pendingListenChunks.set(0)
+                                runCatching { audioRouter.drainPlayback(TranslationChannel.LISTEN_TO_AIRPODS) }
+                            }
                         }
                     }
 
                     TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> {
-                        activeSpeakerPlaybackCount.incrementAndGet()
-                        listenMutedForSpeakerPlayback = true
+                        synchronized(echoGuardLock) {
+                            speakerTailUnmuteJob?.cancel()
+                            speakerTailUnmuteJob = null
+                            listenMutedForSpeakerPlayback = true
+                        }
                         _uiState.update { it.copy(isSpeakerPlaybackActive = true) }
                         try {
                             audioRouter.playToPhoneSpeaker(chunk.pcm16Bytes, chunk.sampleRateHz)
@@ -836,10 +1175,16 @@ class LiveTranslationCoordinator(
                         } catch (t: Throwable) {
                             surfaceError("Phone speaker playback error", t)
                         } finally {
-                            if (activeSpeakerPlaybackCount.decrementAndGet() <= 0) {
-                                activeSpeakerPlaybackCount.set(0)
-                                listenMutedForSpeakerPlayback = false
-                                _uiState.update { it.copy(isSpeakerPlaybackActive = false) }
+                            val remaining = pendingSpeakerChunks.decrementAndGet().coerceAtLeast(0)
+                            if (remaining == 0) {
+                                runCatching {
+                                    audioRouter.drainPlayback(TranslationChannel.SPEAK_TO_PHONE_SPEAKER)
+                                }
+                                synchronized(echoGuardLock) {
+                                    if (pendingSpeakerChunks.get() == 0 && sessionToken.get() == token) {
+                                        scheduleSpeakerTailUnmuteLocked(token)
+                                    }
+                                }
                             }
                         }
                     }
@@ -848,31 +1193,55 @@ class LiveTranslationCoordinator(
         }
     }
 
+    private fun scheduleSpeakerTailUnmuteLocked(token: Int) {
+        speakerTailUnmuteJob?.cancel()
+        speakerTailUnmuteJob = scope.launch {
+            if (speakerEchoTailHoldMs > 0L) {
+                delay(speakerEchoTailHoldMs)
+            }
+            if (!isActive) return@launch
+            val unmuted = synchronized(echoGuardLock) {
+                if (sessionToken.get() == token && pendingSpeakerChunks.get() == 0) {
+                    listenMutedForSpeakerPlayback = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (unmuted) {
+                _uiState.update { it.copy(isSpeakerPlaybackActive = false) }
+            }
+        }
+    }
+
     private suspend fun startAirPodsMicStreamLocked(): Boolean {
         if (transport.snapshot.value.connectionPhase != ConnectionPhase.READY) return false
         if (_uiState.value.isAirPodsMicStreaming && activeDecoder != null) return true
 
-        val decoder = try {
-            eldDecoderFactory()
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            surfaceError("AAC-ELD decoder initialization failed", t)
-            return false
-        }
+        val decoder = withContext(ioDispatcher) {
+            try {
+                eldDecoderFactory()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                surfaceError("AAC-ELD decoder initialization failed", t)
+                null
+            }
+        } ?: return false
 
         val sent = try {
             transport.sendPacket(MicrophoneFrameParser.encodeStartStream())
         } catch (ce: CancellationException) {
+            withContext(ioDispatcher) { runCatching { decoder.close() } }
             throw ce
         } catch (t: Throwable) {
-            runCatching { decoder.close() }
+            withContext(ioDispatcher) { runCatching { decoder.close() } }
             surfaceError("AirPods mic start failed", t)
             return false
         }
 
         if (!sent) {
-            runCatching { decoder.close() }
+            withContext(ioDispatcher) { runCatching { decoder.close() } }
             return false
         }
 
@@ -886,25 +1255,41 @@ class LiveTranslationCoordinator(
         val decoder = activeDecoder
         activeDecoder = null
         resampler.reset()
-        runCatching { decoder?.close() }
+        withContext(ioDispatcher) {
+            runCatching { decoder?.close() }
+        }
         if (transport.snapshot.value.connectionPhase == ConnectionPhase.READY) {
             runCatching { transport.sendPacket(MicrophoneFrameParser.encodeStopStream()) }
         }
         _uiState.update { it.copy(isAirPodsMicStreaming = false) }
     }
 
-    private suspend fun stopTranslationLocked(restoreMode: Boolean) {
-        if (!_uiState.value.isActive && activeEngine == null) return
+    private suspend fun stopTranslationLocked(restoreMode: Boolean): TranslationEngine? {
+        if (!_uiState.value.isActive && !isStarting && activeEngine == null) return null
 
         sessionToken.incrementAndGet()
+        isStarting = false
+        backgroundedDuringStart = false
         isSpeakHoldActive = false
-        listenMutedForSpeakerPlayback = false
-        activeSpeakerPlaybackCount.set(0)
+        synchronized(echoGuardLock) {
+            speakerTailUnmuteJob?.cancel()
+            speakerTailUnmuteJob = null
+            listenMutedForSpeakerPlayback = false
+            pendingSpeakerChunks.set(0)
+        }
+        pendingListenChunks.set(0)
         usePhoneMicForListen = false
 
         while (playbackQueue.tryReceive().isSuccess) {
             // Drain queued chunks from ended session.
         }
+        while (micFrameQueue.tryReceive().isSuccess) {
+            // Drain queued mic frames from ended session.
+        }
+        while (phoneMicQueue.tryReceive().isSuccess) {
+            // Drain queued phone mic frames from ended session.
+        }
+
         runCatching { audioRouter.stopAudioPlayback() }
         runCatching { audioRouter.stopPhoneMicCapture() }
         if (_uiState.value.isAirPodsMicStreaming || activeDecoder != null) {
@@ -914,9 +1299,6 @@ class LiveTranslationCoordinator(
         cancelEngineCollectors()
         val engine = activeEngine
         activeEngine = null
-        if (engine != null) {
-            runCatching { engine.stopSession() }
-        }
 
         runCatching { audioRouter.restoreMediaVolume() }
 
@@ -940,22 +1322,19 @@ class LiveTranslationCoordinator(
                 isDownloadingModel = false
             )
         }
+        return engine
     }
 
     private suspend fun syncStemTriggerConfig(trigger: TranslationStemTrigger) {
-        val existingMask = transport.confirmedControls.value[ControlId.RAW_GESTURES_CONFIG]
-            ?.firstOrNull()
-            ?.toInt()
-            ?: 0
-        val single = (existingMask and 0x01) != 0
-        val double = (existingMask and 0x02) != 0
-        val packet = AacpPacketCodec.encodeRawGesturesConfig(
-            single = single,
-            double = double,
-            triple = trigger == TranslationStemTrigger.TRIPLE_PRESS,
-            long = trigger == TranslationStemTrigger.LONG_PRESS
-        )
-        runCatching { transport.sendPacket(packet) }
+        runCatching {
+            transport.updateRawGestureSubscription(
+                owner = LIVE_TRANSLATION_GESTURE_OWNER,
+                single = false,
+                double = false,
+                triple = trigger == TranslationStemTrigger.TRIPLE_PRESS,
+                long = trigger == TranslationStemTrigger.LONG_PRESS
+            )
+        }
     }
 
     private fun upsertTurn(turn: TranscriptTurn) {
@@ -980,7 +1359,18 @@ class LiveTranslationCoordinator(
         }
     }
 
+    private data class StartPlan(
+        val token: Int,
+        val config: TranslationConfig,
+        val engine: TranslationEngine,
+        val backend: TranslationBackend,
+        val fallbackNotice: String?
+    )
+
     companion object {
+        const val GEMINI_API_KEY_SECRET_NAME: String = "gemini_api_key"
+        const val LIVE_TRANSLATION_GESTURE_OWNER: String = "live_translation"
+        const val DEFAULT_SPEAKER_ECHO_TAIL_HOLD_MS: Long = 150L
         private const val MAX_TRANSCRIPT_TURNS: Int = 80
 
         fun createAndroid(
@@ -1006,15 +1396,15 @@ class LiveTranslationCoordinator(
                 ),
                 offlineEngine = OfflineMlKitTranslationEngine(
                     context = context,
-                    scope = scope
+                    scope = scope,
+                    isAppForeground = isAppForeground
                 ),
                 eldDecoderFactory = { EldAudioDecoder() },
-                scope = scope
+                scope = scope,
+                preferencesStore = SharedPreferencesTranslationStore(context)
             )
             created = coordinator
             return coordinator
         }
-
-        const val GEMINI_API_KEY_SECRET_NAME: String = "gemini_api_key"
     }
 }
