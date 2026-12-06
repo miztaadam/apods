@@ -1,15 +1,23 @@
 package com.fenix.apods
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Translate
 import androidx.glance.appwidget.updateAll
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.ReconcilerEffect
 import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.extras.audiopro.GeminiApiKeyCard
+import com.fenix.apods.extras.audiopro.HiResRecorderCard
+import com.fenix.apods.extras.audiopro.LiveTranslationScreen
+import com.fenix.apods.extras.audiopro.WavRecorder
+import com.fenix.apods.extras.audiopro.translation.LiveTranslationCoordinator
 import com.fenix.apods.extras.gestures.AndroidCallActionBridge
 import com.fenix.apods.extras.gestures.AndroidCameraShutterBridge
 import com.fenix.apods.extras.gestures.AndroidGesturesSettingsStore
@@ -31,6 +39,7 @@ import com.fenix.apods.protocol.model.ChargeStatus
 import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.system.ApodsNotificationManager
 import com.fenix.apods.system.ApodsQsTileService
+import com.fenix.apods.ui.ExtraInlineSlot
 import com.fenix.apods.ui.ExtraSlotId
 import com.fenix.apods.ui.ExtraToolDestination
 import com.fenix.apods.ui.ExtraToolRegistry
@@ -41,14 +50,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicInteger
 
 class ApodsApplication : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val resumedActivityCount = AtomicInteger(0)
+    @Volatile
+    private var liveTranslationCoordinator: LiveTranslationCoordinator? = null
 
     override fun onCreate() {
         super.onCreate()
         HiddenApiBridge.ensureExemptions()
+        trackAppForegroundState()
 
         val engine = ApodsEngine.getInstance(this)
         engine.notificationBridge = ApodsNotificationManager
@@ -56,8 +70,32 @@ class ApodsApplication : Application() {
 
         registerHeartRateTool(engine)
         registerGesturesTools(engine)
+        registerAudioProTools(engine)
         observeEffects(engine)
         observeWidgetAndTileSync(engine)
+    }
+
+    private fun trackAppForegroundState() {
+        registerActivityLifecycleCallbacks(
+            object : ActivityLifecycleCallbacks {
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityStarted(activity: Activity) = Unit
+                override fun onActivityResumed(activity: Activity) {
+                    resumedActivityCount.incrementAndGet()
+                }
+
+                override fun onActivityPaused(activity: Activity) {
+                    if (resumedActivityCount.decrementAndGet() <= 0) {
+                        resumedActivityCount.set(0)
+                        liveTranslationCoordinator?.setUiForeground(false)
+                    }
+                }
+
+                override fun onActivityStopped(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            }
+        )
     }
 
     private fun registerHeartRateTool(engine: ApodsEngine) {
@@ -122,6 +160,53 @@ class ApodsApplication : Application() {
                         coordinator = coordinator,
                         onBack = onBack
                     )
+                }
+            )
+        )
+    }
+
+    private fun registerAudioProTools(engine: ApodsEngine) {
+        val wavRecorder = WavRecorder(
+            context = this,
+            engine = engine,
+            scope = appScope
+        )
+        val coordinator = LiveTranslationCoordinator.createAndroid(
+            context = this,
+            engine = engine,
+            isAppForeground = { resumedActivityCount.get() > 0 },
+            scope = appScope
+        )
+        liveTranslationCoordinator = coordinator
+
+        ExtraToolRegistry.registerInline(
+            ExtraInlineSlot(
+                id = ExtraSlotId.HI_RES_RECORDER,
+                content = {
+                    HiResRecorderCard(recorder = wavRecorder)
+                }
+            )
+        )
+        ExtraToolRegistry.registerTool(
+            ExtraToolDestination(
+                id = ExtraSlotId.LIVE_TRANSLATION,
+                title = "Live Translation",
+                subtitle = "Two-way Gemini Live & offline ML Kit interpreter",
+                icon = Icons.Rounded.Translate,
+                route = "live_translation",
+                content = { onBack ->
+                    LiveTranslationScreen(
+                        coordinator = coordinator,
+                        onBack = onBack
+                    )
+                }
+            )
+        )
+        ExtraToolRegistry.registerInline(
+            ExtraInlineSlot(
+                id = ExtraSlotId.GEMINI_API_KEY,
+                content = {
+                    GeminiApiKeyCard(keyStore = engine.keyStore)
                 }
             )
         )

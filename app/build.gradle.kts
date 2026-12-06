@@ -57,6 +57,7 @@ dependencies {
     implementation(project(":engine"))
     implementation(project(":extras:heartrate"))
     implementation(project(":extras:gestures"))
+    implementation(project(":extras:audio_pro"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

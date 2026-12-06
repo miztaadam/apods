@@ -1,0 +1,667 @@
+package com.fenix.apods.extras.audiopro.translation
+
+import android.content.Context
+import android.content.Intent
+import android.media.AudioFormat
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import com.fenix.apods.extras.audiopro.PcmResampler
+import com.google.android.gms.tasks.Task
+import com.google.mlkit.common.model.DownloadConditions
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/**
+ * Offline / zero-key translation backend combining:
+ * 1) Android [SpeechRecognizer] fed via `EXTRA_AUDIO_SOURCE` 16kHz PCM pipe (no background mic needed)
+ * 2) Google ML Kit on-device `Translation` with on-demand language model download
+ * 3) Android [TextToSpeech] synthesized to WAV PCM and emitted as [TranslatedAudioChunk] for
+ *    deterministic routing (`AirPods A2DP` vs `TYPE_BUILTIN_SPEAKER` with echo-muting).
+ */
+class OfflineMlKitTranslationEngine(
+    private val context: Context,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val clockEpochMs: () -> Long = System::currentTimeMillis
+) : TranslationEngine {
+
+    private val appContext = context.applicationContext
+
+    private val _transcripts = MutableSharedFlow<TranscriptTurn>(extraBufferCapacity = 64)
+    override val transcripts: Flow<TranscriptTurn> = _transcripts.asSharedFlow()
+
+    private val _translatedAudio = MutableSharedFlow<TranslatedAudioChunk>(extraBufferCapacity = 64)
+    override val translatedAudio: Flow<TranslatedAudioChunk> = _translatedAudio.asSharedFlow()
+
+    private val _statuses = MutableSharedFlow<TranslationEngineStatus>(extraBufferCapacity = 32)
+    override val statuses: Flow<TranslationEngineStatus> = _statuses.asSharedFlow()
+
+    private val sessionMutex = Mutex()
+    private val turnIdSeq = AtomicInteger(1)
+
+    @Volatile
+    private var active: Boolean = false
+    private var activeConfig: TranslationConfig? = null
+    private var listenTranslator: Translator? = null
+    private var speakTranslator: Translator? = null
+    private var listenPipeSession: AudioPipeRecognizerSession? = null
+    private var speakPipeSession: AudioPipeRecognizerSession? = null
+    private var ttsController: OfflineTtsSynthesizer? = null
+
+    override suspend fun startSession(config: TranslationConfig) {
+        stopSession()
+        val sourceTag = resolveMlKitLanguage(config.sourceLang)
+        val targetTag = resolveMlKitLanguage(config.targetLang)
+        if (sourceTag == null || targetTag == null) {
+            _statuses.tryEmit(
+                TranslationEngineStatus(
+                    message = "Offline ML Kit does not support ${config.sourceLang} -> ${config.targetLang}",
+                    isError = true
+                )
+            )
+            return
+        }
+
+        val listenTx = Translation.getClient(
+            TranslatorOptions.Builder()
+                .setSourceLanguage(targetTag)
+                .setTargetLanguage(sourceTag)
+                .build()
+        )
+        val speakTx = if (config.twoWayEnabled) {
+            Translation.getClient(
+                TranslatorOptions.Builder()
+                    .setSourceLanguage(sourceTag)
+                    .setTargetLanguage(targetTag)
+                    .build()
+            )
+        } else {
+            null
+        }
+
+        val tts = OfflineTtsSynthesizer(appContext)
+        sessionMutex.withLock {
+            active = true
+            activeConfig = config
+            listenTranslator = listenTx
+            speakTranslator = speakTx
+            ttsController = tts
+        }
+
+        _statuses.tryEmit(
+            TranslationEngineStatus(
+                message = "Preparing offline ML Kit models (${config.sourceLang} ↔ ${config.targetLang})…",
+                isDownloadingModel = true
+            )
+        )
+
+        try {
+            val conditions = DownloadConditions.Builder().build()
+            listenTx.downloadModelIfNeeded(conditions).awaitTask()
+            speakTx?.downloadModelIfNeeded(conditions)?.awaitTask()
+            tts.ensureInitialized()
+            if (active) {
+                _statuses.tryEmit(
+                    TranslationEngineStatus(
+                        message = "Offline ML Kit models ready (${config.sourceLang} ↔ ${config.targetLang})",
+                        isDownloadingModel = false
+                    )
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _statuses.tryEmit(
+                TranslationEngineStatus(
+                    message = "Offline model download failed: ${t.message ?: "check internet once to cache language pack"}",
+                    isError = true,
+                    isDownloadingModel = false
+                )
+            )
+        }
+    }
+
+    override suspend fun feedListenPcm(pcm16kBytes: ByteArray) {
+        if (!active || pcm16kBytes.isEmpty()) return
+        val cfg = activeConfig ?: return
+        val session = getOrCreatePipeSession(TranslationChannel.LISTEN_TO_AIRPODS, cfg.targetLang)
+        session?.feedPcm(pcm16kBytes)
+    }
+
+    override suspend fun feedSpeakPcm(pcm16kBytes: ByteArray) {
+        if (!active || pcm16kBytes.isEmpty()) return
+        val cfg = activeConfig ?: return
+        if (!cfg.twoWayEnabled) return
+        val session = getOrCreatePipeSession(TranslationChannel.SPEAK_TO_PHONE_SPEAKER, cfg.sourceLang)
+        session?.feedPcm(pcm16kBytes)
+    }
+
+    override suspend fun finishTurn(channel: TranslationChannel) {
+        if (!active) return
+        val session = sessionMutex.withLock {
+            when (channel) {
+                TranslationChannel.LISTEN_TO_AIRPODS -> listenPipeSession
+                TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> speakPipeSession
+            }
+        }
+        session?.endUtterance()
+    }
+
+    override suspend fun stopSession() {
+        val listenTx: Translator?
+        val speakTx: Translator?
+        val listenPipe: AudioPipeRecognizerSession?
+        val speakPipe: AudioPipeRecognizerSession?
+        val tts: OfflineTtsSynthesizer?
+        sessionMutex.withLock {
+            active = false
+            activeConfig = null
+            listenTx = listenTranslator
+            speakTx = speakTranslator
+            listenTranslator = null
+            speakTranslator = null
+            listenPipe = listenPipeSession
+            speakPipe = speakPipeSession
+            listenPipeSession = null
+            speakPipeSession = null
+            tts = ttsController
+            ttsController = null
+        }
+        listenPipe?.dispose()
+        speakPipe?.dispose()
+        runCatching { listenTx?.close() }
+        runCatching { speakTx?.close() }
+        runCatching { tts?.shutdown() }
+    }
+
+    private suspend fun getOrCreatePipeSession(
+        channel: TranslationChannel,
+        langCode: String
+    ): AudioPipeRecognizerSession? {
+        return sessionMutex.withLock {
+            if (!active) return@withLock null
+            when (channel) {
+                TranslationChannel.LISTEN_TO_AIRPODS -> {
+                    listenPipeSession ?: AudioPipeRecognizerSession(channel, langCode).also {
+                        listenPipeSession = it
+                    }
+                }
+                TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> {
+                    speakPipeSession ?: AudioPipeRecognizerSession(channel, langCode).also {
+                        speakPipeSession = it
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun translateAndSpeak(
+        channel: TranslationChannel,
+        recognizedText: String
+    ) {
+        val cleanText = recognizedText.trim()
+        if (cleanText.isEmpty() || !active) return
+        val cfg = activeConfig ?: return
+        val translator = when (channel) {
+            TranslationChannel.LISTEN_TO_AIRPODS -> listenTranslator
+            TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> speakTranslator
+        } ?: return
+
+        val translatedText = try {
+            translator.translate(cleanText).awaitTask().trim()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _statuses.tryEmit(
+                TranslationEngineStatus(
+                    message = "Offline translate error: ${t.message ?: "model unavailable"}",
+                    isError = true
+                )
+            )
+            return
+        }
+
+        if (translatedText.isEmpty() || !active) return
+
+        val turnId = "${channel.name}_mlkit_${turnIdSeq.getAndIncrement()}"
+        _transcripts.tryEmit(
+            TranscriptTurn(
+                id = turnId,
+                channel = channel,
+                sourceText = cleanText,
+                translatedText = translatedText,
+                timestampMs = clockEpochMs()
+            )
+        )
+
+        val outputLangCode = when (channel) {
+            TranslationChannel.LISTEN_TO_AIRPODS -> cfg.sourceLang
+            TranslationChannel.SPEAK_TO_PHONE_SPEAKER -> cfg.targetLang
+        }
+        val synthesized = try {
+            ttsController?.synthesizeToPcm(
+                text = translatedText,
+                locale = toLocale(outputLangCode)
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _statuses.tryEmit(
+                TranslationEngineStatus(
+                    message = "Offline TTS error: ${t.message ?: "synthesis failed"}",
+                    isError = true
+                )
+            )
+            null
+        }
+
+        if (synthesized != null && synthesized.first.isNotEmpty() && active) {
+            _translatedAudio.tryEmit(
+                TranslatedAudioChunk(
+                    channel = channel,
+                    pcm16Bytes = synthesized.first,
+                    sampleRateHz = synthesized.second
+                )
+            )
+        }
+    }
+
+    private inner class AudioPipeRecognizerSession(
+        private val channel: TranslationChannel,
+        private val recognitionLangCode: String
+    ) {
+        private val pipeMutex = Mutex()
+        private var recognizer: SpeechRecognizer? = null
+        private var readFd: ParcelFileDescriptor? = null
+        private var writeStream: FileOutputStream? = null
+        private var writeFd: ParcelFileDescriptor? = null
+        private var silenceJob: Job? = null
+        private var sawSpeechEnergy: Boolean = false
+        private var disposed: Boolean = false
+
+        suspend fun feedPcm(pcm16kBytes: ByteArray) {
+            pipeMutex.withLock {
+                if (disposed || !active) return
+                val rms = PcmResampler.calculateRmsLevel(pcm16kBytes)
+                if (writeStream == null) {
+                    if (rms < SPEECH_ACTIVATION_RMS) return
+                    if (!openUtteranceLocked()) return
+                }
+                if (rms >= SPEECH_ACTIVATION_RMS) {
+                    sawSpeechEnergy = true
+                    resetSilenceTimerLocked()
+                }
+                try {
+                    writeStream?.write(pcm16kBytes)
+                } catch (_: Throwable) {
+                    closePipeStreamsLocked()
+                }
+            }
+        }
+
+        suspend fun endUtterance() {
+            pipeMutex.withLock {
+                endUtteranceLocked()
+            }
+        }
+
+        suspend fun dispose() {
+            val rec: SpeechRecognizer?
+            pipeMutex.withLock {
+                disposed = true
+                silenceJob?.cancel()
+                silenceJob = null
+                closePipeStreamsLocked()
+                rec = recognizer
+                recognizer = null
+            }
+            if (rec != null) {
+                withContext(Dispatchers.Main.immediate) {
+                    runCatching { rec.cancel() }
+                    runCatching { rec.destroy() }
+                }
+            }
+        }
+
+        private suspend fun openUtteranceLocked(): Boolean {
+            val available = withContext(Dispatchers.Main.immediate) {
+                runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+            }
+            if (!available) {
+                _statuses.tryEmit(
+                    TranslationEngineStatus(
+                        message = "On-device SpeechRecognizer service unavailable",
+                        isError = true
+                    )
+                )
+                return false
+            }
+
+            val pipe = try {
+                ParcelFileDescriptor.createPipe()
+            } catch (t: Throwable) {
+                _statuses.tryEmit(
+                    TranslationEngineStatus(
+                        message = "Cannot open offline audio pipe: ${t.message ?: "pipe error"}",
+                        isError = true
+                    )
+                )
+                return false
+            }
+            val readEnd = pipe[0]
+            val writeEnd = pipe[1]
+            readFd = readEnd
+            writeFd = writeEnd
+            writeStream = ParcelFileDescriptor.AutoCloseOutputStream(writeEnd)
+            sawSpeechEnergy = true
+
+            val bcp47 = SUPPORTED_TRANSLATION_LANGUAGES.firstOrNull {
+                it.code.equals(recognitionLangCode, ignoreCase = true)
+            }?.bcp47Tag ?: recognitionLangCode
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readEnd)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16_000)
+            }
+
+            val started = withContext(Dispatchers.Main.immediate) {
+                try {
+                    val rec = recognizer ?: SpeechRecognizer.createSpeechRecognizer(appContext).also {
+                        it.setRecognitionListener(UtteranceRecognitionListener())
+                        recognizer = it
+                    }
+                    rec.startListening(intent)
+                    true
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    _statuses.tryEmit(
+                        TranslationEngineStatus(
+                            message = "Offline speech recognizer start failed: ${t.message ?: "service error"}",
+                            isError = true
+                        )
+                    )
+                    false
+                }
+            }
+            if (!started) {
+                closePipeStreamsLocked()
+                return false
+            }
+            resetSilenceTimerLocked()
+            return true
+        }
+
+        private fun resetSilenceTimerLocked() {
+            silenceJob?.cancel()
+            silenceJob = scope.launch {
+                delay(SILENCE_FINISH_DELAY_MS)
+                pipeMutex.withLock {
+                    if (sawSpeechEnergy && writeStream != null) {
+                        endUtteranceLocked()
+                    }
+                }
+            }
+        }
+
+        private suspend fun endUtteranceLocked() {
+            silenceJob?.cancel()
+            silenceJob = null
+            sawSpeechEnergy = false
+            closePipeStreamsLocked()
+            val rec = recognizer ?: return
+            withContext(Dispatchers.Main.immediate) {
+                runCatching { rec.stopListening() }
+            }
+        }
+
+        private fun closePipeStreamsLocked() {
+            runCatching { writeStream?.flush() }
+            runCatching { writeStream?.close() }
+            runCatching { writeFd?.close() }
+            runCatching { readFd?.close() }
+            writeStream = null
+            writeFd = null
+            readFd = null
+        }
+
+        private inner class UtteranceRecognitionListener : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) = Unit
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() = Unit
+            override fun onPartialResults(partialResults: Bundle?) = Unit
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+            override fun onError(error: Int) {
+                scope.launch {
+                    pipeMutex.withLock {
+                        closePipeStreamsLocked()
+                    }
+                    if (error != SpeechRecognizer.ERROR_NO_MATCH &&
+                        error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
+                        active
+                    ) {
+                        _statuses.tryEmit(
+                            TranslationEngineStatus(
+                                message = "Offline speech recognizer error ($error)",
+                                isError = true
+                            )
+                        )
+                    }
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                val recognized = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    .orEmpty()
+                scope.launch {
+                    pipeMutex.withLock {
+                        closePipeStreamsLocked()
+                    }
+                    if (recognized.isNotBlank()) {
+                        translateAndSpeak(channel, recognized)
+                    }
+                }
+            }
+        }
+    }
+
+    private class OfflineTtsSynthesizer(
+        private val context: Context
+    ) {
+        private val lock = Any()
+        private val ttsMutex = Mutex()
+        private var tts: TextToSpeech? = null
+        private var readyDeferred = CompletableDeferred<Boolean>()
+        private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
+        suspend fun ensureInitialized(): Boolean {
+            val deferred: CompletableDeferred<Boolean> = synchronized(lock) {
+                if (tts != null) {
+                    readyDeferred
+                } else {
+                    CompletableDeferred<Boolean>().also { created ->
+                        readyDeferred = created
+                        tts = TextToSpeech(context) { status ->
+                            created.complete(status == TextToSpeech.SUCCESS)
+                        }.apply {
+                            setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                                override fun onStart(utteranceId: String?) = Unit
+                                override fun onDone(utteranceId: String?) {
+                                    if (utteranceId != null) {
+                                        pendingUtterances.remove(utteranceId)?.complete(true)
+                                    }
+                                }
+
+                                @Suppress("OVERRIDE_DEPRECATION")
+                                override fun onError(utteranceId: String?) {
+                                    if (utteranceId != null) {
+                                        pendingUtterances.remove(utteranceId)?.complete(false)
+                                    }
+                                }
+
+                                override fun onError(utteranceId: String?, errorCode: Int) {
+                                    if (utteranceId != null) {
+                                        pendingUtterances.remove(utteranceId)?.complete(false)
+                                    }
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+            return withTimeoutOrNull(TTS_INIT_TIMEOUT_MS) { deferred.await() } == true
+        }
+
+        suspend fun synthesizeToPcm(text: String, locale: Locale): Pair<ByteArray, Int>? = ttsMutex.withLock {
+            if (!ensureInitialized()) return@withLock null
+            val engine = synchronized(lock) { tts } ?: return@withLock null
+            val outFile = File(context.cacheDir, "apods_tts_${UUID.randomUUID()}.wav")
+            val utteranceId = UUID.randomUUID().toString()
+            val completion = CompletableDeferred<Boolean>()
+            pendingUtterances[utteranceId] = completion
+
+            return@withLock try {
+                withContext(Dispatchers.Main.immediate) {
+                    runCatching { engine.language = locale }
+                    val res = engine.synthesizeToFile(text, Bundle(), outFile, utteranceId)
+                    if (res != TextToSpeech.SUCCESS) {
+                        pendingUtterances.remove(utteranceId)?.complete(false)
+                    }
+                }
+                val ok = withTimeoutOrNull(TTS_SYNTH_TIMEOUT_MS) { completion.await() } == true
+                if (!ok || !outFile.exists()) return@withLock null
+                extractPcmFromWavBytes(outFile.readBytes())
+            } finally {
+                pendingUtterances.remove(utteranceId)
+                runCatching { outFile.delete() }
+            }
+        }
+
+        fun shutdown() {
+            val engine: TextToSpeech?
+            synchronized(lock) {
+                engine = tts
+                tts = null
+            }
+            pendingUtterances.values.forEach { it.complete(false) }
+            pendingUtterances.clear()
+            runCatching { engine?.stop() }
+            runCatching { engine?.shutdown() }
+        }
+    }
+
+    companion object {
+        private const val SPEECH_ACTIVATION_RMS: Float = 0.025f
+        private const val SILENCE_FINISH_DELAY_MS: Long = 1_400L
+        private const val TTS_INIT_TIMEOUT_MS: Long = 5_000L
+        private const val TTS_SYNTH_TIMEOUT_MS: Long = 10_000L
+
+        fun resolveMlKitLanguage(code: String): String? =
+            TranslateLanguage.fromLanguageTag(code.trim().lowercase(Locale.US))
+
+        fun toLocale(code: String): Locale = when (code.trim().lowercase(Locale.US)) {
+            "es" -> Locale.forLanguageTag("es-ES")
+            "fr" -> Locale.FRANCE
+            "de" -> Locale.GERMANY
+            "it" -> Locale.ITALY
+            "pt" -> Locale.forLanguageTag("pt-PT")
+            "ja" -> Locale.JAPAN
+            "ko" -> Locale.KOREA
+            "zh" -> Locale.SIMPLIFIED_CHINESE
+            "ar" -> Locale.forLanguageTag("ar-SA")
+            "hi" -> Locale.forLanguageTag("hi-IN")
+            "ru" -> Locale.forLanguageTag("ru-RU")
+            else -> Locale.US
+        }
+
+        /**
+         * Parses a RIFF/WAVE payload (handling arbitrary metadata chunks before `data`) and returns
+         * `(pcm16Bytes, sampleRateHz)` or `null` if malformed.
+         */
+        fun extractPcmFromWavBytes(wavBytes: ByteArray): Pair<ByteArray, Int>? {
+            if (wavBytes.size < 12) return null
+            if (String(wavBytes, 0, 4, Charsets.US_ASCII) != "RIFF") return null
+            if (String(wavBytes, 8, 4, Charsets.US_ASCII) != "WAVE") return null
+
+            val buf = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN)
+            var offset = 12
+            var sampleRate = 22_050
+            while (offset + 8 <= wavBytes.size) {
+                val chunkId = String(wavBytes, offset, 4, Charsets.US_ASCII)
+                val chunkSize = buf.getInt(offset + 4)
+                val chunkDataStart = offset + 8
+                if (chunkSize < 0 || chunkDataStart + chunkSize > wavBytes.size) break
+
+                when (chunkId) {
+                    "fmt " -> {
+                        if (chunkSize >= 8) {
+                            val rate = buf.getInt(chunkDataStart + 4)
+                            if (rate in 8_000..96_000) {
+                                sampleRate = rate
+                            }
+                        }
+                    }
+                    "data" -> {
+                        return wavBytes.copyOfRange(chunkDataStart, chunkDataStart + chunkSize) to sampleRate
+                    }
+                }
+                val paddedSize = chunkSize + (chunkSize and 1)
+                offset = chunkDataStart + paddedSize
+            }
+            return null
+        }
+
+        private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
+            addOnSuccessListener { result ->
+                if (cont.isActive) cont.resume(result)
+            }
+            addOnFailureListener { exc ->
+                if (cont.isActive) cont.resumeWithException(exc)
+            }
+            addOnCanceledListener {
+                cont.cancel()
+            }
+        }
+    }
+}
