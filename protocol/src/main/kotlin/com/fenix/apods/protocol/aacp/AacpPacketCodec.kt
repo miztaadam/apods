@@ -204,7 +204,8 @@ object AacpPacketCodec {
         var offset = 12
         repeat(4) {
             for (band in acc.eq) {
-                LittleEndian.writeInt32(out, offset, band.toRawBits())
+                val safeBand = if (band.isFinite()) band else 0f
+                LittleEndian.writeInt32(out, offset, safeBand.toRawBits())
                 offset += 4
             }
         }
@@ -393,9 +394,9 @@ object AacpPacketCodec {
         return AacpEvent.CustomEqReceived(
             CustomEq(
                 enabled = state == CUSTOM_EQ_STATE_ENABLED,
-                low = raw[7].toInt() and 0xFF,
-                mid = raw[8].toInt() and 0xFF,
-                high = raw[9].toInt() and 0xFF
+                low = (raw[7].toInt() and 0xFF).coerceIn(0, 100),
+                mid = (raw[8].toInt() and 0xFF).coerceIn(0, 100),
+                high = (raw[9].toInt() and 0xFF).coerceIn(0, 100)
             )
         )
     }
@@ -408,7 +409,9 @@ object AacpPacketCodec {
         val phoneEnabled = raw[10] == ACCOMMODATION_ENABLED
         val mediaEnabled = raw[11] == ACCOMMODATION_ENABLED
         val eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { idx ->
-            Float.fromBits(LittleEndian.readInt32(raw, 12 + idx * 4))
+            val value = Float.fromBits(LittleEndian.readInt32(raw, 12 + idx * 4))
+            if (!value.isFinite()) return AacpEvent.Unknown(opcode, raw.copyOf())
+            value
         }
         return AacpEvent.HeadphoneAccommodationReceived(
             HeadphoneAccommodation(eq = eq, mediaEnabled = mediaEnabled, phoneEnabled = phoneEnabled)

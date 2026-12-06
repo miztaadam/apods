@@ -73,6 +73,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -665,6 +666,10 @@ private fun ViewfinderHeroCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .drawWithCache {
+                    val glowRadius = size.minDimension * 0.85f
+                    if (size.width <= 0f || size.height <= 0f || glowRadius <= 0f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
                     val cornerGlow = Brush.radialGradient(
                         colors = listOf(
                             violetAccent.copy(alpha = 0.16f),
@@ -672,7 +677,7 @@ private fun ViewfinderHeroCard(
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.85f, size.height * 0.12f),
-                        radius = size.minDimension * 0.85f
+                        radius = glowRadius
                     )
                     val bracketLen = 14.dp.toPx()
                     val bracketInset = 12.dp.toPx()
@@ -889,11 +894,16 @@ private fun CrosshairPreviewBadge(
                 modifier = Modifier
                     .size(14.dp, 18.dp)
                     .drawWithCache {
+                        if (size.width <= 0f || size.height <= 0f) {
+                            return@drawWithCache onDrawBehind {}
+                        }
                         val frameStroke = Stroke(width = 1.2.dp.toPx())
                         val corner = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                        val safeX = if (normalizedX.isFinite()) normalizedX.coerceIn(0.1f, 0.9f) else 0.5f
+                        val safeY = if (normalizedY.isFinite()) normalizedY.coerceIn(0.1f, 0.9f) else 0.5f
                         val target = Offset(
-                            x = normalizedX.coerceIn(0.1f, 0.9f) * size.width,
-                            y = normalizedY.coerceIn(0.1f, 0.9f) * size.height
+                            x = safeX * size.width,
+                            y = safeY * size.height
                         )
                         val dotRadius = 2.4.dp.toPx()
                         val frameColor = violetAccent.copy(alpha = 0.65f)
@@ -1115,6 +1125,7 @@ private fun CrosshairCalibrationPad(
     modifier: Modifier = Modifier
 ) {
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
+    val currentOnTap by rememberUpdatedState(onTapCoordinates)
 
     Surface(
         shape = RoundedCornerShape(18.dp),
@@ -1130,19 +1141,26 @@ private fun CrosshairCalibrationPad(
                         if (size.width > 0 && size.height > 0) {
                             val nx = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                             val ny = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
-                            onTapCoordinates(nx, ny)
+                            if (nx.isFinite() && ny.isFinite()) {
+                                currentOnTap(nx, ny)
+                            }
                         }
                     }
                 }
                 .drawWithCache {
                     val w = size.width
                     val h = size.height
+                    if (w <= 0f || h <= 0f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
+                    val safeX = if (normalizedX.isFinite()) normalizedX.coerceIn(0f, 1f) else 0.5f
+                    val safeY = if (normalizedY.isFinite()) normalizedY.coerceIn(0f, 1f) else 0.5f
                     val target = Offset(
-                        x = normalizedX.coerceIn(0f, 1f) * w,
-                        y = normalizedY.coerceIn(0f, 1f) * h
+                        x = safeX * w,
+                        y = safeY * h
                     )
-                    val reticleRadius = 18.dp.toPx()
-                    val haloRadius = reticleRadius * 1.8f
+                    val reticleRadius = 18.dp.toPx().coerceAtLeast(1f)
+                    val haloRadius = (reticleRadius * 1.8f).coerceAtLeast(1f)
                     val reticleGlow = Brush.radialGradient(
                         colors = listOf(
                             accentColor.copy(alpha = 0.32f),

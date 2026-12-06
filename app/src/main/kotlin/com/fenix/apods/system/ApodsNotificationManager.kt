@@ -114,9 +114,10 @@ object ApodsNotificationManager : ApodsNotificationBridge {
         snapshot.rightBattery?.let { parts.add(formatBattery("R", it)) }
         snapshot.caseBattery?.let { parts.add(formatBattery("Case", it)) }
 
+        val pendingMode = snapshot.pendingListeningMode
         val modeSegment = when {
-            snapshot.pendingListeningMode != null ->
-                "Switching to ${modeLabel(snapshot.pendingListeningMode!!)}…"
+            pendingMode != null ->
+                "Switching to ${modeLabel(pendingMode)}…"
             snapshot.connectionPhase == ConnectionPhase.READY ->
                 modeLabel(snapshot.listeningMode)
             else -> null

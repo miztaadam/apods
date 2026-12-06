@@ -2,6 +2,7 @@ package com.fenix.apods.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -320,13 +322,16 @@ private fun UnifiedHeroStageCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .drawWithCache {
+                    if (size.width <= 0f || size.height <= 0f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
                     val studioWash = Brush.radialGradient(
                         colors = listOf(
                             statusColor.copy(alpha = if (isDark) 0.14f else 0.08f),
                             Color.Transparent
                         ),
                         center = Offset(size.width * 0.5f, size.height * 0.34f),
-                        radius = size.width * 0.68f
+                        radius = (size.width * 0.68f).coerceAtLeast(1f)
                     )
                     onDrawBehind {
                         drawRect(brush = studioWash)
@@ -344,7 +349,17 @@ private fun UnifiedHeroStageCard(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Box {
+                            val canSwitchDevice = bondedDevices.size > 1
                             Row(
+                                modifier = if (canSwitchDevice) {
+                                    Modifier
+                                        .heightIn(min = 48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { menuExpanded = true }
+                                        .padding(end = 4.dp)
+                                } else {
+                                    Modifier
+                                },
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
@@ -355,10 +370,9 @@ private fun UnifiedHeroStageCard(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
-                                if (bondedDevices.size > 1) {
+                                if (canSwitchDevice) {
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Surface(
-                                        onClick = { menuExpanded = true },
                                         shape = RoundedCornerShape(999.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh
                                     ) {
@@ -550,7 +564,11 @@ private fun ToggleRow(
                 .padding(end = 12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(text = title, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
                 if (badge != null) {
                     val duckingColor = apodsSemanticCyan()
                     Spacer(modifier = Modifier.width(8.dp))

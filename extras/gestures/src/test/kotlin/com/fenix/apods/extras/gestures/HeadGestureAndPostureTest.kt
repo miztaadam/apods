@@ -782,4 +782,126 @@ class HeadGestureAndPostureTest {
             assertEquals(320, store.calibratedBaselinePitch)
             assertEquals(320, coordinator.uiState.value.postureState.calibratedBaselinePitch)
         }
+
+    @Test
+    fun testDisablingCameraTriggerWhileDisconnectedUnsubscribesOnReconnectAndLivePitchUpdatesWithoutPostureAlert() =
+        runTest(StandardTestDispatcher()) {
+            val transport = FakeGesturesTransport(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    metadata = testMetadata(version3 = "9A123")
+                )
+            )
+            val store = InMemoryGesturesSettingsStore()
+            val coordinator = GesturesCoordinator(
+                transport = transport,
+                settingsStore = store,
+                callGestureCoordinator = CallGestureCoordinator(FakeCallActionBridge(permissionsGranted = true, ringing = false)),
+                notificationBridge = FakeNotificationGestureBridge(),
+                postureAlertBridge = FakePostureAlertBridge(),
+                cameraShutterBridge = FakeCameraShutterBridge(),
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            // Arm single press while READY, then disconnect, then turn OFF while disconnected.
+            coordinator.setCameraStemTrigger(CameraStemTrigger.SINGLE)
+            runCurrent()
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            coordinator.setCameraStemTrigger(CameraStemTrigger.OFF)
+            runCurrent()
+
+            val packetsBeforeReconnect = transport.sentPackets.size
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.READY) }
+            runCurrent()
+
+            // Reconnecting MUST dispatch cleared RAW_GESTURES_CONFIG so stale subscription is unregistered.
+            val reconnectPackets = transport.sentPackets.drop(packetsBeforeReconnect)
+            assertTrue(
+                "Disabling camera stem trigger while disconnected must sync OFF on reconnect",
+                reconnectPackets.any {
+                    it.contentEquals(
+                        AacpPacketCodec.encodeRawGesturesConfig(
+                            single = false,
+                            double = false,
+                            triple = false,
+                            long = false
+                        )
+                    )
+                }
+            )
+
+            // Live relative pitch updates even when posture alerts are disabled (e.g. only Call gestures enabled).
+            coordinator.setCallGesturesEnabled(true)
+            runCurrent()
+            transport.emitEvent(AacpEvent.RtBuddyReceived(motion(pitch = 1400, tMs = 1_000L)))
+            runCurrent()
+            assertEquals(1400, coordinator.uiState.value.postureState.currentRelativeTilt)
+            assertFalse(coordinator.uiState.value.postureState.isSlouching)
+
+            // Non-finite calibrated coordinates must be ignored instead of saved.
+            coordinator.saveCalibratedPoint(CalibratedPoint("com.oplus.camera", Float.NaN, 0.5f))
+            coordinator.saveCalibratedPoint(CalibratedPoint("com.oplus.camera", 0.5f, Float.POSITIVE_INFINITY))
+            assertTrue(coordinator.uiState.value.calibratedPoints.isEmpty())
+        }
+
+    @Test
+    fun testCameraShutterMatcherSkipsHiddenOrDisabledNodesAndNotificationKeywordsUseWordBoundaries() {
+        val nodes = listOf(
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.coloros.camera:id/video_shutter",
+                contentDescription = "Shutter",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 540f,
+                boundsCenterY = 2050f,
+                visibleToUser = false,
+                enabled = true
+            ),
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.coloros.camera:id/shutter_button",
+                contentDescription = "Shutter",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 540f,
+                boundsCenterY = 2050f,
+                visibleToUser = true,
+                enabled = false
+            ),
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.coloros.camera:id/camera_shutter",
+                contentDescription = "Shutter",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 540f,
+                boundsCenterY = 2050f,
+                visibleToUser = true,
+                enabled = true
+            )
+        )
+        assertEquals(
+            ShutterTarget.NodeIndex(2),
+            CameraShutterMatcher.findTarget(
+                packageName = "com.coloros.camera",
+                nodes = nodes,
+                calibratedPoints = emptyMap(),
+                screenWidthPx = 1080,
+                screenHeightPx = 2400
+            )
+        )
+
+        // Word-boundary notification action matching must not misclassify substrings containing "no" or "ok".
+        assertFalse(ApodsNotificationListener.hasNegativeActionKeyword("Acknowledge"))
+        assertFalse(ApodsNotificationListener.hasNegativeActionKeyword("Snooze"))
+        assertFalse(ApodsNotificationListener.hasNegativeActionKeyword("Download"))
+        assertTrue(ApodsNotificationListener.hasNegativeActionKeyword("No thanks"))
+        assertTrue(ApodsNotificationListener.hasNegativeActionKeyword("Decline"))
+        assertFalse(ApodsNotificationListener.hasPositiveActionKeyword("Bookmark"))
+        assertTrue(ApodsNotificationListener.hasPositiveActionKeyword("Mark as read"))
+        assertTrue(ApodsNotificationListener.hasPositiveActionKeyword("OK"))
+    }
 }

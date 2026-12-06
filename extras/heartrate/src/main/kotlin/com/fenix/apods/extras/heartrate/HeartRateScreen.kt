@@ -133,7 +133,7 @@ fun HeartRateScreen(
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
     val zoneId = remember { ZoneId.systemDefault() }
     val sessionFormatter = remember {
-        DateTimeFormatter.ofPattern("MMM d · HH:mm", Locale.getDefault())
+        DateTimeFormatter.ofPattern("MMM d · HH:mm", Locale.ROOT)
     }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
@@ -145,7 +145,7 @@ fun HeartRateScreen(
     ) { granted ->
         scope.launch {
             controller.refreshHealthConnectStatus()
-            if (AndroidHealthConnectSync.WRITE_HEART_RATE_PERMISSION in granted) {
+            if (AndroidHealthConnectSync.WRITE_HEART_RATE_PERMISSION in granted && !isSyncBusy) {
                 isSyncBusy = true
                 try {
                     controller.syncToHealthConnect()
@@ -284,9 +284,17 @@ fun HeartRateScreen(
                                 }
                             }
                             !uiState.healthConnectGranted -> {
-                                healthConnectPermissionLauncher.launch(
-                                    setOf(AndroidHealthConnectSync.WRITE_HEART_RATE_PERMISSION)
-                                )
+                                runCatching {
+                                    healthConnectPermissionLauncher.launch(
+                                        setOf(AndroidHealthConnectSync.WRITE_HEART_RATE_PERMISSION)
+                                    )
+                                }.onFailure {
+                                    runCatching {
+                                        context.startActivity(
+                                            AndroidHealthConnectSync.createManageHealthConnectIntent(context)
+                                        )
+                                    }
+                                }
                             }
                             else -> {
                                 isSyncBusy = true
@@ -770,8 +778,11 @@ private fun PulsingHeartBadge(
         modifier = Modifier
             .size(76.dp)
             .drawWithCache {
-                val center = Offset(size.width * 0.5f, size.height * 0.5f)
                 val maxRadius = size.minDimension * 0.5f
+                if (size.width <= 0f || size.height <= 0f || maxRadius <= 0f) {
+                    return@drawWithCache onDrawBehind {}
+                }
+                val center = Offset(size.width * 0.5f, size.height * 0.5f)
                 val ambientGlowBrush = Brush.radialGradient(
                     colors = listOf(
                         heartColor.copy(alpha = glowAlphaBase),
@@ -846,6 +857,9 @@ private fun HeartRateSparkline(
 
                     val width = size.width
                     val height = size.height
+                    if (width <= 0f || height <= 0f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
                     val count = samples.size
 
                     val fillBrush = Brush.verticalGradient(
@@ -895,7 +909,7 @@ private fun HeartRateSparkline(
                             var prevY = 0f
                             for (i in 0 until count) {
                                 val x = i * stepX
-                                val norm = (samples[i].bpm - paddedMin).toFloat() / span
+                                val norm = ((samples[i].bpm - paddedMin).toFloat() / span).coerceIn(0f, 1f)
                                 val y = height - (norm * height)
                                 if (i == 0) {
                                     linePath.moveTo(x, y)

@@ -11,6 +11,7 @@ import com.fenix.apods.engine.store.MagicKeyStore
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -256,7 +257,7 @@ class PeerPairingStore(
         }
     }
 
-    suspend fun importPairingUri(uri: String): Result<PairedPeer> = runCatching {
+    suspend fun importPairingUri(uri: String): Result<PairedPeer> = try {
         val trimmed = uri.trim()
         require(trimmed.startsWith(PAIRING_URI_PREFIX)) { "Invalid pairing URI scheme" }
         val parsed = URI(trimmed)
@@ -288,7 +289,11 @@ class PeerPairingStore(
         )
         savePeerSecret(peerId, secretBytes)
         upsertPeer(peer)
-        peer
+        Result.success(peer)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        Result.failure(t)
     }
 
     suspend fun savePeerSecret(deviceId: String, secretKey: ByteArray) {
@@ -361,15 +366,16 @@ class PeerPairingStore(
 
     suspend fun removePeer(deviceId: String) {
         val cleanId = deviceId.trim()
+        secretMutex.withLock {
+            secretStore.deleteSecret(peerSecretKey(cleanId))
+            // Invalidate the shared 1-scan pairing secret before dropping peer metadata so
+            // an in-flight packet from the removed peer cannot authenticate during removal.
+            rotateLocalPairingSecretLocked()
+        }
         synchronized(configLock) {
             val next = _state.value.peers.filterNot { it.deviceId == cleanId }
             persistence.savePeers(next)
             _state.update { it.copy(peers = next) }
-        }
-        secretMutex.withLock {
-            secretStore.deleteSecret(peerSecretKey(cleanId))
-            // Invalidate the shared 1-scan pairing secret so a removed peer cannot silently re-pair.
-            rotateLocalPairingSecretLocked()
         }
     }
 

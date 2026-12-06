@@ -29,7 +29,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -695,6 +699,153 @@ class AacpCommandQueueAndFsmTest {
         val result = queue.sendVerified(ControlId.LISTENING_MODE, byteArrayOf(0x02))
         assertTrue(result is CommandResult.TransportError)
         assertEquals(0, writeCount)
+    }
+
+    @Test
+    fun testStartSessionAndCommandQueueWorkOnUnconfinedImmediateDispatcher() = runTest {
+        val immediateScope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
+        val transport = FakeAacpTransport()
+        val fsm = ConnectionStateMachine(
+            scope = immediateScope,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+
+        fsm.startSession { transport }
+        // Must enter HANDSHAKING immediately and send handshake batch (never abort in CONNECTING_AACP).
+        assertEquals(ConnectionPhase.HANDSHAKING, fsm.connectionPhase.value)
+        assertEquals(5, transport.writtenPackets.size)
+
+        transport.emitRead(hex("040004000400010401640201"))
+        assertEquals(ConnectionPhase.READY, fsm.connectionPhase.value)
+
+        val modeDeferred = async(UnconfinedTestDispatcher(testScheduler)) {
+            fsm.setListeningMode(ListeningMode.ANC)
+        }
+        transport.emitRead(AacpPacketCodec.encodeControlCommand(ControlId.LISTENING_MODE, ListeningMode.ANC))
+        val modeResult = modeDeferred.await()
+        assertTrue(modeResult is CommandResult.Confirmed)
+        assertEquals(ListeningMode.ANC.wireByte, fsm.confirmedControls.value[ControlId.LISTENING_MODE]?.get(0))
+
+        fsm.disconnect()
+        immediateScope.cancel()
+    }
+
+    @Test
+    fun testL2capAacpTransportCloseBeforeAndDuringConnectNeverOpensZombieSocket() = runTest {
+        val testDispatcher = UnconfinedTestDispatcher(testScheduler)
+
+        // Race A: close() invoked BEFORE connect() begins.
+        var factoryCallsA = 0
+        val transportA = L2capAacpTransport(
+            socketFactory = {
+                factoryCallsA++
+                FakeL2capSocketHandle()
+            },
+            ioDispatcher = testDispatcher
+        )
+        transportA.close()
+        var caughtCancelA = false
+        try {
+            transportA.connect()
+        } catch (_: CancellationException) {
+            caughtCancelA = true
+        }
+        assertTrue(caughtCancelA)
+        assertEquals(0, factoryCallsA)
+        assertFalse(transportA.isConnected)
+
+        // Race B: close() races inside socketFactory() before socket reference is published.
+        lateinit var transportB: L2capAacpTransport
+        val createdHandle = FakeL2capSocketHandle()
+        transportB = L2capAacpTransport(
+            socketFactory = {
+                transportB.close()
+                createdHandle
+            },
+            ioDispatcher = testDispatcher
+        )
+        var caughtCancelB = false
+        try {
+            transportB.connect()
+        } catch (_: CancellationException) {
+            caughtCancelB = true
+        }
+        assertTrue(caughtCancelB)
+        assertEquals(0, createdHandle.connectCount)
+        assertEquals(1, createdHandle.closeCount)
+        assertFalse(transportB.isConnected)
+    }
+
+    @Test
+    fun testIdleVariableFlushClearsInfoProbeSoSubsequentSplitInfoFrameIsNotTruncated() = runTest {
+        val transport = FakeAacpTransport()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val receivedEvents = Collections.synchronizedList(mutableListOf<AacpEvent>())
+        val collectJob = launch {
+            fsm.events.take(2).toList(receivedEvents)
+        }
+
+        fsm.startSession { transport }
+        runCurrent()
+
+        // First partial/short INFORMATION packet flushed via 35ms idle timer.
+        val shortInfo = byteArrayOf(0x04, 0x00, 0x04, 0x00, 0x1D, 0x00, 0x01, 0x00) +
+            ByteArray(9) { 0x00 }
+        transport.emitRead(shortInfo)
+        advanceTimeBy(35L)
+        runCurrent()
+        assertEquals(1, receivedEvents.size)
+        assertTrue(receivedEvents[0] is AacpEvent.DeviceInfo)
+
+        // Second full INFORMATION packet split across two chunks (first chunk has only 3 NULs).
+        // Stale infoProbe from shortInfo must NOT cause premature flush after chunk 1!
+        val fullInfo = buildInformationPacket(
+            name = "Alex's Pro 3",
+            modelNumber = "A3063",
+            version3 = "9.2.0"
+        )
+        val safeSplit = 28
+        transport.emitRead(fullInfo.copyOfRange(0, safeSplit))
+        advanceTimeBy(10L)
+        runCurrent()
+        assertEquals(1, receivedEvents.size)
+
+        transport.emitRead(fullInfo.copyOfRange(safeSplit, fullInfo.size))
+        runCurrent()
+        collectJob.join()
+        val secondInfo = receivedEvents[1] as AacpEvent.DeviceInfo
+        assertEquals("Alex's Pro 3", secondInfo.metadata.name)
+        assertEquals("9.2.0", secondInfo.metadata.version3)
+
+        fsm.disconnect()
+        runCurrent()
+    }
+
+    private class FakeL2capSocketHandle : L2capSocketHandle {
+        var connectCount: Int = 0
+            private set
+        var closeCount: Int = 0
+            private set
+
+        @Volatile
+        override var isConnected: Boolean = false
+            private set
+
+        override val inputStream: InputStream = ByteArrayInputStream(ByteArray(0))
+        override val outputStream: OutputStream = ByteArrayOutputStream()
+
+        override fun connect() {
+            connectCount++
+            isConnected = true
+        }
+
+        override fun close() {
+            closeCount++
+            isConnected = false
+        }
     }
 
     private class FakeAacpTransport(

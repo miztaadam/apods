@@ -98,7 +98,7 @@ class AndroidHealthConnectSync(
                         val hcSamples = chunk.map { sample ->
                             HeartRateRecord.Sample(
                                 time = Instant.ofEpochMilli(sample.timestampEpochMs),
-                                beatsPerMinute = sample.bpm.toLong()
+                                beatsPerMinute = sample.bpm.coerceIn(1, 300).toLong()
                             )
                         }
 
@@ -149,7 +149,11 @@ class AndroidHealthConnectSync(
             } catch (_: Throwable) {
                 HealthConnectClient.SDK_UNAVAILABLE
             }
-            return when (status) {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = "package:${context.packageName}".toUri()
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val preferred = when (status) {
                 HealthConnectClient.SDK_AVAILABLE ->
                     Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -161,12 +165,12 @@ class AndroidHealthConnectSync(
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
 
-                else ->
-                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                        data = "package:${context.packageName}".toUri()
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
+                else -> return fallback
             }
+            val canResolve = runCatching {
+                context.packageManager.resolveActivity(preferred, 0) != null
+            }.getOrDefault(false)
+            return if (canResolve) preferred else fallback
         }
     }
 }

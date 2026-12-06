@@ -115,7 +115,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                 .fillMaxSize()
                 .background(CtrlSurfaceColor)
                 .cornerRadius(23.dp)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
@@ -134,6 +134,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                     maxLines = 1,
                     modifier = GlanceModifier.defaultWeight()
                 )
+                Spacer(modifier = GlanceModifier.width(8.dp))
                 WidgetBatteryCell("L", snapshot.leftBattery)
                 Spacer(modifier = GlanceModifier.width(10.dp))
                 WidgetBatteryCell("R", snapshot.rightBattery)
@@ -141,7 +142,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                 WidgetBatteryCell("Case", snapshot.caseBattery)
             }
 
-            Spacer(modifier = GlanceModifier.height(10.dp))
+            Spacer(modifier = GlanceModifier.height(6.dp))
 
             if (isReady) {
                 val modes = buildList {
@@ -182,7 +183,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                                         actionParametersOf(PARAM_MODE_BYTE to mode.wireByte.toInt())
                                     )
                                 )
-                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                                .padding(vertical = 6.dp, horizontal = 4.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -215,7 +216,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                             .background(if (isBusy) CtrlPendingBg else CtrlAccentBlue)
                             .cornerRadius(14.dp)
                             .clickable(actionRunCallback<ConnectGlanceAction>())
-                            .padding(vertical = 9.dp),
+                            .padding(vertical = 7.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(

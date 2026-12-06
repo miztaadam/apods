@@ -60,20 +60,20 @@ class ApodsNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
+        tracked.clear()
         if (activeInstance === this) {
             activeInstance = null
+            _isListenerConnected.value = false
         }
-        tracked.clear()
-        _isListenerConnected.value = false
         super.onListenerDisconnected()
     }
 
     override fun onDestroy() {
+        tracked.clear()
         if (activeInstance === this) {
             activeInstance = null
+            _isListenerConnected.value = false
         }
-        tracked.clear()
-        _isListenerConnected.value = false
         super.onDestroy()
     }
 
@@ -181,27 +181,43 @@ class ApodsNotificationListener : NotificationListenerService() {
     private fun pickPositiveAction(actions: List<Notification.Action>): PendingIntent? {
         if (actions.isEmpty()) return null
         val preferred = actions.firstOrNull { action ->
-            val label = action.title?.toString()?.lowercase(Locale.US).orEmpty()
-            POSITIVE_KEYWORDS.any { it in label } && NEGATIVE_KEYWORDS.none { it in label }
+            val label = action.title?.toString().orEmpty()
+            hasPositiveActionKeyword(label) && !hasNegativeActionKeyword(label)
         }
         if (preferred != null) return preferred.actionIntent
         return actions.firstOrNull { action ->
-            val label = action.title?.toString()?.lowercase(Locale.US).orEmpty()
-            NEGATIVE_KEYWORDS.none { it in label }
+            val label = action.title?.toString().orEmpty()
+            !hasNegativeActionKeyword(label)
         }?.actionIntent
     }
 
     private fun pickNegativeAction(actions: List<Notification.Action>): PendingIntent? {
         if (actions.isEmpty()) return null
         return actions.firstOrNull { action ->
-            val label = action.title?.toString()?.lowercase(Locale.US).orEmpty()
-            NEGATIVE_KEYWORDS.any { it in label }
+            val label = action.title?.toString().orEmpty()
+            hasNegativeActionKeyword(label)
         }?.actionIntent
     }
 
     companion object {
-        private val POSITIVE_KEYWORDS = listOf("mark", "read", "yes", "accept", "confirm", "like", "ok", "allow")
-        private val NEGATIVE_KEYWORDS = listOf("dismiss", "decline", "cancel", "no", "mute", "archive", "delete", "ignore")
+        private val WORD_SPLIT_REGEX = Regex("[^a-z0-9]+")
+        private val POSITIVE_KEYWORDS = setOf("mark", "read", "yes", "accept", "confirm", "like", "ok", "allow", "answer")
+        private val NEGATIVE_KEYWORDS = setOf("dismiss", "decline", "cancel", "no", "mute", "archive", "delete", "ignore")
+
+        internal fun hasPositiveActionKeyword(label: String): Boolean {
+            val words = tokenizeActionLabel(label)
+            return words.any { it in POSITIVE_KEYWORDS }
+        }
+
+        internal fun hasNegativeActionKeyword(label: String): Boolean {
+            val words = tokenizeActionLabel(label)
+            return words.any { it in NEGATIVE_KEYWORDS }
+        }
+
+        private fun tokenizeActionLabel(label: String): List<String> =
+            label.lowercase(Locale.US)
+                .split(WORD_SPLIT_REGEX)
+                .filter { it.isNotEmpty() }
 
         private val _isListenerConnected = MutableStateFlow(false)
         val isListenerConnected: StateFlow<Boolean> = _isListenerConnected.asStateFlow()

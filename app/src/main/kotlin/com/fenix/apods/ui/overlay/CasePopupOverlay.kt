@@ -12,6 +12,8 @@ import android.content.pm.PackageManager
 import android.graphics.PixelFormat
 import android.graphics.drawable.Icon
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
@@ -34,7 +36,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
@@ -48,8 +52,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -60,6 +66,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -90,7 +97,9 @@ import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.ApodsTheme
 import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.rememberSpecularBorderBrush
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -105,12 +114,25 @@ object CasePopupOverlay {
     private const val HEADS_UP_NOTIFICATION_ID = 4102
     private const val HEADS_UP_TIMEOUT_MS = 12_000L
 
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+    private val overlayActionScope: CoroutineScope by lazy {
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    }
+
     private var activeWindowManager: WindowManager? = null
     private var activeView: ComposeView? = null
     private var activeOwner: OverlayViewTreeOwner? = null
 
     fun show(context: Context, initialSnapshot: ApodsSnapshot) {
         val appContext = context.applicationContext
+        if (!Looper.getMainLooper().isCurrentThread) {
+            mainHandler.post { showOnMain(appContext, initialSnapshot) }
+            return
+        }
+        showOnMain(appContext, initialSnapshot)
+    }
+
+    private fun showOnMain(appContext: Context, initialSnapshot: ApodsSnapshot) {
         if (!Settings.canDrawOverlays(appContext)) {
             postFallbackHeadsUpNotification(appContext, initialSnapshot)
             return
@@ -142,13 +164,13 @@ object CasePopupOverlay {
                     CasePopupCard(
                         snapshot = liveSnapshot,
                         onConnect = {
-                            owner.lifecycleScopeLaunch {
-                                engine.connect()
+                            overlayActionScope.launch {
+                                runCatching { engine.connect() }
                             }
                         },
                         onSelectMode = { mode ->
-                            owner.lifecycleScopeLaunch {
-                                engine.setListeningMode(mode)
+                            overlayActionScope.launch {
+                                runCatching { engine.setListeningMode(mode) }
                             }
                         },
                         onOpenApp = {
@@ -173,6 +195,8 @@ object CasePopupOverlay {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            fitInsetsTypes = 0
         }
 
         try {
@@ -180,21 +204,37 @@ object CasePopupOverlay {
             activeWindowManager = wm
             activeView = composeView
             activeOwner = owner
+            runCatching {
+                appContext.getSystemService(NotificationManager::class.java)
+                    ?.cancel(HEADS_UP_NOTIFICATION_ID)
+            }
         } catch (_: Throwable) {
+            runCatching { composeView.disposeComposition() }
             owner.destroy()
             postFallbackHeadsUpNotification(appContext, initialSnapshot)
         }
     }
 
     fun dismiss() {
+        if (!Looper.getMainLooper().isCurrentThread) {
+            mainHandler.post { dismissOnMain() }
+            return
+        }
+        dismissOnMain()
+    }
+
+    private fun dismissOnMain() {
         val wm = activeWindowManager
         val view = activeView
         val owner = activeOwner
         activeWindowManager = null
         activeView = null
         activeOwner = null
-        if (wm != null && view != null) {
-            runCatching { wm.removeViewImmediate(view) }
+        if (view != null) {
+            runCatching { view.disposeComposition() }
+            if (wm != null && view.isAttachedToWindow) {
+                runCatching { wm.removeViewImmediate(view) }
+            }
         }
         owner?.destroy()
     }
@@ -276,6 +316,7 @@ private fun CasePopupCard(
     val initialOffsetPx = with(density) { 360.dp.toPx() }
     val dismissThresholdPx = with(density) { 110.dp.toPx() }
     val dragY = remember { Animatable(initialOffsetPx) }
+    var isDismissing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val isReady = snapshot.connectionPhase == ConnectionPhase.READY
     val isConnecting = snapshot.connectionPhase == ConnectionPhase.CONNECTING_AUDIO ||
@@ -297,6 +338,8 @@ private fun CasePopupCard(
     }
 
     fun animateAndDismiss(velocity: Float = 0f) {
+        if (isDismissing) return
+        isDismissing = true
         scope.launch {
             dragY.animateTo(
                 targetValue = initialOffsetPx,
@@ -362,10 +405,13 @@ private fun CasePopupCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .drawWithCache {
+                        if (size.width <= 0f || size.height <= 0f) {
+                            return@drawWithCache onDrawBehind {}
+                        }
                         val innerGlow = Brush.radialGradient(
                             colors = listOf(glowAccent.copy(alpha = 0.14f), Color.Transparent),
                             center = Offset(size.width * 0.5f, size.height * 0.28f),
-                            radius = size.width * 0.72f
+                            radius = (size.width * 0.72f).coerceAtLeast(1f)
                         )
                         onDrawBehind {
                             drawRect(brush = innerGlow)
@@ -373,7 +419,9 @@ private fun CasePopupCard(
                     }
             ) {
                 Column(
-                    modifier = Modifier.padding(18.dp),
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .padding(18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -392,7 +440,9 @@ private fun CasePopupCard(
                             Text(
                                 text = snapshot.targetName,
                                 style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                             Text(
                                 text = when (snapshot.connectionPhase) {
@@ -482,9 +532,6 @@ private class OverlayViewTreeOwner : LifecycleOwner, SavedStateRegistryOwner, Vi
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedStateController = SavedStateRegistryController.create(this)
     private val store = ViewModelStore()
-    private val scope = kotlinx.coroutines.CoroutineScope(
-        kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate
-    )
 
     override val lifecycle: Lifecycle get() = lifecycleRegistry
     override val savedStateRegistry: SavedStateRegistry get() = savedStateController.savedStateRegistry
@@ -498,15 +545,18 @@ private class OverlayViewTreeOwner : LifecycleOwner, SavedStateRegistryOwner, Vi
         lifecycleRegistry.handleLifecycleEvent(event)
     }
 
-    fun lifecycleScopeLaunch(block: suspend () -> Unit) {
-        scope.launch { block() }
-    }
-
     fun destroy() {
-        scope.cancel()
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        if (lifecycleRegistry.currentState == Lifecycle.State.RESUMED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        }
+        if (lifecycleRegistry.currentState == Lifecycle.State.STARTED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+        }
+        if (lifecycleRegistry.currentState != Lifecycle.State.DESTROYED &&
+            lifecycleRegistry.currentState != Lifecycle.State.INITIALIZED
+        ) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+        }
         store.clear()
     }
 }

@@ -46,6 +46,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.fenix.apods.engine.transport.ConnectionPhase
@@ -277,6 +278,9 @@ private fun FeaturedExtraCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .drawWithCache {
+                    if (size.width <= 0f || size.height <= 0f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
                     val wash = Brush.horizontalGradient(
                         colors = listOf(
                             accent.copy(alpha = 0.16f),
@@ -504,11 +508,16 @@ private fun MetadataRow(label: String, value: String) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall.tabular(),
             fontWeight = FontWeight.Medium,
-            color = MaterialTheme.colorScheme.onSurface
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
         )
     }
 }

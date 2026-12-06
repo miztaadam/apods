@@ -756,6 +756,121 @@ class FindMyTest {
             assertNull(coordinator.uiState.value.pendingRequestedPingTarget)
         }
 
+    @Test
+    fun testSwitchingPingTargetDoesNotKillNewTrackWithStalePulseCleanup() {
+        val dispatcher = StandardTestDispatcher()
+        runTest(dispatcher) {
+            val createdTracks = mutableListOf<FakeStereoTrackHandle>()
+            val sink = AndroidStereoAudioSink(
+                scope = backgroundScope,
+                ioDispatcher = dispatcher,
+                trackFactory = { FakeStereoTrackHandle().also { createdTracks += it } }
+            )
+            val player = BudPingPlayer(
+                audioSink = sink,
+                scope = backgroundScope,
+                pulseGapMs = 150L,
+                maxPulses = 5
+            )
+
+            // Start LEFT ping (creates track 1 and launches pulse loop 1).
+            assertEquals(
+                PingResult.Playing,
+                player.play(PingTarget.LEFT, EarPlacement.OUT_OF_EAR, EarPlacement.OUT_OF_EAR)
+            )
+            runCurrent()
+            assertEquals(1, createdTracks.size)
+            assertFalse(createdTracks[0].released)
+
+            // Switch immediately to RIGHT ping while LEFT pulse loop is suspended.
+            assertEquals(
+                PingResult.Playing,
+                player.play(PingTarget.RIGHT, EarPlacement.OUT_OF_EAR, EarPlacement.OUT_OF_EAR)
+            )
+            runCurrent()
+            assertEquals(2, createdTracks.size)
+            assertTrue("Old LEFT track must be released", createdTracks[0].released)
+            assertFalse(
+                "New RIGHT track must NOT be killed by cancelled LEFT pulse loop finally block",
+                createdTracks[1].released
+            )
+            assertTrue(player.isPlaying.value)
+            assertEquals(PingTarget.RIGHT, player.activeTarget.value)
+
+            // Advancing time drives RIGHT pulses cleanly on track 2.
+            advanceTimeBy(160L)
+            runCurrent()
+            assertFalse(createdTracks[1].released)
+            assertTrue(player.isPlaying.value)
+
+            player.stop()
+            runCurrent()
+            assertTrue(createdTracks[1].released)
+            assertFalse(player.isPlaying.value)
+        }
+    }
+
+    @Test
+    fun testPulseLoopStopsBeforeNextPulseIfLiveEarPlacementEntersEarAndNonFiniteInputsAreSanitized() =
+        runTest(StandardTestDispatcher()) {
+            var leftPlacement = EarPlacement.OUT_OF_EAR
+            val sink = FakeStereoAudioSink()
+            val player = BudPingPlayer(
+                audioSink = sink,
+                scope = backgroundScope,
+                pulseGapMs = 100L,
+                maxPulses = 5
+            )
+            assertEquals(
+                PingResult.Playing,
+                player.play(
+                    target = PingTarget.LEFT,
+                    leftPlacement = leftPlacement,
+                    rightPlacement = EarPlacement.OUT_OF_EAR,
+                    liveEarPlacements = { leftPlacement to EarPlacement.OUT_OF_EAR }
+                )
+            )
+            assertEquals(1, sink.writtenChunks.size)
+
+            // Bud enters ear before pulse #2 fires -> pulse loop must abort without writing pulse #2.
+            leftPlacement = EarPlacement.IN_EAR
+            advanceTimeBy(250L)
+            runCurrent()
+            assertEquals(1, sink.writtenChunks.size)
+            assertFalse(player.isPlaying.value)
+
+            // Non-finite rampScale, alpha, and accuracy must never throw or propagate NaN.
+            val silent = synthesizeChimeFrame(PingTarget.BOTH, rampScale = Float.NaN)
+            assertTrue(silent.all { it.toInt() == 0 })
+
+            val nanAlphaEstimator = RssiProximityEstimator(alpha = Float.NaN)
+            val est = nanAlphaEstimator.update(-60)
+            assertTrue(est.smoothedDbm!!.isFinite())
+            assertEquals(ProximityBand.NEAR, est.band)
+
+            val provider = FakeLocationProviderBridge(permissionGranted = true).apply {
+                nextFix = LocationFix(37.7749, -122.4194, Float.NaN, 1_700_000_000_000L)
+            }
+            val persistence = InMemoryDropLocationPersistence()
+            val engine = FakeFindMyEngineBridge(
+                ApodsSnapshot(targetName = "AirPods Pro 3", connectionPhase = ConnectionPhase.READY)
+            )
+            val coordinator = FindMyCoordinator(
+                engineBridge = engine,
+                locationStore = LastLocationStore(provider, persistence),
+                pingPlayer = BudPingPlayer(FakeStereoAudioSink(), backgroundScope),
+                proximityEstimator = RssiProximityEstimator(),
+                scope = backgroundScope
+            )
+            // Transition READY -> DISCONNECTED even before first runCurrent() must still capture drop pin
+            // and sanitize NaN accuracy to 0f.
+            engine.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            val drop = coordinator.uiState.value.dropLocation
+            assertNotNull(drop)
+            assertEquals(0f, drop!!.accuracyMeters, 0.001f)
+        }
+
     private class FakeStereoTrackHandle : StereoTrackHandle {
         override val isInitialized: Boolean = true
         override val playbackHeadFrames: Long = 0L

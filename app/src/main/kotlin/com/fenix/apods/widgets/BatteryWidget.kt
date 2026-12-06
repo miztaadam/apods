@@ -25,6 +25,7 @@ import androidx.glance.layout.fillMaxSize
 import androidx.glance.layout.fillMaxWidth
 import androidx.glance.layout.height
 import androidx.glance.layout.padding
+import androidx.glance.layout.width
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
@@ -97,7 +98,7 @@ private fun BatteryWidgetContent(snapshot: ApodsSnapshot) {
                 .background(WidgetSurfaceColor)
                 .cornerRadius(21.dp)
                 .clickable(actionStartActivity<MainActivity>())
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
@@ -114,6 +115,7 @@ private fun BatteryWidgetContent(snapshot: ApodsSnapshot) {
                     maxLines = 1,
                     modifier = GlanceModifier.defaultWeight()
                 )
+                Spacer(modifier = GlanceModifier.width(6.dp))
                 Text(
                     text = statusText,
                     style = TextStyle(
@@ -124,7 +126,7 @@ private fun BatteryWidgetContent(snapshot: ApodsSnapshot) {
                     maxLines = 1
                 )
             }
-            Spacer(modifier = GlanceModifier.height(8.dp))
+            Spacer(modifier = GlanceModifier.height(6.dp))
             Row(
                 modifier = GlanceModifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically

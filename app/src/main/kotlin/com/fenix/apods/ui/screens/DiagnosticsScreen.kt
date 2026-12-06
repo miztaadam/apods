@@ -98,9 +98,11 @@ fun DiagnosticsScreen(
                     IconButton(
                         onClick = {
                             val clipboard = context.getSystemService(ClipboardManager::class.java)
-                            val payload = buildDiagnosticsDump(snapshot, filteredPackets)
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("Apods Diagnostics", payload))
-                            Toast.makeText(context, "Copied ${filteredPackets.size} packets", Toast.LENGTH_SHORT).show()
+                            if (clipboard != null) {
+                                val payload = buildDiagnosticsDump(snapshot, filteredPackets)
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Apods Diagnostics", payload))
+                                Toast.makeText(context, "Copied ${filteredPackets.size} packets", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     ) {
                         Icon(
@@ -191,7 +193,12 @@ private fun PacketRow(entry: PacketLogEntry) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = badgeColor.copy(alpha = 0.16f),

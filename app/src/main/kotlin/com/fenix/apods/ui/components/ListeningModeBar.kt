@@ -61,6 +61,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.fenix.apods.protocol.model.ListeningMode
@@ -103,7 +104,9 @@ fun ListeningModeBar(
 
     val reducedMotion = LocalReducedMotion.current
     val haptic = LocalHapticFeedback.current
-    val confirmedIndex = modes.indexOf(currentMode).coerceAtLeast(0)
+    val rawConfirmedIndex = modes.indexOf(currentMode)
+    val hasConfirmedThumb = rawConfirmedIndex >= 0
+    val confirmedIndex = rawConfirmedIndex.coerceAtLeast(0)
     val animatedThumbIndex: State<Float> = animateFloatAsState(
         targetValue = confirmedIndex.toFloat(),
         animationSpec = ApodsMotion.standardSpring(reducedMotion),
@@ -162,10 +165,13 @@ fun ListeningModeBar(
                     onDrawBehind {
                         val count = modes.size.coerceAtLeast(1)
                         val itemW = (size.width - gapPx * (count - 1)) / count
+                        if (itemW <= 0f || size.height <= 0f) return@onDrawBehind
+                        val isRtl = layoutDirection == LayoutDirection.Rtl
 
                         // Subtle pending target pill while awaiting hardware ACK
                         if (pendingIndex in 0 until count) {
-                            val pLeft = pendingIndex * (itemW + gapPx)
+                            val visualPending = if (isRtl) (count - 1) - pendingIndex else pendingIndex
+                            val pLeft = visualPending * (itemW + gapPx)
                             val pulse = pendingPulseAlpha.value
                             drawRoundRect(
                                 color = pendingFillColor.copy(alpha = pendingFillColor.alpha * pulse),
@@ -182,21 +188,25 @@ fun ListeningModeBar(
                             )
                         }
 
-                        // Confirmed active sliding thumb
-                        val thumbLeft = animatedThumbIndex.value.coerceIn(0f, (count - 1).toFloat()) * (itemW + gapPx)
-                        drawRoundRect(
-                            color = activeThumbColor,
-                            topLeft = Offset(thumbLeft, 0f),
-                            size = Size(itemW, size.height),
-                            cornerRadius = corner
-                        )
-                        if (enabled) {
+                        // Confirmed active sliding thumb (omitted if hardware mode is hidden, e.g. OFF when disabled)
+                        if (hasConfirmedThumb) {
+                            val clampedThumb = animatedThumbIndex.value.coerceIn(0f, (count - 1).toFloat())
+                            val visualThumb = if (isRtl) (count - 1) - clampedThumb else clampedThumb
+                            val thumbLeft = visualThumb * (itemW + gapPx)
                             drawRoundRect(
-                                brush = specularThumbHighlight,
+                                color = activeThumbColor,
                                 topLeft = Offset(thumbLeft, 0f),
                                 size = Size(itemW, size.height),
                                 cornerRadius = corner
                             )
+                            if (enabled) {
+                                drawRoundRect(
+                                    brush = specularThumbHighlight,
+                                    topLeft = Offset(thumbLeft, 0f),
+                                    size = Size(itemW, size.height),
+                                    cornerRadius = corner
+                                )
+                            }
                         }
                     }
                 },

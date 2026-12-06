@@ -56,8 +56,9 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()?.trim()
-        if (!pkg.isNullOrEmpty()) {
+        if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString()?.trim()
+        if (!pkg.isNullOrEmpty() && pkg != SYSTEM_UI_PACKAGE) {
             _activeWindowPackage.value = pkg
         }
     }
@@ -67,16 +68,16 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         if (activeInstance === this) {
             activeInstance = null
+            _isServiceConnected.value = false
         }
-        _isServiceConnected.value = false
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         if (activeInstance === this) {
             activeInstance = null
+            _isServiceConnected.value = false
         }
-        _isServiceConnected.value = false
         super.onDestroy()
     }
 
@@ -106,12 +107,24 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
                 val clicked = clickNodeOrClickableParent(entry.node)
                 if (clicked) {
                     true
+                } else if (entry.hasNonEmptyBounds) {
+                    dispatchTap(
+                        x = entry.candidate.boundsCenterX,
+                        y = entry.candidate.boundsCenterY,
+                        screenWidthPx = screenWidthPx,
+                        screenHeightPx = screenHeightPx
+                    )
                 } else {
-                    dispatchTap(entry.candidate.boundsCenterX, entry.candidate.boundsCenterY)
+                    false
                 }
             }
 
-            is ShutterTarget.TapPoint -> dispatchTap(target.x, target.y)
+            is ShutterTarget.TapPoint -> dispatchTap(
+                x = target.x,
+                y = target.y,
+                screenWidthPx = screenWidthPx,
+                screenHeightPx = screenHeightPx
+            )
 
             ShutterTarget.None -> false
         }
@@ -133,9 +146,24 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun dispatchTap(x: Float, y: Float): Boolean {
-        if (x < 0f || y < 0f) return false
-        val path = Path().apply { moveTo(x, y) }
+    private fun dispatchTap(
+        x: Float,
+        y: Float,
+        screenWidthPx: Int,
+        screenHeightPx: Int
+    ): Boolean {
+        if (!x.isFinite() || !y.isFinite() || x < 0f || y < 0f) return false
+        val clampedX = if (screenWidthPx > 0) {
+            x.coerceIn(0f, (screenWidthPx - 1).coerceAtLeast(0).toFloat())
+        } else {
+            x
+        }
+        val clampedY = if (screenHeightPx > 0) {
+            y.coerceIn(0f, (screenHeightPx - 1).coerceAtLeast(0).toFloat())
+        } else {
+            y
+        }
+        val path = Path().apply { moveTo(clampedX, clampedY) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, TAP_DURATION_MS)
         val gesture = GestureDescription.Builder()
             .addStroke(stroke)
@@ -158,6 +186,7 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
                 out.add(
                     CollectedNode(
                         node = node,
+                        hasNonEmptyBounds = rect.width() > 0 && rect.height() > 0,
                         candidate = ShutterNodeCandidate(
                             viewIdResourceName = node.viewIdResourceName,
                             contentDescription = node.contentDescription?.toString(),
@@ -165,7 +194,9 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
                             className = node.className?.toString(),
                             clickable = node.isClickable,
                             boundsCenterX = rect.exactCenterX(),
-                            boundsCenterY = rect.exactCenterY()
+                            boundsCenterY = rect.exactCenterY(),
+                            visibleToUser = node.isVisibleToUser,
+                            enabled = node.isEnabled
                         )
                     )
                 )
@@ -191,10 +222,12 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
 
     private data class CollectedNode(
         val node: AccessibilityNodeInfo,
+        val hasNonEmptyBounds: Boolean,
         val candidate: ShutterNodeCandidate
     )
 
     companion object {
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
         private const val MAX_TRAVERSED_NODES = 512
         private const val MAX_PARENT_WALK_DEPTH = 4
         private const val TAP_DURATION_MS = 60L

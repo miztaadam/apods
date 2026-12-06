@@ -58,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -291,6 +292,7 @@ fun HandoffSettingsScreen(
     var localNameDraft by remember(state.localDeviceName) { mutableStateOf(state.localDeviceName) }
     var advertiseIpDraft by remember(state.advertiseIp) { mutableStateOf(state.advertiseIp) }
     var importUriDraft by remember { mutableStateOf("") }
+    var isPairing by remember { mutableStateOf(false) }
     var ignoredPkgDraft by remember { mutableStateOf("") }
     var showQrCode by remember { mutableStateOf(false) }
 
@@ -780,18 +782,23 @@ fun HandoffSettingsScreen(
                 Button(
                     onClick = {
                         val raw = importUriDraft.trim()
-                        if (raw.isEmpty()) return@Button
+                        if (raw.isEmpty() || isPairing) return@Button
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        isPairing = true
                         scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                coordinator.importPairingUri(raw)
-                            }
-                            if (res.isSuccess) {
-                                importUriDraft = ""
+                            try {
+                                val res = withContext(Dispatchers.IO) {
+                                    coordinator.importPairingUri(raw)
+                                }
+                                if (res.isSuccess) {
+                                    importUriDraft = ""
+                                }
+                            } finally {
+                                isPairing = false
                             }
                         }
                     },
-                    enabled = importUriDraft.isNotBlank(),
+                    enabled = !isPairing && importUriDraft.isNotBlank(),
                     shape = CircleShape,
                     contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
                     modifier = Modifier.heightIn(min = 44.dp)
@@ -813,23 +820,25 @@ fun HandoffSettingsScreen(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 state.peers.forEach { peer ->
-                    val presence = state.peerStatuses[peer.deviceId]
-                    PeerRow(
-                        peer = peer,
-                        presence = presence,
-                        onSaveEndpoint = { newEndpoint ->
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            scope.launch { coordinator.updatePeerTailscaleIp(peer.deviceId, newEndpoint) }
-                        },
-                        onPingTap = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        },
-                        onRemove = {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            scope.launch { coordinator.removePeer(peer.deviceId) }
-                        }
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    key(peer.deviceId) {
+                        val presence = state.peerStatuses[peer.deviceId]
+                        PeerRow(
+                            peer = peer,
+                            presence = presence,
+                            onSaveEndpoint = { newEndpoint ->
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                scope.launch { coordinator.updatePeerTailscaleIp(peer.deviceId, newEndpoint) }
+                            },
+                            onPingTap = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            },
+                            onRemove = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                scope.launch { coordinator.removePeer(peer.deviceId) }
+                            }
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                    }
                 }
             }
 

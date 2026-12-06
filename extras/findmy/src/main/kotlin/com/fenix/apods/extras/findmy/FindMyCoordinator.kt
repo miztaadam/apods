@@ -390,6 +390,9 @@ class FindMyCoordinator(
 
     private fun buildInitialState(): FindMyUiState {
         val snap = engineBridge.snapshot.value
+        if (snap.connectionPhase == ConnectionPhase.READY) {
+            locationStore.shouldCaptureOnPhaseTransition(ConnectionPhase.READY)
+        }
         val initialEstimate = snap.bleRssiDbm?.let { rssi ->
             lastFedBleRssi = rssi
             lastFedBleTimestampMs = snap.bleLastSeenElapsedMs

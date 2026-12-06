@@ -188,6 +188,7 @@ class GesturesCoordinator(
     private var motionStreamActive: Boolean = false
     private var activeMotionService: SensorServiceType? = null
     private var needsCameraConfigSync: Boolean = settingsStore.cameraStemTrigger != CameraStemTrigger.OFF
+    private var cameraSubscriptionRegistered: Boolean = false
 
     private val _uiState = MutableStateFlow(
         GesturesUiState(
@@ -291,7 +292,7 @@ class GesturesCoordinator(
 
     fun saveCalibratedPoint(point: CalibratedPoint) {
         val pkg = point.packageName.trim()
-        if (pkg.isEmpty()) return
+        if (pkg.isEmpty() || !point.normalizedX.isFinite() || !point.normalizedY.isFinite()) return
         val normalized = CalibratedPoint(
             packageName = pkg,
             normalizedX = point.normalizedX.coerceIn(0f, 1f),
@@ -394,7 +395,16 @@ class GesturesCoordinator(
             isReady -> {
                 val version3 = snap.metadata?.version3.orEmpty()
                 val preferredService = RtBuddyCodec.selectMotionService(version3)
-                if (wantsMotion && !motionStreamActive) {
+                if (wantsMotion && (!motionStreamActive || activeMotionService != preferredService)) {
+                    val previousService = activeMotionService
+                    if (motionStreamActive && previousService != null && previousService != preferredService) {
+                        val stopOldPacket = RtBuddyCodec.encodeSetReportInterval(
+                            service = previousService,
+                            intervalMicros = 0L,
+                            seq = nextSeq++
+                        )
+                        sendSafely(stopOldPacket, "Failed to stop 6-DOF motion stream")
+                    }
                     val startPacket = RtBuddyCodec.encodeSetReportInterval(
                         service = preferredService,
                         intervalMicros = MOTION_INTERVAL_MICROS,
@@ -446,6 +456,7 @@ class GesturesCoordinator(
                     }
                     if (synced) {
                         needsCameraConfigSync = false
+                        cameraSubscriptionRegistered = trigger != CameraStemTrigger.OFF
                     }
                 }
             }
@@ -453,7 +464,9 @@ class GesturesCoordinator(
             phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.BLE_NEARBY -> {
                 motionStreamActive = false
                 activeMotionService = null
-                needsCameraConfigSync = _uiState.value.cameraStemTrigger != CameraStemTrigger.OFF
+                if (_uiState.value.cameraStemTrigger != CameraStemTrigger.OFF || cameraSubscriptionRegistered) {
+                    needsCameraConfigSync = true
+                }
                 detector.reset()
                 postureMonitor.resetTimer()
                 _uiState.update { it.copy(latestReading = null) }
@@ -462,7 +475,9 @@ class GesturesCoordinator(
             else -> {
                 // Transient RECONNECTING / HANDSHAKING / CONNECTING_* states pause streaming cleanly.
                 motionStreamActive = false
-                needsCameraConfigSync = _uiState.value.cameraStemTrigger != CameraStemTrigger.OFF
+                if (_uiState.value.cameraStemTrigger != CameraStemTrigger.OFF || cameraSubscriptionRegistered) {
+                    needsCameraConfigSync = true
+                }
             }
         }
 
@@ -523,11 +538,9 @@ class GesturesCoordinator(
             null
         }
 
-        val postureTriggered = if (current.postureConfig.enabled) {
-            runCatching { postureMonitor.feed(reading, current.postureConfig) }.getOrDefault(false)
-        } else {
-            false
-        }
+        val postureTriggered = runCatching {
+            postureMonitor.feed(reading, current.postureConfig)
+        }.getOrDefault(false)
 
         _uiState.update {
             it.copy(

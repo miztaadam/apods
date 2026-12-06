@@ -1289,6 +1289,206 @@ class AudioProAndTranslationTest {
         }
     }
 
+    @Test
+    fun testGeminiParseServerEventHandlesJsonNullAndPreservesWhitespaceDeltas() {
+        val nullFieldsJson = """
+            {
+              "error": { "message": null },
+              "serverContent": {
+                "inputTranscription": { "text": null },
+                "outputTranscription": { "text": null },
+                "modelTurn": {
+                  "parts": [
+                    { "text": null },
+                    { "inlineData": { "mimeType": null, "data": null } }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val parsedNull = GeminiLiveTranslationEngine.parseServerEvent(nullFieldsJson)
+        assertNull(parsedNull.errorMessage)
+        assertNull(parsedNull.inputTranscript)
+        assertNull(parsedNull.outputTranscript)
+        assertTrue(parsedNull.audioChunks.isEmpty())
+
+        val spaceDeltaJson = """
+            {
+              "serverContent": {
+                "inputTranscription": { "text": " " },
+                "outputTranscription": { "text": " " }
+              }
+            }
+        """.trimIndent()
+        val parsedSpace = GeminiLiveTranslationEngine.parseServerEvent(spaceDeltaJson)
+        assertEquals(" ", parsedSpace.inputTranscript)
+        assertEquals(" ", parsedSpace.outputTranscript)
+
+        val builder = StringBuilder()
+        GeminiLiveTranslationEngine.appendTranscriptDelta(builder, " ")
+        assertEquals("", builder.toString())
+        GeminiLiveTranslationEngine.appendTranscriptDelta(builder, "Hello")
+        GeminiLiveTranslationEngine.appendTranscriptDelta(builder, parsedSpace.outputTranscript!!)
+        GeminiLiveTranslationEngine.appendTranscriptDelta(builder, "world")
+        assertEquals("Hello world", builder.toString())
+    }
+
+    @Test
+    fun testAirPodsDisconnectWhileSpeakingClearsSpeakHoldAndUnmutesPhoneListenMic() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val transport = FakeTranslationTransport()
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
+
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { "test-gemini-key" },
+            foregroundStateProvider = ForegroundStateProvider { true },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        assertTrue(coordinator.startTranslation(isForeground = true))
+        runCurrent()
+        assertTrue(coordinator.uiState.value.isPhoneMicActive)
+
+        assertTrue(coordinator.startSpeaking())
+        runCurrent()
+        assertTrue(coordinator.uiState.value.isSpeakingToPhoneSpeaker)
+        assertTrue(coordinator.uiState.value.isAirPodsMicStreaming)
+
+        // While speaking, phone listen mic is muted.
+        audioRouter.emitPhoneMicPcm(byteArrayOf(1, 2, 3, 4))
+        runCurrent()
+        assertEquals(0, geminiEngine.listenPcmChunks.size)
+
+        // AirPods disconnect mid-speak -> speak hold must clear so phone listen mic unmutes!
+        transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+        runCurrent()
+        assertTrue(coordinator.uiState.value.isActive)
+        assertFalse(coordinator.uiState.value.isAirPodsMicStreaming)
+        assertFalse(coordinator.uiState.value.isSpeakingToPhoneSpeaker)
+
+        audioRouter.emitPhoneMicPcm(byteArrayOf(5, 6, 7, 8))
+        runCurrent()
+        assertEquals(1, geminiEngine.listenPcmChunks.size)
+        assertArrayEquals(byteArrayOf(5, 6, 7, 8), geminiEngine.listenPcmChunks.single())
+    }
+
+    @Test
+    fun testWavRecorderPlaybackTokenAndHeaderOverflowClampAndOfflineWavOverflowSafety() = runTest {
+        // 1. WAV header clamps dataBytes to MAX_WAV_DATA_BYTES so chunkSize never overflows negative.
+        val maxHeader = WavRecorder.buildWavHeader(dataBytes = Int.MAX_VALUE)
+        val headerBuf = ByteBuffer.wrap(maxHeader).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(Int.MAX_VALUE, headerBuf.getInt(4))
+        assertEquals(WavRecorder.MAX_WAV_DATA_BYTES, headerBuf.getInt(40))
+
+        // 2. extractPcmFromWavBytes rejects overflow chunkSize safely without throwing.
+        val malformedWav = ByteArray(20)
+        "RIFF".toByteArray(Charsets.US_ASCII).copyInto(malformedWav, 0)
+        "WAVE".toByteArray(Charsets.US_ASCII).copyInto(malformedWav, 8)
+        "data".toByteArray(Charsets.US_ASCII).copyInto(malformedWav, 12)
+        ByteBuffer.wrap(malformedWav, 16, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(Int.MAX_VALUE)
+        assertNull(OfflineMlKitTranslationEngine.extractPcmFromWavBytes(malformedWav))
+
+        // 3. OfflineTtsSynthesizer.shutdown() immediately unblocks pending ensureInitialized().
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val synth = OfflineMlKitTranslationEngine.OfflineTtsSynthesizer(
+            context = null,
+            ioDispatcher = dispatcher,
+            mainDispatcher = dispatcher,
+            engineFactory = { _, _ ->
+                // Never invokes onInit callback.
+                object : OfflineMlKitTranslationEngine.TtsEngineAdapter {
+                    override fun setLanguage(locale: Locale): Int = TextToSpeech.LANG_AVAILABLE
+                    override fun synthesizeToFile(text: String, params: Bundle, file: File, utteranceId: String): Int =
+                        TextToSpeech.SUCCESS
+                    override fun stop() = Unit
+                    override fun shutdown() = Unit
+                }
+            }
+        )
+        var initResult: Boolean? = null
+        val initJob = launch {
+            initResult = synth.ensureInitialized()
+        }
+        runCurrent()
+        synth.shutdown()
+        runCurrent()
+        initJob.join()
+        assertEquals(false, initResult)
+
+        // 4. WavRecorder playbackToken prevents an earlier stopped playback's finally from clearing a restarted playback.
+        val transport = FakeTranslationTransport()
+        val rec = SavedRecording(
+            id = "rec-1",
+            fileName = "apods_64khz_test.wav",
+            filePath = "/tmp/apods_64khz_test.wav",
+            sizeBytes = 1024L,
+            durationMs = 500L,
+            createdAtEpochMs = 1_700_000_000_000L
+        )
+        val firstPlayGate = CompletableDeferred<Unit>()
+        val secondPlayGate = CompletableDeferred<Unit>()
+        var playAttempt = 0
+        val player = object : WavAudioPlayer {
+            override suspend fun playWavFile(filePath: String) {
+                playAttempt++
+                if (playAttempt == 1) {
+                    firstPlayGate.await()
+                } else {
+                    secondPlayGate.await()
+                }
+            }
+
+            override fun stop() = Unit
+        }
+        val recorder = WavRecorder(
+            transport = object : RecorderTransport {
+                override val snapshot = transport.snapshot
+                override val events = transport.events
+                override suspend fun sendPacket(raw: ByteArray): Boolean = transport.sendPacket(raw)
+            },
+            storage = object : RecordingStorage {
+                override fun openSession(fileName: String, createdAtEpochMs: Long): RecordingSessionWriter =
+                    object : RecordingSessionWriter {
+                        override fun appendPcm(pcmBytes: ByteArray) = Unit
+                        override fun finish(): SavedRecording? = null
+                        override fun abort() = Unit
+                    }
+
+                override fun listRecordings(): List<SavedRecording> = listOf(rec)
+                override fun deleteRecording(recording: SavedRecording): Boolean = true
+            },
+            player = player,
+            decoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        recorder.togglePlayback(rec) // start #1
+        runCurrent()
+        assertEquals(rec.id, recorder.uiState.value.playingFileId)
+
+        recorder.togglePlayback(rec) // stop #1
+        recorder.togglePlayback(rec) // start #2 on same recording ID
+        runCurrent()
+        firstPlayGate.complete(Unit)
+        runCurrent()
+        assertEquals(rec.id, recorder.uiState.value.playingFileId)
+
+        secondPlayGate.complete(Unit)
+        runCurrent()
+        assertNull(recorder.uiState.value.playingFileId)
+    }
+
     private fun shortsToLeBytes(samples: ShortArray): ByteArray {
         val out = ByteArray(samples.size * 2)
         for (i in samples.indices) {

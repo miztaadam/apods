@@ -89,7 +89,7 @@ class AndroidGesturesSettingsStore(context: Context) : GesturesSettingsStore {
 
     override fun saveCalibratedPoint(point: CalibratedPoint) {
         val pkg = point.packageName.trim()
-        if (pkg.isEmpty()) return
+        if (pkg.isEmpty() || !point.normalizedX.isFinite() || !point.normalizedY.isFinite()) return
         val clamped = CalibratedPoint(
             packageName = pkg,
             normalizedX = point.normalizedX.coerceIn(0f, 1f),

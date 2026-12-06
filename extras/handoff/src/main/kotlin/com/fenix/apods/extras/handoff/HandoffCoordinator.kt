@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 interface HandoffEngineBridge {
     val snapshot: StateFlow<ApodsSnapshot>
@@ -188,10 +189,13 @@ class HandoffUndoReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != ACTION_UNDO_HANDOFF) return
         val coordinator = HandoffUndoBridge.activeCoordinator ?: return
+        val preferredPeerId = intent.getStringExtra(EXTRA_PEER_DEVICE_ID)
         val pendingResult = goAsync()
         HandoffUndoBridge.receiverScope.launch {
             try {
-                coordinator.undoLastHandoff()
+                withTimeoutOrNull(UNDO_RECEIVER_TIMEOUT_MS) {
+                    coordinator.undoLastHandoff(preferredPeerDeviceId = preferredPeerId)
+                }
             } catch (_: Throwable) {
                 // Keep receiver crash-free across transient state/BT errors.
             } finally {
@@ -203,6 +207,7 @@ class HandoffUndoReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_UNDO_HANDOFF = "com.fenix.apods.extras.handoff.ACTION_UNDO_HANDOFF"
         const val EXTRA_PEER_DEVICE_ID = "extra_peer_device_id"
+        private const val UNDO_RECEIVER_TIMEOUT_MS = 8_000L
     }
 }
 
@@ -272,13 +277,17 @@ class HandoffCoordinator(
         data class DisconnectOnly(val seq: Long) : IncomingEffect
     }
 
+    private val lifecycleLock = Any()
     private val stateMutex = Mutex()
     private val detector = MediaGrabDetector(clock = clock, debounceMs = debounceMs)
 
     private var started = false
     private var observerJobs = mutableListOf<Job>()
+    @Volatile
     private var debounceJob: Job? = null
+    @Volatile
     private var outgoingGrabTimeoutJob: Job? = null
+    @Volatile
     private var cooldownResetJob: Job? = null
 
     private var actionSeq: Long = 0L
@@ -297,87 +306,89 @@ class HandoffCoordinator(
     }
 
     fun start() {
-        if (started) return
-        started = true
-        if (registerUndoReceiver) {
-            HandoffUndoBridge.activeCoordinator = this
-        }
-        peerTransport.start()
-        playbackProvider.registerListener {
-            scope.launch {
-                evaluatePlaybackNow()
+        synchronized(lifecycleLock) {
+            if (started) return
+            started = true
+            if (registerUndoReceiver) {
+                HandoffUndoBridge.activeCoordinator = this
             }
-        }
+            peerTransport.start()
+            playbackProvider.registerListener {
+                scope.launch {
+                    evaluatePlaybackNow()
+                }
+            }
 
-        observerJobs += scope.launch {
-            peerTransport.incomingMessages.collect { incoming ->
-                try {
-                    val effect = stateMutex.withLock {
-                        handleIncomingMessageLocked(incoming)
-                    }
-                    executeIncomingEffect(effect)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    _uiState.update {
-                        it.copy(statusMessage = "Handoff packet error: ${t.message ?: "unknown"}")
-                    }
-                }
-            }
-        }
-        observerJobs += scope.launch {
-            peerTransport.peerStatuses.collect { statuses ->
-                _uiState.update { it.copy(peerStatuses = statuses) }
-            }
-        }
-        observerJobs += scope.launch {
-            pairingStore.state.collect { pState ->
-                _uiState.update { current ->
-                    current.copy(
-                        handoffEnabled = pState.handoffEnabled,
-                        localDeviceId = pState.localDeviceId,
-                        localDeviceName = pState.localDeviceName,
-                        peers = pState.peers,
-                        ignoredPackages = pState.ignoredPackages
-                    )
-                }
-            }
-        }
-        observerJobs += scope.launch {
-            var prevHolding = holdsAudio()
-            engineBridge.snapshot.collect { snap ->
-                val holding = isPhaseHoldingAudio(snap.connectionPhase)
-                val inCall = engineBridge.isInVoiceCall()
-                val transitionedToHolding = !prevHolding && holding
-                prevHolding = holding
-                if (transitionedToHolding) {
-                    stateMutex.withLock {
-                        val hadUndo = clearUndoBannerLocked()
+            observerJobs += scope.launch {
+                peerTransport.incomingMessages.collect { incoming ->
+                    try {
+                        val effect = stateMutex.withLock {
+                            handleIncomingMessageLocked(incoming)
+                        }
+                        executeIncomingEffect(effect)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
                         _uiState.update {
-                            if (hadUndo) {
-                                it.copy(
-                                    localHoldsAudio = holding,
-                                    localInVoiceCall = inCall,
-                                    movedToPeerId = null,
-                                    movedToPeerName = null,
-                                    canUndo = false,
-                                    isCooldownActive = isInCooldown(clock.elapsedRealtimeMs())
-                                )
-                            } else {
-                                it.copy(
-                                    localHoldsAudio = holding,
-                                    localInVoiceCall = inCall,
-                                    isCooldownActive = isInCooldown(clock.elapsedRealtimeMs())
-                                )
-                            }
+                            it.copy(statusMessage = "Handoff packet error: ${t.message ?: "unknown"}")
                         }
                     }
-                } else {
-                    _uiState.update {
-                        it.copy(
-                            localHoldsAudio = holding,
-                            localInVoiceCall = inCall
+                }
+            }
+            observerJobs += scope.launch {
+                peerTransport.peerStatuses.collect { statuses ->
+                    _uiState.update { it.copy(peerStatuses = statuses) }
+                }
+            }
+            observerJobs += scope.launch {
+                pairingStore.state.collect { pState ->
+                    _uiState.update { current ->
+                        current.copy(
+                            handoffEnabled = pState.handoffEnabled,
+                            localDeviceId = pState.localDeviceId,
+                            localDeviceName = pState.localDeviceName,
+                            peers = pState.peers,
+                            ignoredPackages = pState.ignoredPackages
                         )
+                    }
+                }
+            }
+            observerJobs += scope.launch {
+                var prevHolding = holdsAudio()
+                engineBridge.snapshot.collect { snap ->
+                    val holding = isPhaseHoldingAudio(snap.connectionPhase)
+                    val inCall = engineBridge.isInVoiceCall()
+                    val transitionedToHolding = !prevHolding && holding
+                    prevHolding = holding
+                    if (transitionedToHolding) {
+                        stateMutex.withLock {
+                            val hadUndo = clearUndoBannerLocked()
+                            _uiState.update {
+                                if (hadUndo) {
+                                    it.copy(
+                                        localHoldsAudio = holding,
+                                        localInVoiceCall = inCall,
+                                        movedToPeerId = null,
+                                        movedToPeerName = null,
+                                        canUndo = false,
+                                        isCooldownActive = isInCooldown(clock.elapsedRealtimeMs())
+                                    )
+                                } else {
+                                    it.copy(
+                                        localHoldsAudio = holding,
+                                        localInVoiceCall = inCall,
+                                        isCooldownActive = isInCooldown(clock.elapsedRealtimeMs())
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                localHoldsAudio = holding,
+                                localInVoiceCall = inCall
+                            )
+                        }
                     }
                 }
             }
@@ -385,21 +396,23 @@ class HandoffCoordinator(
     }
 
     fun stop() {
-        if (!started) return
-        started = false
-        if (registerUndoReceiver && HandoffUndoBridge.activeCoordinator === this) {
-            HandoffUndoBridge.activeCoordinator = null
+        synchronized(lifecycleLock) {
+            if (!started) return
+            started = false
+            if (registerUndoReceiver && HandoffUndoBridge.activeCoordinator === this) {
+                HandoffUndoBridge.activeCoordinator = null
+            }
+            debounceJob?.cancel()
+            debounceJob = null
+            outgoingGrabTimeoutJob?.cancel()
+            outgoingGrabTimeoutJob = null
+            cooldownResetJob?.cancel()
+            cooldownResetJob = null
+            observerJobs.forEach { it.cancel() }
+            observerJobs.clear()
+            runCatching { playbackProvider.unregisterListener() }
+            runCatching { peerTransport.stop() }
         }
-        debounceJob?.cancel()
-        debounceJob = null
-        outgoingGrabTimeoutJob?.cancel()
-        outgoingGrabTimeoutJob = null
-        cooldownResetJob?.cancel()
-        cooldownResetJob = null
-        observerJobs.forEach { it.cancel() }
-        observerJobs.clear()
-        runCatching { playbackProvider.unregisterListener() }
-        runCatching { peerTransport.stop() }
     }
 
     suspend fun evaluatePlaybackNow() {
@@ -458,14 +471,32 @@ class HandoffCoordinator(
         executeGrabPlan(plan)
     }
 
-    suspend fun undoLastHandoff(): Boolean {
+    suspend fun undoLastHandoff(preferredPeerDeviceId: String? = null): Boolean {
         var targetPeerId: String? = null
         var undoMsg: HandoffMessage? = null
         var undoSeq = 0L
         var undoCandidate: GrabCandidate? = null
 
         stateMutex.withLock {
+            if (holdsAudio()) {
+                clearUndoBannerLocked()
+                _uiState.update {
+                    it.copy(
+                        movedToPeerId = null,
+                        movedToPeerName = null,
+                        canUndo = false,
+                        statusMessage = "AirPods are already active on this phone"
+                    )
+                }
+                return@withLock
+            }
+
+            val pState = pairingStore.state.value
+            val validPreferredPeer = preferredPeerDeviceId
+                ?.trim()
+                ?.takeIf { id -> id.isNotEmpty() && pState.peers.any { it.deviceId == id } }
             val resolvedPeer = lastMovedToPeerId
+                ?: validPreferredPeer
                 ?: peerTransport.peerStatuses.value.values.firstOrNull { it.holdsAudio }?.deviceId
                 ?: return@withLock
 
@@ -477,7 +508,6 @@ class HandoffCoordinator(
             outgoingGrabTimeoutJob = null
 
             val nowWall = wallClockEpochMs()
-            val pState = pairingStore.state.value
             val candidate = GrabCandidate(
                 reason = GrabReason.MANUAL,
                 timestampEpochMs = nowWall,
@@ -539,9 +569,13 @@ class HandoffCoordinator(
     }
 
     fun dismissUndoBanner() {
-        clearUndoBannerLocked()
         _uiState.update {
             it.copy(movedToPeerId = null, movedToPeerName = null, canUndo = false)
+        }
+        scope.launch {
+            stateMutex.withLock {
+                clearUndoBannerLocked()
+            }
         }
     }
 
@@ -557,9 +591,15 @@ class HandoffCoordinator(
         pairingStore.setHandoffEnabled(enabled)
         _uiState.update { it.copy(handoffEnabled = enabled) }
         if (!enabled) {
-            debounceJob?.cancel()
-            debounceJob = null
-            detector.reset()
+            scope.launch {
+                stateMutex.withLock {
+                    if (!pairingStore.state.value.handoffEnabled) {
+                        debounceJob?.cancel()
+                        debounceJob = null
+                        detector.reset()
+                    }
+                }
+            }
         }
     }
 
@@ -939,6 +979,7 @@ class HandoffCoordinator(
 
     private fun handleIncomingUndoLocked(msg: HandoffMessage, nowElapsed: Long): IncomingEffect {
         val seq = ++actionSeq
+        val wasHolding = holdsAudio()
         pendingOutgoingGrab = null
         outgoingGrabTimeoutJob?.cancel()
         outgoingGrabTimeoutJob = null
@@ -949,7 +990,9 @@ class HandoffCoordinator(
 
         clearUndoBannerLocked()
 
-        engineBridge.pauseLocalMedia()
+        if (wasHolding) {
+            engineBridge.pauseLocalMedia()
+        }
         val reply = buildReplyMessageLocked(
             type = HandoffMessageType.RELEASED,
             reason = msg.reason,
@@ -965,7 +1008,11 @@ class HandoffCoordinator(
                 statusMessage = "Moved back to ${msg.senderName}"
             )
         }
-        return IncomingEffect.DisconnectAndReply(seq, msg.senderDeviceId, reply)
+        return if (wasHolding) {
+            IncomingEffect.DisconnectAndReply(seq, msg.senderDeviceId, reply)
+        } else {
+            IncomingEffect.SendReply(msg.senderDeviceId, reply)
+        }
     }
 
     private suspend fun executeIncomingEffect(effect: IncomingEffect) {

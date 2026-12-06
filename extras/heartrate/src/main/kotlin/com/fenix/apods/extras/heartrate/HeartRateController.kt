@@ -12,6 +12,7 @@ import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import com.fenix.apods.protocol.rtbuddy.proto.SensorServiceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class HeartRateStatus {
     IDLE,
@@ -99,6 +101,13 @@ class HeartRateController(
     val uiState: StateFlow<HeartRateUiState> = _uiState.asStateFlow()
 
     init {
+        scope.launch {
+            stateMutex.withLock {
+                if (!isMonitoring && activeSessionId == null) {
+                    runCatching { repository.closeOrphanedSessions(clockEpochMs()) }
+                }
+            }
+        }
         observeConnectionSnapshot()
         observeHeartRateEvents()
         observeHistory()
@@ -143,35 +152,35 @@ class HeartRateController(
             return false
         }
 
-        var storageError: String? = null
-        val sessionId = try {
-            repository.startSession(clockEpochMs())
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            storageError = "Heart rate history unavailable: ${t.message ?: "storage error"}"
-            null
-        }
+        withContext(NonCancellable) {
+            var storageError: String? = null
+            val sessionId = try {
+                repository.startSession(clockEpochMs())
+            } catch (t: Throwable) {
+                storageError = "Heart rate history unavailable: ${t.message ?: "storage error"}"
+                null
+            }
 
-        isMonitoring = true
-        needsSensorRestart = false
-        activeSessionId = sessionId
-        activeService = service
-        sessionSampleCount = 0
-        sessionSampleSum = 0L
-        sessionMin = null
-        sessionMax = null
+            isMonitoring = true
+            needsSensorRestart = false
+            activeSessionId = sessionId
+            activeService = service
+            sessionSampleCount = 0
+            sessionSampleSum = 0L
+            sessionMin = null
+            sessionMax = null
 
-        _uiState.update {
-            it.copy(
-                status = HeartRateStatus.WAITING_FOR_SENSOR,
-                currentBpm = null,
-                sessionMinBpm = null,
-                sessionAvgBpm = null,
-                sessionMaxBpm = null,
-                statusMessage = storageError,
-                isAirPodsReady = true
-            )
+            _uiState.update {
+                it.copy(
+                    status = HeartRateStatus.WAITING_FOR_SENSOR,
+                    currentBpm = null,
+                    sessionMinBpm = null,
+                    sessionAvgBpm = null,
+                    sessionMaxBpm = null,
+                    statusMessage = storageError,
+                    isAirPodsReady = true
+                )
+            }
         }
         true
     }
@@ -188,31 +197,31 @@ class HeartRateController(
         activeSessionId = null
         activeService = null
 
-        var stopError: String? = null
-        if (snap.connectionPhase == ConnectionPhase.READY) {
-            val stopPacket = RtBuddyCodec.encodeSetReportInterval(service, 0L, nextSeq++)
-            try {
-                if (!transport.sendPacket(stopPacket)) {
-                    stopError = "AirPods did not confirm heart rate sensor stop"
+        withContext(NonCancellable) {
+            var stopError: String? = null
+            if (snap.connectionPhase == ConnectionPhase.READY) {
+                val stopPacket = RtBuddyCodec.encodeSetReportInterval(service, 0L, nextSeq++)
+                try {
+                    if (!transport.sendPacket(stopPacket)) {
+                        stopError = "AirPods did not confirm heart rate sensor stop"
+                    }
+                } catch (t: Throwable) {
+                    stopError = "Failed to stop sensor cleanly: ${t.message ?: "transport error"}"
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                stopError = "Failed to stop sensor cleanly: ${t.message ?: "transport error"}"
             }
-        }
 
-        val closeError = closeSessionSafely(sessionId, "Failed to close session record")
-        stopError = stopError ?: closeError
+            val closeError = closeSessionSafely(sessionId, "Failed to close session record")
+            stopError = stopError ?: closeError
 
-        val isReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
-        _uiState.update {
-            it.copy(
-                status = if (isReady) HeartRateStatus.IDLE else HeartRateStatus.DISCONNECTED,
-                currentBpm = null,
-                isAirPodsReady = isReady,
-                statusMessage = stopError ?: it.statusMessage
-            )
+            val isReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
+            _uiState.update {
+                it.copy(
+                    status = if (isReady) HeartRateStatus.IDLE else HeartRateStatus.DISCONNECTED,
+                    currentBpm = null,
+                    isAirPodsReady = isReady,
+                    statusMessage = stopError ?: it.statusMessage
+                )
+            }
         }
         true
     }
@@ -258,11 +267,13 @@ class HeartRateController(
             val writeResult = healthConnect.writeHeartRateSamples(unsynced)
             if (writeResult.isSuccess) {
                 val syncedCount = writeResult.getOrDefault(unsynced.size)
-                repository.markSynced(unsynced.map { it.id })
-                _uiState.update {
-                    it.copy(
-                        statusMessage = "Synced $syncedCount heart rate reading${if (syncedCount == 1) "" else "s"} to Health Connect"
-                    )
+                withContext(NonCancellable) {
+                    repository.markSynced(unsynced.map { it.id })
+                    _uiState.update {
+                        it.copy(
+                            statusMessage = "Synced $syncedCount heart rate reading${if (syncedCount == 1) "" else "s"} to Health Connect"
+                        )
+                    }
                 }
                 SyncResult.Success(syncedCount)
             } else {
@@ -404,6 +415,30 @@ class HeartRateController(
                     }
                 }
                 return@withLock
+            }
+
+            val preferredService = RtBuddyCodec.selectHeartRateService(version3.orEmpty())
+            if (isMonitoring &&
+                !needsSensorRestart &&
+                sessionSampleCount == 0 &&
+                activeService != null &&
+                activeService != preferredService
+            ) {
+                val switchPacket = RtBuddyCodec.encodeSetReportInterval(
+                    preferredService,
+                    REPORT_INTERVAL_MICROS,
+                    nextSeq++
+                )
+                val switched = try {
+                    transport.sendPacket(switchPacket)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    false
+                }
+                if (switched) {
+                    activeService = preferredService
+                }
             }
 
             _uiState.update { current ->

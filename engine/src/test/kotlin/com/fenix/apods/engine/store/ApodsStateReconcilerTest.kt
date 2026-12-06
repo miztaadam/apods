@@ -458,6 +458,79 @@ class ApodsStateReconcilerTest {
         job.cancel()
     }
 
+    @Test
+    fun testDisconnectResetsConversationSpeakingLevelSoReconnectReDucks() = runTest {
+        val clock = FakeMonotonicClock(elapsedMs = 1_000L)
+        val reconciler = ApodsStateReconciler(clock = clock)
+        val effects = mutableListOf<ReconcilerEffect>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            reconciler.effects.collect { effects.add(it) }
+        }
+
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        reconciler.onAacpEvent(AacpEvent.ConversationAwareness(speakingLevel = 1))
+        assertEquals(1, reconciler.snapshot.value.conversationSpeakingLevel)
+        assertEquals(listOf(ReconcilerEffect.ConversationLevelChanged(1)), effects)
+
+        // Disconnect while speaking must reset conversationSpeakingLevel back to idle (9).
+        effects.clear()
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+        assertEquals(9, reconciler.snapshot.value.conversationSpeakingLevel)
+
+        // Reconnect and speak again -> must emit ConversationLevelChanged(1) cleanly.
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        reconciler.onAacpEvent(AacpEvent.ConversationAwareness(speakingLevel = 1))
+        assertEquals(listOf(ReconcilerEffect.ConversationLevelChanged(1)), effects)
+
+        job.cancel()
+    }
+
+    @Test
+    fun testFreshInEarStillTriggersAutoConnectWhenLidOpenIsWithinCooldown() = runTest {
+        val clock = FakeMonotonicClock(elapsedMs = 10_000L)
+        val reconciler = ApodsStateReconciler(
+            clock = clock,
+            bleStaleTimeoutMs = 5_000L,
+            lidPopupCooldownMs = 8_000L
+        )
+        reconciler.setTargetDevice("AA:BB:CC:DD:EE:FF", "Alex's Pro 3")
+
+        val effects = mutableListOf<ReconcilerEffect>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            reconciler.effects.collect { effects.add(it) }
+        }
+
+        val lidOpenAd = BleAdResult(
+            batteries = emptyList(),
+            leftInEar = false,
+            rightInEar = false,
+            lidOpen = true,
+            primaryIsLeft = true,
+            modelId = 0x2720,
+            source = DataSource.BLE_BUDS
+        )
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", lidOpenAd, -45)
+        assertEquals(2, effects.size)
+
+        // Close lid, then within 8s cooldown re-open lid AND place left bud in ear simultaneously.
+        effects.clear()
+        clock.elapsedMs = 11_000L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", lidOpenAd.copy(lidOpen = false), -45)
+
+        clock.elapsedMs = 13_000L
+        reconciler.onBleAdvertisement(
+            "AA:BB:CC:DD:EE:FF",
+            lidOpenAd.copy(lidOpen = true, leftInEar = true),
+            -44
+        )
+        assertEquals(
+            listOf(ReconcilerEffect.TriggerAutoConnect("AA:BB:CC:DD:EE:FF", "ear_detected")),
+            effects
+        )
+
+        job.cancel()
+    }
+
     private fun hex(s: String): ByteArray {
         val clean = s.replace(" ", "")
         return ByteArray(clean.length / 2) { idx ->

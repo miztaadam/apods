@@ -1168,4 +1168,105 @@ class HandoffCoordinatorTest {
         runCurrent()
         assertEquals(2, engineA.connectCalls)
     }
+
+    @Test
+    fun testUndoWithPreferredPeerDeviceIdWorksAfterColdRestartAndNonHoldingUndoSkipsDisconnect() = runTest {
+        val clock = MonotonicClock { testScheduler.currentTime }
+        val wallClock = { 1_700_000_000_000L + testScheduler.currentTime }
+        val peerA = PairedPeer("phone-a", "Find X9 Ultra", tailscaleIp = "100.64.0.1")
+        val peerB = PairedPeer("phone-b", "Find X10 Pro Max", tailscaleIp = "100.64.0.2")
+
+        val storeA = PeerPairingStore(
+            persistence = InMemoryPeerConfigPersistence(
+                localDeviceId = peerA.deviceId,
+                localDeviceName = peerA.displayName,
+                initialPeers = listOf(peerB)
+            ),
+            secretStore = InMemoryHandoffSecretStore()
+        )
+        val engineA = FakeHandoffEngineBridge(initialPhase = ConnectionPhase.DISCONNECTED)
+        val playbackA = FakeMediaPlaybackStateProvider()
+        val bannerA = FakeHandoffNotificationBanner()
+        val incomingA = MutableSharedFlow<IncomingPeerMessage>(extraBufferCapacity = 16)
+        val sentFromA = mutableListOf<Pair<String, HandoffMessage>>()
+        val coldTransport = object : PeerTransport {
+            override val incomingMessages: SharedFlow<IncomingPeerMessage> = incomingA.asSharedFlow()
+            override val peerStatuses: StateFlow<Map<String, PeerPresence>> = MutableStateFlow(emptyMap())
+            override suspend fun sendToPeer(peerDeviceId: String, message: HandoffMessage): Boolean {
+                sentFromA += peerDeviceId to message
+                return true
+            }
+            override suspend fun broadcast(message: HandoffMessage): Int = 0
+            override fun start() = Unit
+            override fun stop() = Unit
+        }
+
+        val coordA = HandoffCoordinator(
+            engineBridge = engineA,
+            pairingStore = storeA,
+            playbackProvider = playbackA,
+            peerTransport = coldTransport,
+            notificationBanner = bannerA,
+            scope = backgroundScope,
+            clock = clock,
+            wallClockEpochMs = wallClock
+        )
+        coordA.start()
+        runCurrent()
+
+        // Unpaired preferredPeerDeviceId must be ignored.
+        assertFalse(coordA.undoLastHandoff(preferredPeerDeviceId = "unknown-peer"))
+        assertTrue(sentFromA.isEmpty())
+
+        // Cold-start notification tap passes paired preferredPeerDeviceId even when peerStatuses is empty.
+        assertTrue(coordA.undoLastHandoff(preferredPeerDeviceId = peerB.deviceId))
+        runCurrent()
+        assertEquals(1, sentFromA.size)
+        assertEquals(peerB.deviceId, sentFromA.single().first)
+        assertEquals(HandoffMessageType.UNDO_HANDOFF, sentFromA.single().second.type)
+        assertEquals(0, engineA.connectCalls)
+
+        // Peer replies RELEASED -> connects cleanly.
+        incomingA.emit(
+            IncomingPeerMessage(
+                message = HandoffMessage(
+                    type = HandoffMessageType.RELEASED,
+                    senderDeviceId = peerB.deviceId,
+                    senderName = peerB.displayName,
+                    airPodsMac = "AA:BB:CC:DD:EE:FF",
+                    reason = GrabReason.MANUAL,
+                    timestampEpochMs = wallClock(),
+                    nonce = HandoffSigner.generateNonce()
+                )
+            )
+        )
+        runCurrent()
+        assertEquals(1, engineA.connectCalls)
+        assertEquals(ConnectionPhase.READY, engineA.snapshot.value.connectionPhase)
+
+        // Calling undoLastHandoff when already holding audio returns false without sending UNDO_HANDOFF.
+        assertFalse(coordA.undoLastHandoff(preferredPeerDeviceId = peerB.deviceId))
+        assertEquals(1, sentFromA.count { it.second.type == HandoffMessageType.UNDO_HANDOFF })
+
+        // Receiving UNDO_HANDOFF when NOT holding audio replies RELEASED without pausing or disconnecting.
+        engineA.setPhase(ConnectionPhase.DISCONNECTED)
+        runCurrent()
+        incomingA.emit(
+            IncomingPeerMessage(
+                message = HandoffMessage(
+                    type = HandoffMessageType.UNDO_HANDOFF,
+                    senderDeviceId = peerB.deviceId,
+                    senderName = peerB.displayName,
+                    airPodsMac = "AA:BB:CC:DD:EE:FF",
+                    reason = GrabReason.MANUAL,
+                    timestampEpochMs = wallClock(),
+                    nonce = HandoffSigner.generateNonce()
+                )
+            )
+        )
+        runCurrent()
+        assertEquals(0, engineA.pauseMediaCalls)
+        assertEquals(0, engineA.disconnectCalls)
+        assertEquals(1, sentFromA.count { it.second.type == HandoffMessageType.RELEASED })
+    }
 }

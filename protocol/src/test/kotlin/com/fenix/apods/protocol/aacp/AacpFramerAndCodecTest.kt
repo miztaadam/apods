@@ -297,6 +297,38 @@ class AacpFramerAndCodecTest {
     }
 
     @Test
+    fun testDecodeCustomEqClampsOutOfRangeAndAccommodationRejectsNonFiniteFloats() {
+        val outOfRangeEq = hex("0400040063000296FF2A") // low=150, mid=255, high=42
+        val decodedEq = AacpPacketCodec.decode(outOfRangeEq) as AacpEvent.CustomEqReceived
+        assertEquals(CustomEq(enabled = true, low = 100, mid = 100, high = 42), decodedEq.eq)
+
+        val validAcc = HeadphoneAccommodation(
+            eq = floatArrayOf(1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f),
+            mediaEnabled = true,
+            phoneEnabled = true
+        )
+        val corruptedAccBytes = AacpPacketCodec.encodeHeadphoneAccommodation(validAcc)
+        val nanBits = Float.NaN.toRawBits()
+        corruptedAccBytes[12] = (nanBits and 0xFF).toByte()
+        corruptedAccBytes[13] = ((nanBits ushr 8) and 0xFF).toByte()
+        corruptedAccBytes[14] = ((nanBits ushr 16) and 0xFF).toByte()
+        corruptedAccBytes[15] = ((nanBits ushr 24) and 0xFF).toByte()
+        assertTrue(AacpPacketCodec.decode(corruptedAccBytes) is AacpEvent.Unknown)
+
+        val sanitizedBytes = AacpPacketCodec.encodeHeadphoneAccommodation(
+            HeadphoneAccommodation(
+                eq = floatArrayOf(Float.NaN, Float.POSITIVE_INFINITY, 1.5f, 0f, 0f, 0f, 0f, 0f),
+                mediaEnabled = true,
+                phoneEnabled = false
+            )
+        )
+        val sanitizedDecoded = AacpPacketCodec.decode(sanitizedBytes) as AacpEvent.HeadphoneAccommodationReceived
+        assertEquals(0f, sanitizedDecoded.accommodation.eq[0], 0f)
+        assertEquals(0f, sanitizedDecoded.accommodation.eq[1], 0f)
+        assertEquals(1.5f, sanitizedDecoded.accommodation.eq[2], 0f)
+    }
+
+    @Test
     fun testDecodeStemPress() {
         val cases = listOf(
             hex("0400040019000501") to StemPressEvent(StemPressType.SINGLE, PodSide.LEFT),

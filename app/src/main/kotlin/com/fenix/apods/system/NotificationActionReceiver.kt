@@ -20,21 +20,23 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
         receiverScope.launch {
             try {
-                when (action) {
-                    ACTION_SET_LISTENING_MODE -> {
-                        val wireByte = intent.getByteExtra(EXTRA_LISTENING_MODE_BYTE, 0)
-                        val mode = ListeningMode.fromWireByte(wireByte)
-                        if (mode != null) {
-                            engine.setListeningMode(mode)
+                runCatching {
+                    when (action) {
+                        ACTION_SET_LISTENING_MODE -> {
+                            val wireByte = intent.getByteExtra(EXTRA_LISTENING_MODE_BYTE, 0)
+                            val mode = ListeningMode.fromWireByte(wireByte)
+                            if (mode != null) {
+                                engine.setListeningMode(mode)
+                            }
                         }
-                    }
 
-                    ACTION_CONNECT -> {
-                        engine.connect()
-                    }
+                        ACTION_CONNECT -> {
+                            engine.connect()
+                        }
 
-                    ACTION_DISCONNECT -> {
-                        engine.disconnect()
+                        ACTION_DISCONNECT -> {
+                            engine.disconnect()
+                        }
                     }
                 }
             } finally {
@@ -49,6 +51,8 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val ACTION_DISCONNECT = "com.fenix.apods.action.DISCONNECT"
         const val EXTRA_LISTENING_MODE_BYTE = "extra_listening_mode_byte"
 
-        private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        private val receiverScope: CoroutineScope by lazy {
+            CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        }
     }
 }

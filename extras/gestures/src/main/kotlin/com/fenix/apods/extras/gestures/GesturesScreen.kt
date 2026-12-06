@@ -735,8 +735,11 @@ private fun TiltHorizonGauge(
 
     Box(
         modifier = modifier.drawWithCache {
-            val center = Offset(size.width * 0.5f, size.height * 0.5f)
             val outerRadius = size.minDimension * 0.46f
+            if (size.width <= 0f || size.height <= 0f || outerRadius <= 0f) {
+                return@drawWithCache onDrawBehind {}
+            }
+            val center = Offset(size.width * 0.5f, size.height * 0.5f)
             val arcRadius = size.minDimension * 0.425f
             val innerRadius = size.minDimension * 0.32f
             val arcTopLeft = Offset(center.x - arcRadius, center.y - arcRadius)
@@ -1160,13 +1163,13 @@ private fun PostureMonitorCard(
     onConfigChange: (PostureConfig) -> Unit
 ) {
     var tiltDraft by remember(config.tiltThresholdUnits) {
-        mutableFloatStateOf(config.tiltThresholdUnits.toFloat())
+        mutableFloatStateOf(config.tiltThresholdUnits.toFloat().coerceIn(1000f, 6000f))
     }
     var durationSecDraft by remember(config.sustainedDurationMs) {
-        mutableFloatStateOf((config.sustainedDurationMs / 1_000L).toFloat())
+        mutableFloatStateOf((config.sustainedDurationMs / 1_000L).toFloat().coerceIn(5f, 120f))
     }
     var cooldownMinDraft by remember(config.alertCooldownMs) {
-        mutableFloatStateOf((config.alertCooldownMs / 60_000L).toFloat())
+        mutableFloatStateOf((config.alertCooldownMs / 60_000L).toFloat().coerceIn(1f, 10f))
     }
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val readyGreen = if (isDark) GestureReadyGreen else Color(0xFF157A34)
@@ -1340,7 +1343,11 @@ private fun GesturesPermissionsCard(
                 },
                 granted = phonePermissionsGranted,
                 actionLabel = "Grant",
-                onAction = onRequestPhonePermissions
+                onAction = if (phonePermissionsGranted) {
+                    onOpenRestrictedAppInfo
+                } else {
+                    onRequestPhonePermissions
+                }
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))

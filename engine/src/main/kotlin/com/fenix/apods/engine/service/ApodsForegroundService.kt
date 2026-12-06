@@ -223,13 +223,8 @@ class ApodsForegroundService : Service() {
     private fun activeBridge(): ApodsNotificationBridge =
         engine.notificationBridge ?: DefaultApodsNotificationBridge
 
-    private fun hasConnectedDeviceRuntimePermission(): Boolean {
-        val btConnect = ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
-            PackageManager.PERMISSION_GRANTED
-        val btScan = ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) ==
-            PackageManager.PERMISSION_GRANTED
-        return btConnect || btScan
-    }
+    private fun hasConnectedDeviceRuntimePermission(): Boolean =
+        hasConnectedDeviceRuntimePermission(this)
 
     private fun registerBluetoothReceiver() {
         if (receiverRegistered) return
@@ -297,12 +292,8 @@ class ApodsForegroundService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, ApodsForegroundService::class.java).setAction(ACTION_STOP)
-            try {
-                context.startService(intent)
-            } catch (_: IllegalStateException) {
-                // Service not running.
-            }
+            val appContext = context.applicationContext
+            appContext.stopService(Intent(appContext, ApodsForegroundService::class.java))
         }
 
         fun startFromCompanionPresence(context: Context, @Suppress("UNUSED_PARAMETER") macAddress: String?) {
@@ -316,13 +307,23 @@ class ApodsForegroundService : Service() {
         }
 
         private fun startSafely(context: Context, intent: Intent) {
+            val appContext = context.applicationContext
+            if (!hasConnectedDeviceRuntimePermission(appContext)) return
             try {
-                ContextCompat.startForegroundService(context.applicationContext, intent)
+                ContextCompat.startForegroundService(appContext, intent)
             } catch (_: SecurityException) {
                 // Missing runtime permission for connectedDevice FGS.
             } catch (_: IllegalStateException) {
                 // OS blocked background FGS start under current battery/process state.
             }
+        }
+
+        private fun hasConnectedDeviceRuntimePermission(context: Context): Boolean {
+            val btConnect = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+            val btScan = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+                PackageManager.PERMISSION_GRANTED
+            return btConnect || btScan
         }
     }
 }

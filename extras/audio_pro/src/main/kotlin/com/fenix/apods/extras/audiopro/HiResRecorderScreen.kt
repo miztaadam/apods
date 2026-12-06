@@ -58,6 +58,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -277,9 +278,10 @@ private fun HiResRecorderContent(
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val studioCyan = if (isDark) RecorderCyanGlow else MaterialTheme.colorScheme.secondary
     val readyGreen = if (isDark) RecorderReadyGreen else Color(0xFF1B8A3A)
+    val activeRedText = if (isDark) RecorderActiveRed else Color(0xFFD70015)
 
     val (statusLabel, statusTint) = when {
-        uiState.isRecording -> "Live · 64 kHz" to RecorderActiveRed
+        uiState.isRecording -> "Live · 64 kHz" to activeRedText
         uiState.isAirPodsReady -> "A2DP Intact" to readyGreen
         else -> "Standby" to MaterialTheme.colorScheme.onSurfaceVariant
     }
@@ -454,7 +456,7 @@ private fun HiResRecorderContent(
                                 fontFeatureSettings = "tnum"
                             ),
                             color = if (uiState.isRecording) {
-                                RecorderActiveRed
+                                activeRedText
                             } else {
                                 studioCyan
                             },
@@ -499,7 +501,7 @@ private fun HiResRecorderContent(
                             fontFeatureSettings = "tnum"
                         ),
                         color = if (uiState.isRecording) {
-                            RecorderActiveRed
+                            activeRedText
                         } else {
                             MaterialTheme.colorScheme.onSurface
                         }
@@ -587,13 +589,15 @@ private fun HiResRecorderContent(
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 uiState.recordings.forEach { rec ->
-                    SavedRecordingRow(
-                        recording = rec,
-                        isPlaying = uiState.playingFileId == rec.id,
-                        onTogglePlay = { onTogglePlayback(rec) },
-                        onShare = { onShare(rec) },
-                        onDelete = { onDelete(rec) }
-                    )
+                    key(rec.id) {
+                        SavedRecordingRow(
+                            recording = rec,
+                            isPlaying = uiState.playingFileId == rec.id,
+                            onTogglePlay = { onTogglePlayback(rec) },
+                            onShare = { onShare(rec) },
+                            onDelete = { onDelete(rec) }
+                        )
+                    }
                 }
             }
         }
@@ -607,12 +611,12 @@ private fun Modifier.recorderAmbientGlow(
     val crimsonBrush = Brush.radialGradient(
         colors = listOf(RecorderActiveRed.copy(alpha = 0.16f), Color.Transparent),
         center = Offset(size.width * 0.86f, size.height * 0.08f),
-        radius = size.maxDimension * 0.72f
+        radius = (size.maxDimension * 0.72f).coerceAtLeast(1f)
     )
     val cyanBrush = Brush.radialGradient(
         colors = listOf(RecorderCyanGlow.copy(alpha = 0.11f), Color.Transparent),
         center = Offset(size.width * 0.14f, size.height * 0.18f),
-        radius = size.maxDimension * 0.65f
+        radius = (size.maxDimension * 0.65f).coerceAtLeast(1f)
     )
     onDrawBehind {
         val alpha = alphaState.value
@@ -689,6 +693,9 @@ private fun WaveformMeter(
 
     Box(
         modifier = modifier.drawWithCache {
+            if (size.width <= 0f || size.height <= 0f) {
+                return@drawWithCache onDrawBehind {}
+            }
             val slotWidth = size.width / WAVEFORM_SLOT_COUNT.toFloat()
             val barWidth = (slotWidth * 0.56f).coerceAtLeast(2.dp.toPx())
             val glowWidth = barWidth * 1.55f

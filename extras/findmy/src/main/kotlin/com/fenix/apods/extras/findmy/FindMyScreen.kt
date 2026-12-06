@@ -153,7 +153,7 @@ fun FindMyScreen(
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
     val zoneId = remember { ZoneId.systemDefault() }
     val timeFormatter = remember {
-        DateTimeFormatter.ofPattern("MMM d · HH:mm:ss", Locale.getDefault())
+        DateTimeFormatter.ofPattern("MMM d · HH:mm:ss", Locale.ROOT)
     }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
@@ -829,8 +829,11 @@ private fun RadarConcentricView(
 
     Box(
         modifier = modifier.drawWithCache {
-            val center = Offset(size.width * 0.5f, size.height * 0.5f)
             val maxRadius = size.minDimension * 0.47f
+            if (size.width <= 0f || size.height <= 0f || maxRadius <= 0f) {
+                return@drawWithCache onDrawBehind {}
+            }
+            val center = Offset(size.width * 0.5f, size.height * 0.5f)
             val innerCoreRadius = maxRadius * 0.50f
             val innerRingStroke = Stroke(width = 1.25.dp.toPx())
             val outerRingStroke = Stroke(width = 1.75.dp.toPx())
@@ -1463,8 +1466,11 @@ private fun LastKnownDropLocationCard(
                         color = nearBlue.copy(alpha = 0.14f),
                         border = BorderStroke(1.dp, nearBlue.copy(alpha = 0.28f))
                     ) {
+                        val safeAccuracyMeters = dropLocation.accuracyMeters
+                            .takeIf { it.isFinite() && it >= 0f }
+                            ?.roundToInt() ?: 0
                         Text(
-                            text = "±${dropLocation.accuracyMeters.roundToInt()} m",
+                            text = "±$safeAccuracyMeters m",
                             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             color = nearBlue,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

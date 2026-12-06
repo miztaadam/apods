@@ -21,6 +21,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
@@ -77,10 +78,11 @@ class SharedPreferencesDropLocationPersistence(
     }
 
     override fun save(location: DropLocation) {
+        val safeAccuracy = location.accuracyMeters.takeIf { it.isFinite() && it >= 0f } ?: 0f
         prefs.edit {
             putString(KEY_LATITUDE, location.latitude.toString())
             putString(KEY_LONGITUDE, location.longitude.toString())
-            putFloat(KEY_ACCURACY, location.accuracyMeters.coerceAtLeast(0f))
+            putFloat(KEY_ACCURACY, safeAccuracy)
             putLong(KEY_TIMESTAMP_MS, location.timestampEpochMs)
             putString(KEY_DEVICE_NAME, location.deviceName)
         }
@@ -147,7 +149,7 @@ class AndroidLocationProviderBridge(
 
             val current = queryCurrentLocation(manager, includeGps)
             val chosen = pickBetterLocation(current, cached)
-            chosen?.toLocationFix(nowMs)
+            chosen?.toLocationFix(wallClockEpochMs())
         }
     }
 
@@ -202,6 +204,7 @@ class AndroidLocationProviderBridge(
                 val loc = withTimeoutOrNull(perProviderBudgetMs) {
                     suspendCancellableCoroutine { continuation ->
                         val signal = CancellationSignal()
+                        val resumed = AtomicBoolean(false)
                         continuation.invokeOnCancellation {
                             runCatching { signal.cancel() }
                         }
@@ -211,14 +214,18 @@ class AndroidLocationProviderBridge(
                                 signal,
                                 directExecutor
                             ) { location ->
-                                if (continuation.isActive) {
+                                if (resumed.compareAndSet(false, true) && continuation.isActive) {
                                     continuation.resume(location?.takeIf(::isValidCoordinate))
                                 }
                             }
                         } catch (_: SecurityException) {
-                            if (continuation.isActive) continuation.resume(null)
+                            if (resumed.compareAndSet(false, true) && continuation.isActive) {
+                                continuation.resume(null)
+                            }
                         } catch (_: Throwable) {
-                            if (continuation.isActive) continuation.resume(null)
+                            if (resumed.compareAndSet(false, true) && continuation.isActive) {
+                                continuation.resume(null)
+                            }
                         }
                     }
                 }
@@ -254,7 +261,7 @@ class AndroidLocationProviderBridge(
     private fun Location.toLocationFix(fallbackEpochMs: Long): LocationFix = LocationFix(
         latitude = latitude,
         longitude = longitude,
-        accuracyMeters = if (hasAccuracy()) accuracy.coerceAtLeast(0f) else 0f,
+        accuracyMeters = if (hasAccuracy() && accuracy.isFinite()) accuracy.coerceAtLeast(0f) else 0f,
         timestampEpochMs = time.takeIf { it > 0L } ?: fallbackEpochMs
     )
 
@@ -388,7 +395,7 @@ class LastLocationStore(
         val drop = DropLocation(
             latitude = fix.latitude,
             longitude = fix.longitude,
-            accuracyMeters = fix.accuracyMeters.coerceAtLeast(0f),
+            accuracyMeters = fix.accuracyMeters.takeIf { it.isFinite() && it >= 0f } ?: 0f,
             timestampEpochMs = fix.timestampEpochMs.takeIf { it > 0L } ?: wallClockEpochMs(),
             deviceName = deviceName.ifBlank { "AirPods Pro 3" }
         )

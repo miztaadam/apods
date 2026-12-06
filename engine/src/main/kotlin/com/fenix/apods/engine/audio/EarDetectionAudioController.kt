@@ -44,8 +44,10 @@ class AndroidMediaPlaybackBridge(context: Context) : MediaPlaybackBridge {
 
     override fun setMusicVolume(index: Int) {
         val manager = audioManager ?: return
-        val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-        manager.setStreamVolume(AudioManager.STREAM_MUSIC, index.coerceIn(0, max), 0)
+        runCatching {
+            val max = manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            manager.setStreamVolume(AudioManager.STREAM_MUSIC, index.coerceIn(0, max), 0)
+        }
     }
 
     override fun isInVoiceCall(): Boolean {
@@ -57,31 +59,37 @@ class AndroidMediaPlaybackBridge(context: Context) : MediaPlaybackBridge {
 
     override fun routeCallToEarpiece() {
         val manager = audioManager ?: return
-        val earpiece = manager.availableCommunicationDevices.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-        }
-        if (earpiece != null) {
-            manager.setCommunicationDevice(earpiece)
+        runCatching {
+            val earpiece = manager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+            }
+            if (earpiece != null) {
+                manager.setCommunicationDevice(earpiece)
+            }
         }
     }
 
     override fun routeCallToBluetooth() {
         val manager = audioManager ?: return
-        val btDevice = manager.availableCommunicationDevices.firstOrNull {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-        }
-        if (btDevice != null) {
-            manager.setCommunicationDevice(btDevice)
-        } else {
-            manager.clearCommunicationDevice()
+        runCatching {
+            val btDevice = manager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+            }
+            if (btDevice != null) {
+                manager.setCommunicationDevice(btDevice)
+            } else {
+                manager.clearCommunicationDevice()
+            }
         }
     }
 
     private fun dispatchMediaKey(keyCode: Int) {
         val manager = audioManager ?: return
-        manager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-        manager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        runCatching {
+            manager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+            manager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+        }
     }
 
     private companion object {

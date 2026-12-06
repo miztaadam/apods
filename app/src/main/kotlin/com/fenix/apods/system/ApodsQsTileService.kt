@@ -13,6 +13,7 @@ import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.ui.components.modeLabel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,7 +60,11 @@ class ApodsQsTileService : TileService() {
 
         if (snap.connectionPhase != ConnectionPhase.READY || prefs.isQsTileOpensSheet()) {
             val intent = Intent(this, QsDialogActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
             }
             val pendingIntent = PendingIntent.getActivity(
                 this,
@@ -71,19 +76,23 @@ class ApodsQsTileService : TileService() {
             return
         }
 
-        val cycleOrder = buildList {
-            add(ListeningMode.ANC)
-            add(ListeningMode.TRANSPARENCY)
-            add(ListeningMode.ADAPTIVE)
-            if (snap.allowOffMode) add(ListeningMode.OFF)
-        }
-        val currentIdx = cycleOrder.indexOf(snap.listeningMode)
-        val nextMode = cycleOrder[(currentIdx + 1) % cycleOrder.size]
+        val nextMode = nextCycleMode(
+            currentMode = snap.listeningMode,
+            pendingMode = snap.pendingListeningMode,
+            allowOffMode = snap.allowOffMode
+        )
+        val appContext = applicationContext
         clickJob?.cancel()
-        val activeScope = tileScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        clickJob = activeScope.launch {
-            engine.setListeningMode(nextMode)
+        clickJob = tileActionScope.launch {
+            try {
+                engine.setListeningMode(nextMode)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Keep tile responsive even if transport throws unexpectedly.
+            }
             updateTileFromSnapshot(engine.snapshot.value)
+            requestUpdate(appContext)
         }
     }
 
@@ -127,6 +136,26 @@ class ApodsQsTileService : TileService() {
 
     companion object {
         private const val REQ_OPEN_SHEET = 6101
+        private val tileActionScope: CoroutineScope by lazy {
+            CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        }
+
+        internal fun nextCycleMode(
+            currentMode: ListeningMode,
+            pendingMode: ListeningMode?,
+            allowOffMode: Boolean
+        ): ListeningMode {
+            val cycleOrder = buildList {
+                add(ListeningMode.ANC)
+                add(ListeningMode.TRANSPARENCY)
+                add(ListeningMode.ADAPTIVE)
+                if (allowOffMode) add(ListeningMode.OFF)
+            }
+            val baseMode = pendingMode ?: currentMode
+            val currentIdx = cycleOrder.indexOf(baseMode)
+            val nextIdx = if (currentIdx < 0) 0 else (currentIdx + 1) % cycleOrder.size
+            return cycleOrder[nextIdx]
+        }
 
         fun requestUpdate(context: Context) {
             runCatching {

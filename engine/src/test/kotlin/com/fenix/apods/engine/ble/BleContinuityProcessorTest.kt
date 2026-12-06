@@ -130,6 +130,61 @@ class BleContinuityProcessorTest {
         assertFalse(scanner.isScanActiveForTest())
     }
 
+    @Test
+    fun testDuplicateStartScanBeforeKeysLoadDoesNotDoubleStartPlatformScanner() = runTest {
+        val clock = FakeClock(elapsedMs = 5_000L)
+        val storage = object : SecretStorage {
+            private val map = ConcurrentHashMap<String, String>()
+            override suspend fun putString(key: String, value: String) { map[key] = value }
+            override suspend fun getString(key: String): String? = map[key]
+            override suspend fun remove(key: String) { map.remove(key) }
+            override suspend fun getAllKeys(): Set<String> = map.keys.toSet()
+        }
+        val cipher = object : SecretCipher {
+            override fun encrypt(plaintext: ByteArray): String = plaintext.decodeToString()
+            override fun decrypt(encoded: String): ByteArray = encoded.toByteArray()
+        }
+        val keyStore = MagicKeyStore(storage, cipher)
+
+        var startCount = 0
+        var stopCount = 0
+        val driver = object : BleScanDriver {
+            override fun hasScanPermission(): Boolean = true
+            override fun isScannerAvailable(): Boolean = true
+            override fun startScan(priority: BleScanPriority, callback: ScanCallback) {
+                startCount++
+            }
+            override fun stopScan(callback: ScanCallback) {
+                stopCount++
+            }
+        }
+
+        val scanner = ApodsBleScanner(
+            scope = this,
+            keyStore = keyStore,
+            clock = clock,
+            onAdParsed = {},
+            onStalenessTick = {},
+            scanDriver = driver
+        )
+
+        // Two rapid startScan() calls with same priority before coroutines run -> only 1 platform start!
+        scanner.startScan(BleScanPriority.LOW_POWER)
+        scanner.startScan(BleScanPriority.LOW_POWER)
+        runCurrent()
+        assertEquals(1, startCount)
+        assertEquals(0, stopCount)
+
+        // Changing priority to HIGH_ACCURACY restarts cleanly.
+        scanner.setPriority(BleScanPriority.HIGH_ACCURACY)
+        runCurrent()
+        assertEquals(2, startCount)
+        assertEquals(1, stopCount)
+
+        scanner.stopScan()
+        runCurrent()
+    }
+
     private fun hex(s: String): ByteArray {
         val clean = s.replace(" ", "")
         return ByteArray(clean.length / 2) { idx ->

@@ -10,6 +10,7 @@ import com.fenix.apods.protocol.model.DeviceMetadata
 import com.fenix.apods.protocol.rtbuddy.RtBuddyCodec
 import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import com.fenix.apods.protocol.rtbuddy.proto.SensorServiceType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -107,6 +109,7 @@ class HeartRateControllerTest {
         var throwOnInsert: Throwable? = null
         var throwOnStartSession: Throwable? = null
         var throwOnEndSession: Throwable? = null
+        var markSyncedGate: CompletableDeferred<Unit>? = null
 
         override suspend fun startSession(startedAtEpochMs: Long): Long {
             throwOnStartSession?.let { throw it }
@@ -124,6 +127,20 @@ class HeartRateControllerTest {
             sessionsFlow.value = sessionsFlow.value.map { session ->
                 if (session.sessionId == sessionId) {
                     session.copy(endedAtEpochMs = endedAtEpochMs)
+                } else {
+                    session
+                }
+            }
+        }
+
+        override suspend fun closeOrphanedSessions(fallbackEndedAtEpochMs: Long) {
+            val allSamples = samplesFlow.value
+            sessionsFlow.value = sessionsFlow.value.map { session ->
+                if (session.endedAtEpochMs == null) {
+                    val lastSampleTs = allSamples
+                        .filter { it.sessionId == session.sessionId }
+                        .maxOfOrNull { it.timestampEpochMs }
+                    session.copy(endedAtEpochMs = lastSampleTs ?: session.startedAtEpochMs)
                 } else {
                     session
                 }
@@ -187,6 +204,7 @@ class HeartRateControllerTest {
             samplesFlow.value.filter { !it.syncedToHealthConnect }
 
         override suspend fun markSynced(ids: List<Long>) {
+            markSyncedGate?.await()
             val idSet = ids.toSet()
             samplesFlow.value = samplesFlow.value.map { sample ->
                 if (sample.id in idSet) sample.copy(syncedToHealthConnect = true) else sample
@@ -554,5 +572,71 @@ class HeartRateControllerTest {
             assertEquals(HeartRateStatus.DISCONNECTED, controller.uiState.value.status)
             assertFalse(controller.uiState.value.isAirPodsReady)
             assertEquals(nowEpochMs, controller.uiState.value.sessions.single().endedAtEpochMs)
+        }
+
+    @Test
+    fun testOrphanedOpenSessionsClosedOnStartupAndLateMetadataSwitchesService() =
+        runTest(StandardTestDispatcher()) {
+            val repo = InMemoryHeartRateRepository()
+            val orphanId = repo.startSession(1_000L)
+            repo.insertSample(
+                HeartRateSampleRecord(
+                    sessionId = orphanId,
+                    bpm = 70,
+                    timestampEpochMs = 4_500L,
+                    syncedToHealthConnect = false
+                )
+            )
+
+            // Start READY before firmware metadata has arrived (version3 == null -> defaults to HEARTRATE).
+            val transport = FakeHeartRateTransport(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    metadata = null
+                )
+            )
+            val hc = FakeHealthConnectBridge()
+            val controller = HeartRateController(
+                transport = transport,
+                repository = repo,
+                healthConnect = hc,
+                scope = backgroundScope,
+                clockEpochMs = { 9_000L }
+            )
+            runCurrent()
+
+            // Orphaned session from a prior killed process must be closed to its last sample timestamp.
+            val closedOrphan = controller.uiState.value.sessions.single()
+            assertEquals(4_500L, closedOrphan.endedAtEpochMs)
+
+            // Starting monitoring before metadata arrives uses fallback HEARTRATE (19).
+            assertTrue(controller.startMonitoring())
+            runCurrent()
+            assertEquals(1, transport.sentPackets.size)
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE, 1_000_000L, seq = 1),
+                transport.sentPackets[0]
+            )
+
+            // When firmware 9+ metadata arrives while still WAITING_FOR_SENSOR, controller switches to HEARTRATE_COMMAND (84).
+            transport.updateSnapshot { it.copy(metadata = testMetadata(version3 = "9A123")) }
+            runCurrent()
+            assertEquals(2, transport.sentPackets.size)
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE_COMMAND, 1_000_000L, seq = 2),
+                transport.sentPackets[1]
+            )
+
+            // Cancelling caller after Health Connect write succeeded still commits markSynced() via NonCancellable.
+            val markGate = CompletableDeferred<Unit>()
+            repo.markSyncedGate = markGate
+            val callerJob = launch { controller.syncToHealthConnect() }
+            runCurrent()
+            assertEquals(1, hc.writtenBatches.size)
+            callerJob.cancel()
+            runCurrent()
+            markGate.complete(Unit)
+            runCurrent()
+            assertTrue(repo.getUnsyncedSamples().isEmpty())
         }
 }

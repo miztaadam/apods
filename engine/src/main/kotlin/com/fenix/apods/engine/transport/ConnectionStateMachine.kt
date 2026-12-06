@@ -11,6 +11,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -118,17 +119,20 @@ class ConnectionStateMachine(
     fun startSession(transportFactory: () -> AacpTransport) {
         val oldJob: Job?
         val oldTransport: AacpTransport?
+        val newJob: Job
         synchronized(stateLock) {
             explicitDisconnect = false
             oldJob = sessionManagerJob
             oldTransport = activeTransport
             activeTransport = null
             _connectionPhase.value = ConnectionPhase.CONNECTING_AACP
-            sessionManagerJob = scope.launch {
+            newJob = scope.launch(start = CoroutineStart.LAZY) {
                 runSessionWithReconnects(oldJob, transportFactory)
             }
+            sessionManagerJob = newJob
         }
         oldTransport?.close()
+        newJob.start()
     }
 
     suspend fun sendVerifiedControl(
@@ -248,6 +252,7 @@ class ConnectionStateMachine(
         var readyAtMs: Long? = null
         var sessionSupervisor: CompletableJob? = null
         var flushJob: Job? = null
+        var infoProbe = ByteArray(0)
 
         synchronized(stateLock) {
             if (explicitDisconnect || ownerJob == null || sessionManagerJob !== ownerJob) {
@@ -275,7 +280,6 @@ class ConnectionStateMachine(
             val readerJob = sessionScope.launch {
                 runReaderLoop(
                     transport = transport,
-                    framer = framer,
                     framerMutex = framerMutex,
                     onScheduleFlush = {
                         flushJob?.cancel()
@@ -284,7 +288,11 @@ class ConnectionStateMachine(
                                 delay(variableFlushDelayMs)
                                 inboundFrameMutex.withLock {
                                     val flushed = framerMutex.withLock {
-                                        framer.flushPending()
+                                        val pending = framer.flushPending()
+                                        if (pending.isNotEmpty()) {
+                                            infoProbe = ByteArray(0)
+                                        }
+                                        pending
                                     }
                                     for (frame in flushed) {
                                         handleInboundFrame(
@@ -308,6 +316,26 @@ class ConnectionStateMachine(
                         val pending = flushJob
                         flushJob = null
                         pending?.cancelAndJoin()
+                    },
+                    onFeedChunk = { chunk ->
+                        val emitted = framer.feed(chunk)
+                        if (emitted.isNotEmpty()) {
+                            infoProbe = ByteArray(0)
+                            emitted to framer.hasPendingBytes()
+                        } else {
+                            infoProbe = appendBoundedProbe(infoProbe, chunk)
+                            if (isCompleteInformationFrame(infoProbe)) {
+                                infoProbe = ByteArray(0)
+                                val flushed = framer.flushPending()
+                                flushed to framer.hasPendingBytes()
+                            } else {
+                                emptyList<ByteArray>() to framer.hasPendingBytes()
+                            }
+                        }
+                    },
+                    onFlushEof = {
+                        infoProbe = ByteArray(0)
+                        framer.flushPending()
                     },
                     onFrame = { frame ->
                         inboundFrameMutex.withLock {
@@ -424,20 +452,20 @@ class ConnectionStateMachine(
      */
     private suspend fun runReaderLoop(
         transport: AacpTransport,
-        framer: AacpFramer,
         framerMutex: Mutex,
         onScheduleFlush: () -> Unit,
         onCancelFlush: suspend () -> Unit,
+        onFeedChunk: (ByteArray) -> Pair<List<ByteArray>, Boolean>,
+        onFlushEof: () -> List<ByteArray>,
         onFrame: suspend (ByteArray) -> Unit
     ) {
         val readBuffer = ByteArray(READ_BUFFER_SIZE)
-        var infoProbe = ByteArray(0)
         try {
             while (currentCoroutineContext().isActive) {
                 val bytesRead = transport.read(readBuffer)
                 if (bytesRead < 0) {
                     onCancelFlush()
-                    val tailFrames = framerMutex.withLock { framer.flushPending() }
+                    val tailFrames = framerMutex.withLock { onFlushEof() }
                     for (frame in tailFrames) {
                         onFrame(frame)
                     }
@@ -447,25 +475,8 @@ class ConnectionStateMachine(
 
                 onCancelFlush()
                 val chunk = readBuffer.copyOfRange(0, bytesRead)
-                var hasPendingTail = false
-                val frames = framerMutex.withLock {
-                    val emitted = framer.feed(chunk)
-                    if (emitted.isNotEmpty()) {
-                        infoProbe = ByteArray(0)
-                        hasPendingTail = framer.hasPendingBytes()
-                        emitted
-                    } else {
-                        infoProbe = appendBoundedProbe(infoProbe, chunk)
-                        if (isCompleteInformationFrame(infoProbe)) {
-                            infoProbe = ByteArray(0)
-                            val flushed = framer.flushPending()
-                            hasPendingTail = framer.hasPendingBytes()
-                            flushed
-                        } else {
-                            hasPendingTail = framer.hasPendingBytes()
-                            emptyList()
-                        }
-                    }
+                val (frames, hasPendingTail) = framerMutex.withLock {
+                    onFeedChunk(chunk)
                 }
 
                 for (frame in frames) {

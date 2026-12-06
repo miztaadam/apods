@@ -63,7 +63,7 @@ fun synthesizeChimeFrame(
         .coerceAtLeast(1)
     val out = ShortArray(frameCount * 2)
 
-    val clampedScale = rampScale.coerceIn(0f, 1f)
+    val clampedScale = if (rampScale.isFinite()) rampScale.coerceIn(0f, 1f) else 0f
     if (clampedScale <= 0f) return out
 
     val durationSec = frameCount.toDouble() / safeRate.toDouble()
@@ -231,13 +231,26 @@ class AndroidStereoAudioSink internal constructor(
 
             return@withLock try {
                 track.play()
-                synchronized(trackLock) {
-                    activeTrack = track
-                    activeTrackGeneration = myGen
+                val installed = synchronized(trackLock) {
+                    if (interrupted || generation.get() != myGen) {
+                        false
+                    } else {
+                        activeTrack = track
+                        activeTrackGeneration = myGen
+                        true
+                    }
                 }
-                activeSampleRateHz = safeRate
-                totalStereoFramesWritten = 0L
-                true
+                if (!installed) {
+                    runCatching { track.pause() }
+                    runCatching { track.flush() }
+                    runCatching { track.stop() }
+                    runCatching { track.release() }
+                    false
+                } else {
+                    activeSampleRateHz = safeRate
+                    totalStereoFramesWritten = 0L
+                    true
+                }
             } catch (ce: CancellationException) {
                 runCatching { track.release() }
                 throw ce
@@ -504,7 +517,12 @@ class BudPingPlayer(
                         isOverrideActive = allowInEarOverride
                         _activeTarget.value = target
                         _isPlaying.value = true
-                        pulseJob = launchPulseLoop(target = target, mySeq = mySeq)
+                        pulseJob = launchPulseLoop(
+                            target = target,
+                            mySeq = mySeq,
+                            allowInEarOverride = allowInEarOverride,
+                            liveEarPlacements = liveEarPlacements
+                        )
                         true
                     }
                 }
@@ -521,13 +539,25 @@ class BudPingPlayer(
         }
     }
 
-    private fun launchPulseLoop(target: PingTarget, mySeq: Int): Job {
+    private fun launchPulseLoop(
+        target: PingTarget,
+        mySeq: Int,
+        allowInEarOverride: Boolean,
+        liveEarPlacements: (() -> Pair<EarPlacement, EarPlacement>)?
+    ): Job {
         val interrupted = AtomicBoolean(false)
         return scope.launch {
             try {
                 for (pulse in 1 until maxPulses) {
                     delay(pulseGapMs)
                     if (!isActive || sessionSeq.get() != mySeq) break
+                    if (!allowInEarOverride && liveEarPlacements != null) {
+                        val (liveLeft, liveRight) = liveEarPlacements()
+                        if (detectInEarTarget(target, liveLeft, liveRight) != null) {
+                            interrupted.set(true)
+                            break
+                        }
+                    }
                     val frame = synthesizeChimeFrame(
                         target = target,
                         sampleRateHz = sampleRateHz,
@@ -547,14 +577,19 @@ class BudPingPlayer(
                 interrupted.set(true)
             } finally {
                 withContext(NonCancellable) {
-                    if (interrupted.get() || sessionSeq.get() != mySeq) {
-                        audioSink.interruptAndCloseAsync()
-                    } else {
-                        runCatching { audioSink.drainAndClose() }
+                    // Only the currently active session owns audioSink; superseded sessions were
+                    // already interrupted by stopInternalLocked() before a newer track opened.
+                    if (sessionSeq.get() == mySeq) {
+                        if (interrupted.get()) {
+                            audioSink.interruptAndCloseAsync()
+                        } else {
+                            runCatching { audioSink.drainAndClose() }
+                        }
                     }
                     synchronized(stateLock) {
                         if (sessionSeq.get() == mySeq) {
                             isOverrideActive = false
+                            pulseJob = null
                             _activeTarget.value = null
                             _isPlaying.value = false
                         }

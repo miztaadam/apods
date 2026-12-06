@@ -198,17 +198,23 @@ fun LiveTranslationScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         resumeTick++
-        if (!granted) {
+        if (granted) {
+            startTranslationSafely()
+        } else {
             val activity = context.findActivity()
-            if (activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(
-                    activity,
-                    Manifest.permission.RECORD_AUDIO
-                )
-            ) {
+            val permanentlyDenied = activity != null && !ActivityCompat.shouldShowRequestPermissionRationale(
+                activity,
+                Manifest.permission.RECORD_AUDIO
+            )
+            if (permanentlyDenied) {
                 showMicDeniedDialog = true
+                if (uiState.isAirPodsReady) {
+                    startTranslationSafely()
+                }
+            } else {
+                startTranslationSafely()
             }
         }
-        startTranslationSafely()
     }
 
     fun requestStartOrPermission() {
@@ -282,8 +288,9 @@ fun LiveTranslationScreen(
                 actions = {
                     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
                     val cyanAccent = if (isDark) StudioCyan else MaterialTheme.colorScheme.secondary
+                    val backend = uiState.activeBackend
                     val badgeLabel = when {
-                        uiState.isActive && uiState.activeBackend != null -> uiState.activeBackend!!.label
+                        uiState.isActive && backend != null -> backend.label
                         uiState.isActive -> "Live"
                         else -> "Standby"
                     }
@@ -554,10 +561,13 @@ fun LiveTranslationScreen(
             title = { Text("Phone microphone unavailable") },
             text = {
                 Text(
-                    if (uiState.isActive) {
-                        "Live Translation is running with your AirPods 64 kHz mic. Grant Microphone permission in App Info anytime to use the phone microphone for nearby speakers."
-                    } else {
-                        "Phone mic permission is denied. Connect your AirPods Pro 3 to use AirPods-only mode, or grant Microphone permission in Settings for two-way nearby speech."
+                    when {
+                        uiState.isActive ->
+                            "Live Translation is running with your AirPods 64 kHz mic. Grant Microphone permission in App Info anytime to use the phone microphone for nearby speakers."
+                        uiState.isAirPodsReady ->
+                            "AirPods Pro 3 are connected and ready for AirPods-only Live Translation. Grant Microphone permission in App Info anytime to capture nearby speakers with the phone microphone."
+                        else ->
+                            "Phone mic permission is denied. Connect your AirPods Pro 3 to use AirPods-only mode, or grant Microphone permission in App Info for two-way nearby speech."
                     }
                 )
             },
@@ -1105,7 +1115,7 @@ private fun InterpreterControlsCard(
                 if (uiState.isDownloadingModel) {
                     Spacer(modifier = Modifier.height(12.dp))
                     LinearProgressIndicator(
-                        color = StudioCyan,
+                        color = cyanAccent,
                         trackColor = StudioIndigo.copy(alpha = 0.22f),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1345,12 +1355,12 @@ private fun Modifier.interpreterAmbientGlow(alphaState: State<Float>): Modifier 
     val indigoGlow = Brush.radialGradient(
         colors = listOf(StudioIndigo.copy(alpha = 0.20f), Color.Transparent),
         center = Offset(size.width * 0.16f, size.height * 0.14f),
-        radius = size.maxDimension * 0.72f
+        radius = (size.maxDimension * 0.72f).coerceAtLeast(1f)
     )
     val cyanGlow = Brush.radialGradient(
         colors = listOf(StudioCyan.copy(alpha = 0.14f), Color.Transparent),
         center = Offset(size.width * 0.86f, size.height * 0.18f),
-        radius = size.maxDimension * 0.65f
+        radius = (size.maxDimension * 0.65f).coerceAtLeast(1f)
     )
     onDrawBehind {
         val alpha = alphaState.value

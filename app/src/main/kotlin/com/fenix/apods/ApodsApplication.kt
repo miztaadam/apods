@@ -279,7 +279,7 @@ class ApodsApplication : Application() {
 
     private fun observeWidgetAndTileSync(engine: ApodsEngine) {
         var lastKey: SurfaceSyncKey? = null
-        appScope.launch {
+        appScope.launch(Dispatchers.IO) {
             engine.snapshot.collect { snap ->
                 val key = SurfaceSyncKey.from(snap)
                 if (key == lastKey) return@collect

@@ -51,6 +51,7 @@ import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.CustomEq
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
 import com.fenix.apods.protocol.model.ListeningMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -166,7 +167,13 @@ class ApodsEngine private constructor(
         observeStateMachine()
         observeReconcilerEffects()
         engineScope.launch {
-            bleScanner.refreshKeys()
+            try {
+                bleScanner.refreshKeys()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // KeyStore/DataStore unavailable during cold start; retry on next scan/event.
+            }
             syncInitialBondedTarget()
         }
     }
@@ -211,16 +218,21 @@ class ApodsEngine private constructor(
     suspend fun setListeningMode(mode: ListeningMode): CommandResult {
         val requestSeq = listeningModeRequestSeq.incrementAndGet()
         reconciler.setPendingListeningMode(mode)
-        val result = stateMachine.setListeningMode(mode)
-        if (listeningModeRequestSeq.get() == requestSeq) {
-            reconciler.setPendingListeningMode(null)
-            if (result is CommandResult.Confirmed) {
-                reconciler.setErrorBanner(null)
-            } else {
-                reconciler.setErrorBanner(formatCommandError("Listening mode", result))
+        return try {
+            val result = stateMachine.setListeningMode(mode)
+            if (listeningModeRequestSeq.get() == requestSeq) {
+                if (result is CommandResult.Confirmed) {
+                    reconciler.setErrorBanner(null)
+                } else {
+                    reconciler.setErrorBanner(formatCommandError("Listening mode", result))
+                }
+            }
+            result
+        } finally {
+            if (listeningModeRequestSeq.get() == requestSeq) {
+                reconciler.setPendingListeningMode(null)
             }
         }
-        return result
     }
 
     suspend fun setAdaptiveStrength(strength: Int): CommandResult =
@@ -388,6 +400,10 @@ class ApodsEngine private constructor(
             .setSingleDevice(true)
             .build()
 
+        pendingCdmCallback?.invoke(false)
+        pendingCdmLifecycleCleanup?.invoke()
+        pendingCdmLifecycleCleanup = null
+
         val completed = AtomicBoolean(false)
         fun completeOnce(success: Boolean) {
             if (completed.compareAndSet(false, true)) {
@@ -458,7 +474,8 @@ class ApodsEngine private constructor(
             observeAssociationPresence(cdm, matched)
             callback(true)
         } else {
-            callback(cdm?.myAssociations?.isNotEmpty() == true)
+            val hasAny = cdm != null && runCatching { cdm.myAssociations.isNotEmpty() }.getOrDefault(false)
+            callback(hasAny)
         }
     }
 
@@ -619,8 +636,14 @@ class ApodsEngine private constructor(
                 if (event is AacpEvent.MagicKeys) {
                     val mac = reconciler.snapshot.value.targetMac
                     if (!mac.isNullOrEmpty() && (event.irk != null || event.encKey != null)) {
-                        keyStore.saveMagicKeys(mac, event.irk, event.encKey)
-                        bleScanner.refreshKeys()
+                        try {
+                            keyStore.saveMagicKeys(mac, event.irk, event.encKey)
+                            bleScanner.refreshKeys()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Never let KeyStore/DataStore errors kill the AACP event collector.
+                        }
                     }
                 }
             }
@@ -719,7 +742,9 @@ class ApodsEngine private constructor(
 
     @SuppressLint("MissingPermission")
     private suspend fun syncInitialBondedTarget() {
+        if (!reconciler.snapshot.value.targetMac.isNullOrEmpty()) return
         val keys = runCatching { keyStore.getAllKeys() }.getOrDefault(emptyMap())
+        if (!reconciler.snapshot.value.targetMac.isNullOrEmpty()) return
         val firstMac = keys.keys.firstOrNull()
         val device = findTargetAirPodsDevice(firstMac)
         if (device != null) {

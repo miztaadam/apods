@@ -10,7 +10,9 @@ data class ShutterNodeCandidate(
     val className: String?,
     val clickable: Boolean,
     val boundsCenterX: Float,
-    val boundsCenterY: Float
+    val boundsCenterY: Float,
+    val visibleToUser: Boolean = true,
+    val enabled: Boolean = true
 )
 
 /** Normalized `(0..1, 0..1)` 1-tap crosshair coordinates saved per camera package. */
@@ -38,7 +40,8 @@ object CameraShutterMatcher {
     private val COLOROS_CAMERA_PACKAGES = setOf(
         "com.oplus.camera",
         "com.oneplus.camera",
-        "com.oppo.camera"
+        "com.oppo.camera",
+        "com.coloros.camera"
     )
 
     private val COLOROS_SHUTTER_ID_TOKENS = listOf(
@@ -88,13 +91,15 @@ object CameraShutterMatcher {
         // Priority 1: ColorOS / Oplus / OnePlus stock camera exact shutter resource IDs
         if (normalizedPackage.lowercase(Locale.US) in COLOROS_CAMERA_PACKAGES) {
             val clickableMatch = nodes.indexOfFirst { node ->
-                node.clickable && matchesColorOsShutterId(node.viewIdResourceName)
+                node.visibleToUser && node.enabled && node.clickable &&
+                    matchesColorOsShutterId(node.viewIdResourceName)
             }
             if (clickableMatch >= 0) {
                 return ShutterTarget.NodeIndex(clickableMatch)
             }
             val anyIdMatch = nodes.indexOfFirst { node ->
-                matchesColorOsShutterId(node.viewIdResourceName)
+                node.visibleToUser && node.enabled &&
+                    matchesColorOsShutterId(node.viewIdResourceName)
             }
             if (anyIdMatch >= 0) {
                 return ShutterTarget.NodeIndex(anyIdMatch)
@@ -115,6 +120,8 @@ object CameraShutterMatcher {
         if (calibrated != null &&
             screenWidthPx > 0 &&
             screenHeightPx > 0 &&
+            calibrated.normalizedX.isFinite() &&
+            calibrated.normalizedY.isFinite() &&
             calibrated.normalizedX in 0f..1f &&
             calibrated.normalizedY in 0f..1f
         ) {
@@ -133,7 +140,7 @@ object CameraShutterMatcher {
     }
 
     private fun matchesGenericShutter(node: ShutterNodeCandidate): Boolean {
-        if (!node.clickable) return false
+        if (!node.clickable || !node.visibleToUser || !node.enabled) return false
         val idEntry = extractResourceEntry(node.viewIdResourceName).orEmpty()
         val description = node.contentDescription?.lowercase(Locale.US).orEmpty()
         val text = node.text?.lowercase(Locale.US).orEmpty()

@@ -28,60 +28,79 @@ class EldAudioDecoder : EldFrameDecoder {
         synchronized(lock) {
             if (closed) return ByteArray(0)
             val activeCodec = ensureCodecLocked()
-            val inputIndex = activeCodec.dequeueInputBuffer(INPUT_TIMEOUT_US)
-            if (inputIndex >= 0) {
-                val inputBuffer = activeCodec.getInputBuffer(inputIndex)
-                if (inputBuffer != null) {
-                    inputBuffer.clear()
-                    val writeLen = minOf(aacEldBytes.size, inputBuffer.remaining())
-                    inputBuffer.put(aacEldBytes, 0, writeLen)
-                    val ptsUs = frameCounter * FRAME_DURATION_US
-                    frameCounter++
-                    activeCodec.queueInputBuffer(inputIndex, 0, writeLen, ptsUs, 0)
-                } else {
-                    activeCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
+            return try {
+                val inputIndex = activeCodec.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                if (inputIndex >= 0) {
+                    val inputBuffer = activeCodec.getInputBuffer(inputIndex)
+                    if (inputBuffer != null) {
+                        inputBuffer.clear()
+                        val writeLen = minOf(aacEldBytes.size, inputBuffer.remaining())
+                        inputBuffer.put(aacEldBytes, 0, writeLen)
+                        val ptsUs = frameCounter * FRAME_DURATION_US
+                        frameCounter++
+                        activeCodec.queueInputBuffer(inputIndex, 0, writeLen, ptsUs, 0)
+                    } else {
+                        activeCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
+                    }
                 }
-            }
 
-            val outputStream = ByteArrayOutputStream()
-            val bufferInfo = MediaCodec.BufferInfo()
-            var timeoutUs = FIRST_OUTPUT_TIMEOUT_US
-            while (true) {
-                val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, timeoutUs)
-                when {
-                    outIndex >= 0 -> {
-                        timeoutUs = 0L
-                        if (bufferInfo.size > 0) {
-                            val outBuffer = activeCodec.getOutputBuffer(outIndex)
-                            if (outBuffer != null) {
-                                outBuffer.position(bufferInfo.offset)
-                                outBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                                val pcmChunk = ByteArray(bufferInfo.size)
-                                outBuffer.get(pcmChunk)
-                                outputStream.write(pcmChunk)
+                val outputStream = ByteArrayOutputStream()
+                val bufferInfo = MediaCodec.BufferInfo()
+                var timeoutUs = FIRST_OUTPUT_TIMEOUT_US
+                var formatChanges = 0
+                while (true) {
+                    val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, timeoutUs)
+                    when {
+                        outIndex >= 0 -> {
+                            timeoutUs = 0L
+                            try {
+                                if (bufferInfo.size > 0) {
+                                    val outBuffer = activeCodec.getOutputBuffer(outIndex)
+                                    if (outBuffer != null &&
+                                        bufferInfo.offset >= 0 &&
+                                        bufferInfo.size <= outBuffer.capacity() - bufferInfo.offset
+                                    ) {
+                                        outBuffer.limit(bufferInfo.offset + bufferInfo.size)
+                                        outBuffer.position(bufferInfo.offset)
+                                        val pcmChunk = ByteArray(bufferInfo.size)
+                                        outBuffer.get(pcmChunk)
+                                        outputStream.write(pcmChunk)
+                                    }
+                                }
+                            } finally {
+                                activeCodec.releaseOutputBuffer(outIndex, false)
                             }
                         }
-                        activeCodec.releaseOutputBuffer(outIndex, false)
+                        outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            formatChanges++
+                            if (formatChanges > MAX_FORMAT_CHANGES_PER_FRAME) {
+                                timeoutUs = 0L
+                            }
+                        }
+                        else -> break
                     }
-                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        timeoutUs = 0L
-                    }
-                    else -> break
                 }
+                outputStream.toByteArray()
+            } catch (t: Throwable) {
+                releaseCodecLocked()
+                throw t
             }
-            return outputStream.toByteArray()
         }
     }
 
     override fun close() {
         synchronized(lock) {
             closed = true
-            val active = codec
-            codec = null
-            if (active != null) {
-                runCatching { active.stop() }
-                runCatching { active.release() }
-            }
+            releaseCodecLocked()
+        }
+    }
+
+    private fun releaseCodecLocked() {
+        val active = codec
+        codec = null
+        if (active != null) {
+            runCatching { active.stop() }
+            runCatching { active.release() }
         }
     }
 
@@ -117,5 +136,6 @@ class EldAudioDecoder : EldFrameDecoder {
         private const val INPUT_TIMEOUT_US: Long = 10_000L
         private const val FIRST_OUTPUT_TIMEOUT_US: Long = 2_000L
         private const val FRAME_DURATION_US: Long = 7_500L
+        private const val MAX_FORMAT_CHANGES_PER_FRAME: Int = 2
     }
 }

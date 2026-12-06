@@ -62,7 +62,9 @@ class GeminiLiveTranslationEngine(
     private var sessionActive: Boolean = false
     private var currentConfig: TranslationConfig? = null
     private var currentApiKey: String? = null
+    @Volatile
     private var listenSocketSession: ChannelSocketSession? = null
+    @Volatile
     private var speakSocketSession: ChannelSocketSession? = null
 
     override suspend fun startSession(config: TranslationConfig): Boolean {
@@ -121,15 +123,19 @@ class GeminiLiveTranslationEngine(
 
     override suspend fun feedSpeakPcm(pcm16kBytes: ByteArray) {
         if (!sessionActive || pcm16kBytes.isEmpty()) return
+        var needsConnect = false
         val session = synchronized(sessionLock) {
             speakSocketSession ?: currentConfig?.takeIf { it.twoWayEnabled }?.let { cfg ->
                 currentApiKey?.let { key ->
                     ChannelSocketSession(TranslationChannel.SPEAK_TO_PHONE_SPEAKER, cfg, key).also {
                         speakSocketSession = it
-                        it.connect()
+                        needsConnect = true
                     }
                 }
             }
+        }
+        if (needsConnect) {
+            session?.connect()
         }
         session?.sendAudioChunk(pcm16kBytes)
     }
@@ -178,23 +184,26 @@ class GeminiLiveTranslationEngine(
         private val outputTextBuffer = StringBuilder()
 
         fun connect() {
+            val previousSocket: WebSocket?
             synchronized(lock) {
                 if (closedByClient || !sessionActive) return
                 reconnecting = false
                 setupReady = false
-                webSocket?.cancel()
+                inputTextBuffer.setLength(0)
+                outputTextBuffer.setLength(0)
+                activeTurnId = nextTurnId()
+                previousSocket = webSocket
                 val request = Request.Builder()
                     .url(buildWebSocketUrl(apiKey))
                     .build()
                 val socket = okHttpClient.newWebSocket(request, SocketListener())
                 webSocket = socket
             }
+            runCatching { previousSocket?.cancel() }
         }
 
         fun sendAudioChunk(pcm16kBytes: ByteArray) {
-            val payload = buildRealtimeAudioPayloadJson(pcm16kBytes)
-            val targetSocket: WebSocket?
-            synchronized(lock) {
+            val targetSocket = synchronized(lock) {
                 if (closedByClient || !sessionActive) return
                 val ws = webSocket
                 if (!setupReady || ws == null) {
@@ -204,9 +213,10 @@ class GeminiLiveTranslationEngine(
                     pendingAudioChunks.addLast(pcm16kBytes.copyOf())
                     return
                 }
-                targetSocket = ws
+                ws
             }
-            runCatching { targetSocket?.send(payload) }
+            val payload = buildRealtimeAudioPayloadJson(pcm16kBytes)
+            runCatching { targetSocket.send(payload) }
         }
 
         fun sendAudioStreamEnd() {
@@ -318,19 +328,18 @@ class GeminiLiveTranslationEngine(
 
             var turnSnapshot: TranscriptTurn? = null
             synchronized(lock) {
-                if (!event.inputTranscript.isNullOrBlank()) {
-                    appendSegment(inputTextBuffer, event.inputTranscript)
+                val inputDelta = event.inputTranscript
+                val outputDelta = event.outputTranscript
+                val hasInputDelta = !inputDelta.isNullOrEmpty()
+                val hasOutputDelta = !outputDelta.isNullOrEmpty()
+                if (!inputDelta.isNullOrEmpty()) {
+                    appendSegment(inputTextBuffer, inputDelta)
                 }
-                if (!event.outputTranscript.isNullOrBlank()) {
-                    appendSegment(outputTextBuffer, event.outputTranscript)
+                if (!outputDelta.isNullOrEmpty()) {
+                    appendSegment(outputTextBuffer, outputDelta)
                 }
                 val hasText = inputTextBuffer.isNotEmpty() || outputTextBuffer.isNotEmpty()
-                if (hasText && (
-                        !event.inputTranscript.isNullOrBlank() ||
-                            !event.outputTranscript.isNullOrBlank() ||
-                            event.turnComplete
-                        )
-                ) {
+                if (hasText && (hasInputDelta || hasOutputDelta || event.turnComplete)) {
                     turnSnapshot = TranscriptTurn(
                         id = activeTurnId,
                         channel = channel,
@@ -389,15 +398,35 @@ class GeminiLiveTranslationEngine(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 runCatching { webSocket.close(1000, null) }
-                if (code != 1000 && isCurrentSocket(webSocket)) {
-                    scheduleReconnect(webSocket, reason.ifBlank { "closed ($code)" })
+                if (!isCurrentSocket(webSocket)) return
+                if (code == 1007 || code == 1008) {
+                    synchronized(lock) {
+                        if (this@ChannelSocketSession.webSocket === webSocket) {
+                            this@ChannelSocketSession.webSocket = null
+                            setupReady = false
+                        }
+                    }
+                    _statuses.tryEmit(
+                        TranslationEngineStatus(
+                            message = "Gemini Live rejected session ($code): ${reason.ifBlank { "check API key & model" }}",
+                            isError = true
+                        )
+                    )
+                    return
                 }
+                scheduleReconnect(webSocket, reason.ifBlank { "closed ($code)" })
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!isCurrentSocket(webSocket)) return
                 val code = response?.code
                 if (code == 401 || code == 403) {
+                    synchronized(lock) {
+                        if (this@ChannelSocketSession.webSocket === webSocket) {
+                            this@ChannelSocketSession.webSocket = null
+                            setupReady = false
+                        }
+                    }
                     _statuses.tryEmit(
                         TranslationEngineStatus(
                             message = "Gemini API key rejected (HTTP $code) — verify key in Settings",
@@ -490,7 +519,7 @@ class GeminiLiveTranslationEngine(
             val root = JSONObject(rawJson)
             val setupComplete = root.has("setupComplete")
             val errorObj = root.optJSONObject("error")
-            val errorMsg = errorObj?.optString("message")?.takeIf { it.isNotBlank() }
+            val errorMsg = errorObj?.optNonNullString("message")?.takeIf { it.isNotBlank() }
 
             val serverContent = root.optJSONObject("serverContent")
                 ?: return ParsedServerEvent(setupComplete = setupComplete, errorMessage = errorMsg)
@@ -505,8 +534,8 @@ class GeminiLiveTranslationEngine(
                     val part = parts.optJSONObject(i) ?: continue
                     val inlineData = part.optJSONObject("inlineData")
                     if (inlineData != null) {
-                        val mime = inlineData.optString("mimeType", "")
-                        val dataB64 = inlineData.optString("data", "")
+                        val mime = inlineData.optNonNullString("mimeType").orEmpty()
+                        val dataB64 = inlineData.optNonNullString("data").orEmpty()
                         if (mime.startsWith("audio/pcm", ignoreCase = true) && dataB64.isNotEmpty()) {
                             val decoded = runCatching { Base64.getDecoder().decode(dataB64) }.getOrNull()
                             if (decoded != null && decoded.isNotEmpty()) {
@@ -514,7 +543,7 @@ class GeminiLiveTranslationEngine(
                             }
                         }
                     }
-                    val textPart = part.optString("text", "")
+                    val textPart = part.optNonNullString("text").orEmpty()
                     if (textPart.isNotBlank()) {
                         if (textFallbacks.isNotEmpty()) textFallbacks.append(' ')
                         textFallbacks.append(textPart.trim())
@@ -523,11 +552,11 @@ class GeminiLiveTranslationEngine(
             }
 
             val inputTranscript = serverContent.optJSONObject("inputTranscription")
-                ?.optString("text", "")
-                ?.takeIf { it.isNotBlank() }
+                ?.optNonNullString("text")
+                ?.takeIf { it.isNotEmpty() }
             val outputTranscript = serverContent.optJSONObject("outputTranscription")
-                ?.optString("text", "")
-                ?.takeIf { it.isNotBlank() }
+                ?.optNonNullString("text")
+                ?.takeIf { it.isNotEmpty() }
                 ?: textFallbacks.toString().takeIf { it.isNotBlank() }
 
             return ParsedServerEvent(
@@ -541,6 +570,9 @@ class GeminiLiveTranslationEngine(
                 errorMessage = errorMsg
             )
         }
+
+        private fun JSONObject.optNonNullString(key: String): String? =
+            if (!has(key) || isNull(key)) null else optString(key, "")
 
         private fun parseSampleRate(mimeType: String): Int {
             val match = RATE_REGEX.find(mimeType) ?: return OUTPUT_PCM_RATE_HZ

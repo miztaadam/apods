@@ -1,5 +1,6 @@
 package com.fenix.apods.ui.screens
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.media.AudioManager
@@ -60,6 +61,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
 import com.fenix.apods.ui.ExtraInlineSlot
@@ -245,25 +249,26 @@ fun AudioScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    val eqAccent = MaterialTheme.colorScheme.primary
                     LabeledIntSlider(
                         label = "Low",
                         value = eq.low,
                         enabled = isReady && eq.enabled,
-                        accentColor = ApodsColors.AccentBlue,
+                        accentColor = eqAccent,
                         onValueChange = { onCustomEqBandsChanged(it, eq.mid, eq.high) }
                     )
                     LabeledIntSlider(
                         label = "Mid",
                         value = eq.mid,
                         enabled = isReady && eq.enabled,
-                        accentColor = ApodsColors.AccentBlue,
+                        accentColor = eqAccent,
                         onValueChange = { onCustomEqBandsChanged(eq.low, it, eq.high) }
                     )
                     LabeledIntSlider(
                         label = "High",
                         value = eq.high,
                         enabled = isReady && eq.enabled,
-                        accentColor = ApodsColors.AccentBlue,
+                        accentColor = eqAccent,
                         onValueChange = { onCustomEqBandsChanged(eq.low, eq.mid, it) }
                     )
                 }
@@ -292,7 +297,13 @@ fun AudioScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Apply to Media", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "Apply to Media",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        )
                         Switch(
                             checked = acc.mediaEnabled,
                             onCheckedChange = { media ->
@@ -305,7 +316,13 @@ fun AudioScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Apply to Phone Calls", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "Apply to Phone Calls",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp)
+                        )
                         Switch(
                             checked = acc.phoneEnabled,
                             onCheckedChange = { phone ->
@@ -321,7 +338,8 @@ fun AudioScreen(
 
                     val sliderColors = apodsStudioSliderColors(apodsSemanticCyan())
                     for (index in 0 until HeadphoneAccommodation.BAND_COUNT) {
-                        val bandValue = acc.eq[index]
+                        val rawBand = acc.eq.getOrElse(index) { 50f }
+                        val bandValue = if (rawBand.isFinite()) rawBand.coerceIn(0f, 100f) else 50f
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
@@ -456,9 +474,11 @@ fun AudioScreen(
                     OutlinedButton(
                         onClick = {
                             runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
+                                val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+                                if (context !is Activity) {
+                                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                context.startActivity(intent)
                             }
                         },
                         shape = RoundedCornerShape(999.dp)
@@ -504,6 +524,7 @@ private fun ThreeBandEqVisualizer(
     )
 
     val curveAlpha = if (enabled) 1f else 0.35f
+    val curveAccent = MaterialTheme.colorScheme.primary
     val canvasBg = if (isDark) ApodsColors.DarkBackground.copy(alpha = 0.85f) else ApodsColors.LightSurfaceElevated
     val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = if (isDark) 0.45f else 0.65f)
     val borderColor = MaterialTheme.colorScheme.outlineVariant
@@ -521,6 +542,9 @@ private fun ThreeBandEqVisualizer(
                 .fillMaxWidth()
                 .height(108.dp)
                 .drawWithCache {
+                    if (size.width <= 0f || size.height <= 0f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
                     val curvePath = Path()
                     val fillPath = Path()
                     val padY = 14.dp.toPx()
@@ -535,12 +559,12 @@ private fun ThreeBandEqVisualizer(
                     val glowRadius = 8.dp.toPx()
                     val dotRadius = 4.dp.toPx()
                     val innerDotRadius = 1.8.dp.toPx()
-                    val lineColor = ApodsColors.AccentBlue.copy(alpha = curveAlpha)
-                    val glowColor = ApodsColors.AccentBlue.copy(alpha = 0.28f * curveAlpha)
+                    val lineColor = curveAccent.copy(alpha = curveAlpha)
+                    val glowColor = curveAccent.copy(alpha = 0.28f * curveAlpha)
                     val innerDotColor = Color.White.copy(alpha = curveAlpha)
                     val fillBrush = Brush.verticalGradient(
                         colors = listOf(
-                            ApodsColors.AccentBlue.copy(alpha = 0.34f * curveAlpha),
+                            curveAccent.copy(alpha = 0.34f * curveAlpha),
                             Color.Transparent
                         ),
                         startY = 0f,
@@ -640,6 +664,9 @@ private fun EightBandAudiogramVisualizer(bands: FloatArray) {
                 .fillMaxWidth()
                 .height(112.dp)
                 .drawWithCache {
+                    if (size.width <= 0f || size.height <= 0f) {
+                        return@drawWithCache onDrawBehind {}
+                    }
                     val curvePath = Path()
                     val fillPath = Path()
                     val padX = 16.dp.toPx()
@@ -692,15 +719,20 @@ private fun EightBandAudiogramVisualizer(bands: FloatArray) {
                             )
                         }
 
+                        fun normalizedBand(idx: Int): Float {
+                            val raw = bands[idx]
+                            return if (raw.isFinite()) (raw / 100f).coerceIn(0f, 1f) else 0.5f
+                        }
+
                         curvePath.rewind()
-                        val firstY = padY + usableH * (1f - (bands[0] / 100f).coerceIn(0f, 1f))
+                        val firstY = padY + usableH * (1f - normalizedBand(0))
                         curvePath.moveTo(0f, firstY)
                         curvePath.lineTo(padX, firstY)
                         var prevX = padX
                         var prevY = firstY
                         for (i in 1 until count) {
                             val currX = padX + usableW * (i / denom)
-                            val currY = padY + usableH * (1f - (bands[i] / 100f).coerceIn(0f, 1f))
+                            val currY = padY + usableH * (1f - normalizedBand(i))
                             val midX = (prevX + currX) * 0.5f
                             curvePath.cubicTo(midX, prevY, midX, currY, currX, currY)
                             prevX = currX
@@ -719,7 +751,7 @@ private fun EightBandAudiogramVisualizer(bands: FloatArray) {
 
                         for (i in 0 until count) {
                             val px = padX + usableW * (i / denom)
-                            val py = padY + usableH * (1f - (bands[i] / 100f).coerceIn(0f, 1f))
+                            val py = padY + usableH * (1f - normalizedBand(i))
                             val pt = Offset(px, py)
                             drawCircle(color = glowColor, radius = glowRadius, center = pt)
                             drawCircle(color = lineColor, radius = dotRadius, center = pt)
@@ -766,7 +798,7 @@ private fun LabeledIntSlider(
             modifier = Modifier.width(46.dp)
         )
         Slider(
-            value = value.toFloat(),
+            value = value.coerceIn(0, 100).toFloat(),
             onValueChange = { onValueChange(it.roundToInt()) },
             valueRange = 0f..100f,
             enabled = enabled,
@@ -825,40 +857,56 @@ private fun rememberSpatializerStatus(context: Context): SpatializerStatus {
     val audioManager = remember(context) {
         context.getSystemService(AudioManager::class.java)
     }
-    var status by remember(audioManager) {
-        val sp = runCatching { audioManager?.spatializer }.getOrNull()
-        mutableStateOf(
-            if (sp != null) {
-                SpatializerStatus(
-                    isAvailable = runCatching { sp.isAvailable }.getOrDefault(false),
-                    isEnabled = runCatching { sp.isEnabled }.getOrDefault(false),
-                    isHeadTrackerAvailable = runCatching { sp.isHeadTrackerAvailable }.getOrDefault(false)
-                )
-            } else {
-                SpatializerStatus()
-            }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun readStatus(): SpatializerStatus {
+        val sp = runCatching { audioManager?.spatializer }.getOrNull() ?: return SpatializerStatus()
+        return SpatializerStatus(
+            isAvailable = runCatching { sp.isAvailable }.getOrDefault(false),
+            isEnabled = runCatching { sp.isEnabled }.getOrDefault(false),
+            isHeadTrackerAvailable = runCatching { sp.isHeadTrackerAvailable }.getOrDefault(false)
         )
     }
 
-    DisposableEffect(audioManager, context) {
-        val sp = runCatching { audioManager?.spatializer }.getOrNull()
-        if (sp == null) {
-            return@DisposableEffect onDispose {}
-        }
-        val listener = object : Spatializer.OnSpatializerStateChangedListener {
-            override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) {
-                status = status.copy(isEnabled = enabled)
-            }
+    var status by remember(audioManager) { mutableStateOf(readStatus()) }
 
-            override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) {
-                status = status.copy(isAvailable = available)
+    DisposableEffect(audioManager, context, lifecycleOwner) {
+        val sp = runCatching { audioManager?.spatializer }.getOrNull()
+        val listener = if (sp != null) {
+            object : Spatializer.OnSpatializerStateChangedListener {
+                override fun onSpatializerEnabledChanged(spat: Spatializer, enabled: Boolean) {
+                    status = status.copy(
+                        isEnabled = enabled,
+                        isHeadTrackerAvailable = runCatching { spat.isHeadTrackerAvailable }.getOrDefault(false)
+                    )
+                }
+
+                override fun onSpatializerAvailableChanged(spat: Spatializer, available: Boolean) {
+                    status = status.copy(
+                        isAvailable = available,
+                        isHeadTrackerAvailable = runCatching { spat.isHeadTrackerAvailable }.getOrDefault(false)
+                    )
+                }
+            }
+        } else {
+            null
+        }
+        if (sp != null && listener != null) {
+            runCatching {
+                sp.addOnSpatializerStateChangedListener(context.mainExecutor, listener)
             }
         }
-        runCatching {
-            sp.addOnSpatializerStateChangedListener(context.mainExecutor, listener)
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                status = readStatus()
+            }
         }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         onDispose {
-            runCatching { sp.removeOnSpatializerStateChangedListener(listener) }
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+            if (sp != null && listener != null) {
+                runCatching { sp.removeOnSpatializerStateChangedListener(listener) }
+            }
         }
     }
 

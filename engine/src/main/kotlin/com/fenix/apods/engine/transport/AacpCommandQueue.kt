@@ -6,6 +6,7 @@ import com.fenix.apods.protocol.model.ControlId
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -90,17 +91,21 @@ class AacpCommandQueue(
             value = value.copyOf(),
             preflight = preflight
         )
+        var jobToStart: Job? = null
         val launchedJob = synchronized(lock) {
             if (!scope.isActive) {
                 null
             } else {
                 channel.trySend(cmd)
                 if (workerJob?.isActive != true) {
-                    workerJob = scope.launch { runWorker() }
+                    val created = scope.launch(start = CoroutineStart.LAZY) { runWorker() }
+                    workerJob = created
+                    jobToStart = created
                 }
                 workerJob
             }
         }
+        jobToStart?.start()
         if (launchedJob == null || launchedJob.isCancelled || !scope.isActive) {
             synchronized(lock) {
                 cmd.cancelled = true

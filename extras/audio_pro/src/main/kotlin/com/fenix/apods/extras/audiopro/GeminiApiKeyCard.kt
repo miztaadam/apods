@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
@@ -53,6 +54,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +63,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.fenix.apods.engine.store.MagicKeyStore
 import com.fenix.apods.extras.audiopro.translation.LiveTranslationCoordinator
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 private val KeyConfiguredGreen = Color(0xFF30D158)
@@ -256,6 +259,10 @@ fun GeminiApiKeyCard(
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
                 label = { Text("Paste Gemini API Key") },
+                keyboardOptions = KeyboardOptions(
+                    autoCorrectEnabled = false,
+                    keyboardType = KeyboardType.Ascii
+                ),
                 visualTransformation = if (revealDraft) {
                     VisualTransformation.None
                 } else {
@@ -313,6 +320,8 @@ fun GeminiApiKeyCard(
                                 savedKey = cleaned
                                 draftKey = ""
                                 statusText = "Saved Gemini API key to encrypted Keystore"
+                            } catch (ce: CancellationException) {
+                                throw ce
                             } catch (t: Throwable) {
                                 statusText = "Failed to save key: ${t.message ?: "keystore error"}"
                             } finally {
@@ -341,6 +350,8 @@ fun GeminiApiKeyCard(
                                     savedKey = null
                                     draftKey = ""
                                     statusText = "Cleared Gemini API key — Auto uses offline ML Kit"
+                                } catch (ce: CancellationException) {
+                                    throw ce
                                 } catch (t: Throwable) {
                                     statusText = "Failed to clear key: ${t.message ?: "keystore error"}"
                                 } finally {

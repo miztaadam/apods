@@ -22,7 +22,7 @@ class RssiProximityEstimator(
     alpha: Float = DEFAULT_ALPHA
 ) {
     private val lock = Any()
-    private val clampedAlpha: Float = alpha.coerceIn(0.01f, 1.0f)
+    private val clampedAlpha: Float = if (alpha.isFinite()) alpha.coerceIn(0.01f, 1.0f) else DEFAULT_ALPHA
     private var smoothedDbm: Float? = null
 
     fun update(rawDbm: Int): ProximityEstimate = synchronized(lock) {

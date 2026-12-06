@@ -95,12 +95,18 @@ class ApodsStateReconciler(
         synchronized(lock) {
             val current = _snapshot.value
             val clearedPending = if (phase == ConnectionPhase.DISCONNECTED) null else current.pendingListeningMode
+            val nextConversationLevel = if (phase == ConnectionPhase.DISCONNECTED) {
+                DEFAULT_CONVERSATION_IDLE_LEVEL
+            } else {
+                current.conversationSpeakingLevel
+            }
             if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.CONNECTING_AACP) {
                 lastAacpEarPlacement = null
             }
             _snapshot.value = current.copy(
                 connectionPhase = phase,
-                pendingListeningMode = clearedPending
+                pendingListeningMode = clearedPending,
+                conversationSpeakingLevel = nextConversationLevel
             )
         }
     }
@@ -248,14 +254,17 @@ class ApodsStateReconciler(
                 ((ad.leftInEar == true && current.leftPlacement != EarPlacement.IN_EAR) ||
                     (ad.rightInEar == true && current.rightPlacement != EarPlacement.IN_EAR))
 
+            var triggeredAutoConnect = false
             if (lidRisingEdge && canAutoConnect) {
                 val lastPopup = lastLidPopupElapsedMs
                 if (lastPopup == null || (nowMs - lastPopup) >= lidPopupCooldownMs) {
                     lastLidPopupElapsedMs = nowMs
                     effectsToEmit.add(ReconcilerEffect.ShowCasePopup(updated))
                     effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_LID_OPEN))
+                    triggeredAutoConnect = true
                 }
-            } else if (freshInEar) {
+            }
+            if (!triggeredAutoConnect && freshInEar) {
                 effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_EAR_DETECTED))
             }
         }
@@ -413,6 +422,7 @@ class ApodsStateReconciler(
 
     private companion object {
         const val EFFECTS_BUFFER_CAPACITY = 64
+        const val DEFAULT_CONVERSATION_IDLE_LEVEL = 9
         const val REASON_LID_OPEN = "lid_open"
         const val REASON_EAR_DETECTED = "ear_detected"
     }

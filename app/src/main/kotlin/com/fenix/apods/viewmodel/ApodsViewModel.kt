@@ -19,6 +19,7 @@ import com.fenix.apods.protocol.model.CustomEq
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
 import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.system.ApodsPreferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -270,8 +271,8 @@ class ApodsViewModel(
     private val _uiState = MutableStateFlow(
         ApodsUiState(
             snapshot = actions.snapshot.value,
-            adaptiveStrengthSlider = actions.snapshot.value.adaptiveStrength,
-            ppeCapSlider = actions.snapshot.value.ppeCapLevel,
+            adaptiveStrengthSlider = actions.snapshot.value.adaptiveStrength.coerceIn(0, 100),
+            ppeCapSlider = actions.snapshot.value.ppeCapLevel.coerceIn(0, 100),
             customEqDraft = actions.snapshot.value.customEq,
             accommodationDraft = actions.snapshot.value.headphoneAccommodation
                 ?: HeadphoneAccommodation(
@@ -286,6 +287,7 @@ class ApodsViewModel(
     val uiState: StateFlow<ApodsUiState> = _uiState.asStateFlow()
 
     private val listeningModeSeq = AtomicLong(0L)
+    private var activeConnectOps: Int = 0
     private var localPendingListeningMode: ListeningMode? = null
     private var localErrorBanner: String? = null
     private var adaptiveDebounceJob: Job? = null
@@ -303,34 +305,36 @@ class ApodsViewModel(
     private fun observeSnapshot() {
         viewModelScope.launch {
             actions.snapshot.collect { snap ->
+                val hwCustomEqChanged = snap.customEq != lastObservedHardwareCustomEq
+                if (hwCustomEqChanged) {
+                    lastObservedHardwareCustomEq = snap.customEq
+                }
+
+                val incomingAcc = snap.headphoneAccommodation
+                val hwAccChanged = incomingAcc != null && incomingAcc != lastObservedHardwareAccommodation
+                if (hwAccChanged) {
+                    lastObservedHardwareAccommodation = incomingAcc
+                }
+
                 _uiState.update { current ->
                     val resolvedPending = localPendingListeningMode ?: snap.pendingListeningMode
                     val resolvedAdaptive = if (adaptiveDebounceJob?.isActive == true) {
                         current.adaptiveStrengthSlider
                     } else {
-                        snap.adaptiveStrength
+                        snap.adaptiveStrength.coerceIn(0, 100)
                     }
                     val resolvedPpeCap = if (ppeCapDebounceJob?.isActive == true) {
                         current.ppeCapSlider
                     } else {
-                        snap.ppeCapLevel
+                        snap.ppeCapLevel.coerceIn(0, 100)
                     }
 
-                    val hwCustomEqChanged = snap.customEq != lastObservedHardwareCustomEq
-                    if (hwCustomEqChanged) {
-                        lastObservedHardwareCustomEq = snap.customEq
-                    }
                     val resolvedCustomEq = if (hwCustomEqChanged && customEqDebounceJob?.isActive != true) {
                         snap.customEq
                     } else {
                         current.customEqDraft
                     }
 
-                    val incomingAcc = snap.headphoneAccommodation
-                    val hwAccChanged = incomingAcc != null && incomingAcc != lastObservedHardwareAccommodation
-                    if (hwAccChanged) {
-                        lastObservedHardwareAccommodation = incomingAcc
-                    }
                     val resolvedAccommodation = if (hwAccChanged && !accommodationDirty) {
                         incomingAcc
                     } else {
@@ -401,38 +405,54 @@ class ApodsViewModel(
 
     fun connect() {
         viewModelScope.launch {
-            localErrorBanner = null
+            activeConnectOps++
+            clearLocalError()
             _uiState.update { it.copy(isConnectInProgress = true, errorBanner = null) }
-            val result = actions.connect()
-            val error = when (result) {
-                is ProfileResult.Connected -> null
-                is ProfileResult.Disconnected -> null
-                ProfileResult.NeedsUserPrompt ->
-                    "Enable Companion Device pairing or Shizuku for auto-connect"
-                is ProfileResult.Failed -> result.reason
-            }
-            if (error != null) {
-                localErrorBanner = error
-            }
-            _uiState.update { state ->
-                state.copy(
-                    isConnectInProgress = false,
-                    errorBanner = localErrorBanner ?: state.snapshot.lastErrorBanner
-                )
+            try {
+                val result = actions.connect()
+                val error = formatProfileError(result)
+                if (error != null) {
+                    localErrorBanner = error
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                localErrorBanner = t.message?.takeIf { it.isNotBlank() } ?: "Failed to connect AirPods"
+            } finally {
+                activeConnectOps = (activeConnectOps - 1).coerceAtLeast(0)
+                _uiState.update { state ->
+                    state.copy(
+                        isConnectInProgress = activeConnectOps > 0,
+                        errorBanner = localErrorBanner ?: state.snapshot.lastErrorBanner
+                    )
+                }
             }
         }
     }
 
     fun disconnect() {
         viewModelScope.launch {
-            localErrorBanner = null
+            activeConnectOps++
+            clearLocalError()
             _uiState.update { it.copy(isConnectInProgress = true, errorBanner = null) }
-            actions.disconnect()
-            _uiState.update { state ->
-                state.copy(
-                    isConnectInProgress = false,
-                    errorBanner = state.snapshot.lastErrorBanner
-                )
+            try {
+                val result = actions.disconnect()
+                val error = formatProfileError(result)
+                if (error != null) {
+                    localErrorBanner = error
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                localErrorBanner = t.message?.takeIf { it.isNotBlank() } ?: "Failed to disconnect AirPods"
+            } finally {
+                activeConnectOps = (activeConnectOps - 1).coerceAtLeast(0)
+                _uiState.update { state ->
+                    state.copy(
+                        isConnectInProgress = activeConnectOps > 0,
+                        errorBanner = localErrorBanner ?: state.snapshot.lastErrorBanner
+                    )
+                }
             }
         }
     }
@@ -444,13 +464,22 @@ class ApodsViewModel(
         _uiState.update { it.copy(pendingListeningMode = mode, errorBanner = null) }
 
         viewModelScope.launch {
-            val result = actions.setListeningMode(mode)
+            val outcome = try {
+                actions.setListeningMode(mode)
+            } catch (ce: CancellationException) {
+                if (listeningModeSeq.get() == seq) {
+                    localPendingListeningMode = null
+                }
+                throw ce
+            } catch (t: Throwable) {
+                CommandResult.TransportError(t.message?.takeIf { it.isNotBlank() } ?: "Listening mode failed")
+            }
             if (listeningModeSeq.get() == seq) {
                 localPendingListeningMode = null
-                localErrorBanner = when (result) {
+                localErrorBanner = when (outcome) {
                     is CommandResult.Confirmed -> null
                     CommandResult.TimedOut -> "Listening mode timed out waiting for AirPods confirmation"
-                    is CommandResult.TransportError -> result.reason
+                    is CommandResult.TransportError -> outcome.reason
                 }
                 _uiState.update { state ->
                     state.copy(
@@ -503,10 +532,12 @@ class ApodsViewModel(
         actions.setSleepDetection(enabled)
     }
 
-    fun setPpe(enabled: Boolean, capLevel: Int = uiState.value.ppeCapSlider) =
+    fun setPpe(enabled: Boolean, capLevel: Int = uiState.value.ppeCapSlider) {
+        ppeCapDebounceJob?.cancel()
         launchVerifiedToggle("Hearing Protection") {
             actions.setPpe(enabled, capLevel.coerceIn(0, 100))
         }
+    }
 
     fun onPpeCapLevelChanged(capLevel: Int) {
         val clamped = capLevel.coerceIn(0, 100)
@@ -552,7 +583,7 @@ class ApodsViewModel(
         )
         _uiState.update { it.copy(customEqDraft = next) }
         customEqDebounceJob?.cancel()
-        viewModelScope.launch {
+        customEqDebounceJob = viewModelScope.launch {
             dispatchCustomEq(next)
         }
     }
@@ -610,7 +641,7 @@ class ApodsViewModel(
     }
 
     fun resetAccommodationFlat() {
-        accommodationDirty = false
+        accommodationDirty = true
         _uiState.update { state ->
             state.copy(
                 accommodationDraft = state.accommodationDraft.copy(
@@ -940,6 +971,14 @@ class ApodsViewModel(
         localErrorBanner = null
         actions.dismissErrorBanner()
         _uiState.update { it.copy(errorBanner = null) }
+    }
+
+    private fun formatProfileError(result: ProfileResult): String? = when (result) {
+        is ProfileResult.Connected -> null
+        is ProfileResult.Disconnected -> null
+        ProfileResult.NeedsUserPrompt ->
+            "Enable Companion Device pairing or Shizuku for auto-connect"
+        is ProfileResult.Failed -> result.reason
     }
 
     private fun formatCommandFailure(label: String, result: CommandResult): String = when (result) {

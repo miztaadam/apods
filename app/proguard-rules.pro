@@ -1,8 +1,14 @@
 # Keep Apods classes, Room entities/DAOs, Glance widgets, Services, and Receivers
 -keep class com.fenix.apods.** { *; }
 
-# Keep Protobuf generated messages used by :protocol
+# Keep Protobuf generated messages used by :protocol, DataStore, and Glance
 -keep class * extends com.google.protobuf.GeneratedMessageLite { *; }
+-keep class * extends com.google.protobuf.GeneratedMessageLite$Builder { *; }
+
+# Keep Glance ActionCallback subclasses instantiated reflectively
+-keep class * implements androidx.glance.appwidget.action.ActionCallback {
+    public <init>();
+}
 
 # Keep HiddenApiBypass & Android Bluetooth / Shizuku reflection targets
 -keep class org.lsposed.hiddenapibypass.** { *; }
@@ -21,10 +27,13 @@
 -dontwarn moe.shizuku.**
 
 # Keep Room & Health Connect
--keep class * extends androidx.room.RoomDatabase
--keep @androidx.room.Entity class *
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep @androidx.room.Entity class * { *; }
+-keep @androidx.room.Dao interface * { *; }
 -keep class * extends androidx.health.connect.client.records.Record { *; }
+-keep class androidx.health.platform.client.** { *; }
 -dontwarn androidx.room.**
+-dontwarn androidx.health.platform.client.**
 
 # Keep ML Kit Translate & Google Play Services bridges
 -keep class com.google.mlkit.** { *; }

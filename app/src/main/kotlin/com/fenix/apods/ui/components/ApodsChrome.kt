@@ -52,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.ApodsMotion
@@ -226,9 +227,16 @@ fun <T> ApodsSegmentedControl(
                     val corner = CornerRadius(12.dp.toPx(), 12.dp.toPx())
                     val stroke = Stroke(width = 1.dp.toPx())
                     onDrawBehind {
+                        if (size.width <= 0f || size.height <= 0f) return@onDrawBehind
                         val count = options.size.coerceAtLeast(1)
                         val segWidth = size.width / count
-                        val left = animatedSlide.value.coerceIn(0f, (count - 1).toFloat()) * segWidth
+                        val clamped = animatedSlide.value.coerceIn(0f, (count - 1).toFloat())
+                        val visualIndex = if (layoutDirection == LayoutDirection.Rtl) {
+                            (count - 1) - clamped
+                        } else {
+                            clamped
+                        }
+                        val left = visualIndex * segWidth
                         drawRoundRect(
                             color = pillFill,
                             topLeft = Offset(left, 0f),
@@ -385,10 +393,16 @@ fun ApodsStudioSlider(
             }
         }
         Spacer(modifier = Modifier.height(4.dp))
+        val safeRange = if (valueRange.start <= valueRange.endInclusive) valueRange else 0f..100f
+        val safeValue = if (value.isFinite()) {
+            value.coerceIn(safeRange.start, safeRange.endInclusive)
+        } else {
+            safeRange.start
+        }
         Slider(
-            value = value,
+            value = safeValue,
             onValueChange = onValueChange,
-            valueRange = valueRange,
+            valueRange = safeRange,
             enabled = enabled,
             colors = apodsStudioSliderColors(accentColor)
         )

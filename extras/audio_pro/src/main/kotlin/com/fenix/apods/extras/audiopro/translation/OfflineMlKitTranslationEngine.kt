@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -77,14 +78,19 @@ class OfflineMlKitTranslationEngine(
 
     private val sessionMutex = Mutex()
     private val turnIdSeq = AtomicInteger(1)
+    private val sessionGeneration = AtomicInteger(0)
 
     @Volatile
     private var active: Boolean = false
+    @Volatile
     private var activeConfig: TranslationConfig? = null
+    @Volatile
     private var listenTranslator: Translator? = null
+    @Volatile
     private var speakTranslator: Translator? = null
     private var listenPipeSession: AudioPipeRecognizerSession? = null
     private var speakPipeSession: AudioPipeRecognizerSession? = null
+    @Volatile
     private var ttsController: OfflineTtsSynthesizer? = null
 
     override suspend fun startSession(config: TranslationConfig): Boolean {
@@ -136,12 +142,14 @@ class OfflineMlKitTranslationEngine(
                 )
             }
         )
-        sessionMutex.withLock {
+        val gen = sessionMutex.withLock {
+            val nextGen = sessionGeneration.incrementAndGet()
             active = true
             activeConfig = config
             listenTranslator = listenTx
             speakTranslator = speakTx
             ttsController = tts
+            nextGen
         }
 
         _statuses.tryEmit(
@@ -156,8 +164,8 @@ class OfflineMlKitTranslationEngine(
             listenTx.downloadModelIfNeeded(conditions).awaitTask()
             speakTx?.downloadModelIfNeeded(conditions)?.awaitTask()
             val ttsOk = tts.ensureInitialized()
-            if (!active) {
-                stopSession()
+            if (!active || sessionGeneration.get() != gen) {
+                closeLocalResources(gen, listenTx, speakTx, tts)
                 return false
             }
             if (!ttsOk) {
@@ -168,7 +176,7 @@ class OfflineMlKitTranslationEngine(
                         isDownloadingModel = false
                     )
                 )
-                stopSession()
+                closeLocalResources(gen, listenTx, speakTx, tts)
                 return false
             }
             _statuses.tryEmit(
@@ -179,18 +187,39 @@ class OfflineMlKitTranslationEngine(
             )
             true
         } catch (ce: CancellationException) {
-            stopSession()
+            withContext(NonCancellable) {
+                closeLocalResources(gen, listenTx, speakTx, tts)
+            }
             throw ce
         } catch (t: Throwable) {
-            _statuses.tryEmit(
-                TranslationEngineStatus(
-                    message = "Offline model download failed: ${t.message ?: "check internet once to cache language pack"}",
-                    isError = true,
-                    isDownloadingModel = false
+            if (sessionGeneration.get() == gen) {
+                _statuses.tryEmit(
+                    TranslationEngineStatus(
+                        message = "Offline model download failed: ${t.message ?: "check internet once to cache language pack"}",
+                        isError = true,
+                        isDownloadingModel = false
+                    )
                 )
-            )
-            stopSession()
+            }
+            closeLocalResources(gen, listenTx, speakTx, tts)
             false
+        }
+    }
+
+    private suspend fun closeLocalResources(
+        gen: Int,
+        listenTx: Translator,
+        speakTx: Translator?,
+        tts: OfflineTtsSynthesizer
+    ) {
+        if (sessionGeneration.get() == gen) {
+            stopSession()
+        } else {
+            withContext(ioDispatcher) {
+                runCatching { listenTx.close() }
+                runCatching { speakTx?.close() }
+                runCatching { tts.shutdown() }
+            }
         }
     }
 
@@ -227,6 +256,7 @@ class OfflineMlKitTranslationEngine(
         val speakPipe: AudioPipeRecognizerSession?
         val tts: OfflineTtsSynthesizer?
         sessionMutex.withLock {
+            sessionGeneration.incrementAndGet()
             active = false
             activeConfig = null
             listenTx = listenTranslator
@@ -354,6 +384,7 @@ class OfflineMlKitTranslationEngine(
         private var writeFd: ParcelFileDescriptor? = null
         private var silenceJob: Job? = null
         private var activeUtteranceDone: CompletableDeferred<Unit>? = null
+        private var activeUtteranceGen: Int = 0
         private var sawSpeechEnergy: Boolean = false
         private var disposed: Boolean = false
 
@@ -482,11 +513,12 @@ class OfflineMlKitTranslationEngine(
             val readEnd = pipe[0]
             val writeEnd = pipe[1]
             val utteranceDone = CompletableDeferred<Unit>()
-            synchronized(pipeStreamLock) {
+            val utteranceGen = synchronized(pipeStreamLock) {
                 readFd = readEnd
                 writeFd = writeEnd
                 writeStream = ParcelFileDescriptor.AutoCloseOutputStream(writeEnd)
                 activeUtteranceDone = utteranceDone
+                ++activeUtteranceGen
             }
             sawSpeechEnergy = true
 
@@ -504,32 +536,47 @@ class OfflineMlKitTranslationEngine(
                 putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16_000)
             }
 
-            val started = withContext(Dispatchers.Main.immediate) {
-                try {
-                    val rec = recognizer ?: createPreferredRecognizer(canUseOnDevice).also {
-                        it.setRecognitionListener(UtteranceRecognitionListener())
-                        recognizer = it
-                    }
-                    rec.startListening(intent)
-                    true
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    _statuses.tryEmit(
-                        TranslationEngineStatus(
-                            message = "Offline speech recognizer start failed: ${t.message ?: "service error"}",
-                            isError = true
+            val started = try {
+                withContext(Dispatchers.Main.immediate) {
+                    try {
+                        val rec = recognizer ?: createPreferredRecognizer(canUseOnDevice).also {
+                            recognizer = it
+                        }
+                        rec.setRecognitionListener(UtteranceRecognitionListener(utteranceGen))
+                        rec.startListening(intent)
+                        true
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        _statuses.tryEmit(
+                            TranslationEngineStatus(
+                                message = "Offline speech recognizer start failed: ${t.message ?: "service error"}",
+                                isError = true
+                            )
                         )
-                    )
-                    false
+                        false
+                    }
                 }
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable + ioDispatcher) {
+                    synchronized(pipeStreamLock) {
+                        if (activeUtteranceGen == utteranceGen) {
+                            closePipeStreamsLocked()
+                            activeUtteranceDone?.complete(Unit)
+                            activeUtteranceDone = null
+                        }
+                    }
+                }
+                throw ce
             }
             if (!started) {
                 withContext(ioDispatcher) {
                     synchronized(pipeStreamLock) {
-                        closePipeStreamsLocked()
-                        activeUtteranceDone?.complete(Unit)
-                        activeUtteranceDone = null
+                        if (activeUtteranceGen == utteranceGen) {
+                            closePipeStreamsLocked()
+                            activeUtteranceDone?.complete(Unit)
+                            activeUtteranceDone = null
+                        }
                     }
                 }
                 return false
@@ -584,7 +631,9 @@ class OfflineMlKitTranslationEngine(
             readFd = null
         }
 
-        private inner class UtteranceRecognitionListener : RecognitionListener {
+        private inner class UtteranceRecognitionListener(
+            private val utteranceGen: Int
+        ) : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
             override fun onRmsChanged(rmsdB: Float) = Unit
@@ -595,12 +644,18 @@ class OfflineMlKitTranslationEngine(
 
             override fun onError(error: Int) {
                 scope.launch(ioDispatcher) {
-                    synchronized(pipeStreamLock) {
-                        closePipeStreamsLocked()
-                        activeUtteranceDone?.complete(Unit)
-                        activeUtteranceDone = null
+                    val isCurrent = synchronized(pipeStreamLock) {
+                        if (activeUtteranceGen != utteranceGen) {
+                            false
+                        } else {
+                            closePipeStreamsLocked()
+                            activeUtteranceDone?.complete(Unit)
+                            activeUtteranceDone = null
+                            true
+                        }
                     }
-                    if (error != SpeechRecognizer.ERROR_NO_MATCH &&
+                    if (isCurrent &&
+                        error != SpeechRecognizer.ERROR_NO_MATCH &&
                         error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
                         active
                     ) {
@@ -620,11 +675,13 @@ class OfflineMlKitTranslationEngine(
                     .orEmpty()
                 scope.launch(ioDispatcher) {
                     synchronized(pipeStreamLock) {
-                        closePipeStreamsLocked()
-                        activeUtteranceDone?.complete(Unit)
-                        activeUtteranceDone = null
+                        if (activeUtteranceGen == utteranceGen) {
+                            closePipeStreamsLocked()
+                            activeUtteranceDone?.complete(Unit)
+                            activeUtteranceDone = null
+                        }
                     }
-                    if (recognized.isNotBlank()) {
+                    if (recognized.isNotBlank() && active) {
                         translateAndSpeak(channel, recognized)
                     }
                 }
@@ -714,7 +771,22 @@ class OfflineMlKitTranslationEngine(
                     }
                 }
             }
-            return withTimeoutOrNull(TTS_INIT_TIMEOUT_MS) { deferred.await() } == true
+            val initialized = withTimeoutOrNull(TTS_INIT_TIMEOUT_MS) { deferred.await() } == true
+            if (!initialized) {
+                val failedEngine = synchronized(lock) {
+                    if (readyDeferred === deferred) {
+                        val existing = tts
+                        tts = null
+                        readyDeferred.complete(false)
+                        existing
+                    } else {
+                        null
+                    }
+                }
+                runCatching { failedEngine?.stop() }
+                runCatching { failedEngine?.shutdown() }
+            }
+            return initialized
         }
 
         suspend fun synthesizeToPcm(text: String, locale: Locale): Pair<ByteArray, Int>? = ttsMutex.withLock {
@@ -749,7 +821,7 @@ class OfflineMlKitTranslationEngine(
                 }
             } finally {
                 pendingUtterances.remove(utteranceId)
-                withContext(ioDispatcher) {
+                withContext(NonCancellable + ioDispatcher) {
                     runCatching { outFile.delete() }
                 }
             }
@@ -757,10 +829,13 @@ class OfflineMlKitTranslationEngine(
 
         fun shutdown() {
             val engine: TtsEngineAdapter?
+            val initDeferred: CompletableDeferred<Boolean>
             synchronized(lock) {
                 engine = tts
                 tts = null
+                initDeferred = readyDeferred
             }
+            initDeferred.complete(false)
             pendingUtterances.values.forEach { it.complete(false) }
             pendingUtterances.clear()
             runCatching { engine?.stop() }
@@ -813,7 +888,7 @@ class OfflineMlKitTranslationEngine(
                 val chunkId = String(wavBytes, offset, 4, Charsets.US_ASCII)
                 val chunkSize = buf.getInt(offset + 4)
                 val chunkDataStart = offset + 8
-                if (chunkSize < 0 || chunkDataStart + chunkSize > wavBytes.size) break
+                if (chunkSize < 0 || chunkSize > wavBytes.size - chunkDataStart) break
 
                 when (chunkId) {
                     "fmt " -> {

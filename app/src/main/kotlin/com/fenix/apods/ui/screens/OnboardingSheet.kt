@@ -59,7 +59,6 @@ import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.extras.gestures.ApodsNotificationListener
 import com.fenix.apods.extras.gestures.CameraRemoteAccessibilityService
 import com.fenix.apods.ui.components.ApodsCard
-import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.apodsSemanticGreen
@@ -120,7 +119,8 @@ fun OnboardingSheet(
     onRequestBluetooth: () -> Unit,
     onRequestNotifications: () -> Unit,
     onRequestCdmAssociation: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    refreshSignal: Int = 0
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -133,11 +133,20 @@ fun OnboardingSheet(
                 refreshTick++
             }
         }
+        val shizukuListener = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+            if (requestCode == SHIZUKU_REQ_CODE) {
+                refreshTick++
+            }
+        }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        runCatching { Shizuku.addRequestPermissionResultListener(shizukuListener) }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            runCatching { Shizuku.removeRequestPermissionResultListener(shizukuListener) }
+        }
     }
 
-    val status = remember(refreshTick, context) { readSetupChecklistStatus(context) }
+    val status = remember(refreshTick, refreshSignal, context) { readSetupChecklistStatus(context) }
     val completedCore = listOf(
         status.bluetoothGranted,
         status.cdmAssociated,
@@ -149,7 +158,7 @@ fun OnboardingSheet(
         label = "onboardingCoreProgress"
     )
     val semanticGreen = apodsSemanticGreen()
-    val progressColor = if (completedCore == 3) semanticGreen else ApodsColors.AccentBlue
+    val progressColor = if (completedCore == 3) semanticGreen else MaterialTheme.colorScheme.primary
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     ModalBottomSheet(
@@ -209,7 +218,13 @@ fun OnboardingSheet(
                 subtitle = "Required for BLE Continuity ads and AACP L2CAP",
                 done = status.bluetoothGranted,
                 actionLabel = "Grant",
-                onAction = onRequestBluetooth
+                onAction = {
+                    if (status.bluetoothGranted) {
+                        openAppDetails(context)
+                    } else {
+                        onRequestBluetooth()
+                    }
+                }
             )
             ChecklistRow(
                 title = "Companion Device Presence",
@@ -230,7 +245,13 @@ fun OnboardingSheet(
                 subtitle = "1-tap ANC / Transparency / Adaptive shade controls",
                 done = status.notificationsGranted,
                 actionLabel = "Allow",
-                onAction = onRequestNotifications
+                onAction = {
+                    if (status.notificationsGranted) {
+                        openAppDetails(context)
+                    } else {
+                        onRequestNotifications()
+                    }
+                }
             )
             ChecklistRow(
                 title = "Case-Open Floating Popup",
@@ -263,7 +284,7 @@ fun OnboardingSheet(
                 done = status.shizukuAuthorized,
                 actionLabel = if (status.shizukuRunning) "Authorize" else "App Info",
                 onAction = {
-                    if (status.shizukuRunning) {
+                    if (status.shizukuRunning && !status.shizukuAuthorized) {
                         runCatching { Shizuku.requestPermission(SHIZUKU_REQ_CODE) }
                     } else {
                         openAppDetails(context)

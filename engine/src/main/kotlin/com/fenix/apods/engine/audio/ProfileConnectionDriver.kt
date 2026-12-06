@@ -12,6 +12,7 @@ import android.bluetooth.BluetoothStatusCodes
 import android.content.AttributionSource
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.IInterface
 import android.os.Process
@@ -78,6 +79,9 @@ class AndroidProfileConnectionDriver(
     @Volatile
     private var activeTier: ProfileDriverTier = ProfileDriverTier.USER_PROMPT_FALLBACK
 
+    @Volatile
+    private var closed: Boolean = false
+
     override fun currentTier(): ProfileDriverTier = activeTier
 
     override suspend fun connectAudio(device: BluetoothDevice): ProfileResult =
@@ -87,15 +91,18 @@ class AndroidProfileConnectionDriver(
         executeProfileAction(device = device, connect = false)
 
     fun close() {
+        closed = true
         val btAdapter = adapter ?: return
-        cachedA2dp?.let { proxy ->
-            runCatching { btAdapter.closeProfileProxy(BluetoothProfile.A2DP, proxy) }
-        }
-        cachedHeadset?.let { proxy ->
-            runCatching { btAdapter.closeProfileProxy(BluetoothProfile.HEADSET, proxy) }
-        }
+        val a2dp = cachedA2dp
+        val headset = cachedHeadset
         cachedA2dp = null
         cachedHeadset = null
+        a2dp?.let { proxy ->
+            runCatching { btAdapter.closeProfileProxy(BluetoothProfile.A2DP, proxy) }
+        }
+        headset?.let { proxy ->
+            runCatching { btAdapter.closeProfileProxy(BluetoothProfile.HEADSET, proxy) }
+        }
     }
 
     private suspend fun executeProfileAction(
@@ -160,6 +167,9 @@ class AndroidProfileConnectionDriver(
                     sawSecurityFailure = true
                 }
                 is ProfileReflection.InvokeResult.Failure -> {
+                    if (a2dpResult.cause is DeadObjectException) {
+                        cachedA2dp = null
+                    }
                     lastFailureReason = a2dpResult.cause.message ?: a2dpResult.cause::class.simpleName
                 }
             }
@@ -198,15 +208,24 @@ class AndroidProfileConnectionDriver(
 
     @SuppressLint("MissingPermission")
     private suspend fun getProfileProxy(profile: Int): BluetoothProfile? {
+        if (closed) return null
         cachedProxyFor(profile)?.let { return it }
         val btAdapter = adapter ?: return null
 
         return proxyMutex.withLock {
+            if (closed) return@withLock null
             cachedProxyFor(profile)?.let { return@withLock it }
             withTimeoutOrNull(PROXY_BIND_TIMEOUT_MS) {
                 suspendCancellableCoroutine<BluetoothProfile?> { cont ->
                     val listener = object : BluetoothProfile.ServiceListener {
                         override fun onServiceConnected(profileId: Int, proxy: BluetoothProfile) {
+                            if (closed) {
+                                runCatching { btAdapter.closeProfileProxy(profileId, proxy) }
+                                if (cont.isActive) {
+                                    cont.resume(null)
+                                }
+                                return
+                            }
                             storeCachedProxy(profileId, proxy)
                             if (cont.isActive) {
                                 cont.resume(proxy)

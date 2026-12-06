@@ -1,5 +1,7 @@
 package com.fenix.apods.extras.audiopro
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -19,6 +21,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,6 +37,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -123,8 +127,22 @@ class AndroidRecordingStorage(context: Context) : RecordingStorage {
         if (!recordingsDir.exists()) {
             recordingsDir.mkdirs()
         }
-        val target = File(recordingsDir, fileName)
+        val target = resolveUniqueTargetFile(recordingsDir, fileName)
         return WavFileSessionWriter(target, createdAtEpochMs)
+    }
+
+    private fun resolveUniqueTargetFile(dir: File, fileName: String): File {
+        var candidate = File(dir, fileName)
+        if (!candidate.exists()) return candidate
+        val dotIdx = fileName.lastIndexOf('.')
+        val base = if (dotIdx > 0) fileName.substring(0, dotIdx) else fileName
+        val ext = if (dotIdx > 0) fileName.substring(dotIdx) else ""
+        var suffix = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "${base}_$suffix$ext")
+            suffix++
+        }
+        return candidate
     }
 
     override fun listRecordings(): List<SavedRecording> {
@@ -174,7 +192,7 @@ class AndroidRecordingStorage(context: Context) : RecordingStorage {
             if (closed) return null
             closed = true
             return try {
-                val clampedBytes = dataBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val clampedBytes = dataBytes.coerceAtMost(WavRecorder.MAX_WAV_DATA_BYTES.toLong()).toInt()
                 raf.seek(0L)
                 raf.write(WavRecorder.buildWavHeader(clampedBytes))
                 raf.close()
@@ -215,6 +233,7 @@ class AndroidRecordingStorage(context: Context) : RecordingStorage {
 class AndroidWavAudioPlayer(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : WavAudioPlayer {
+    private val playMutex = Mutex()
     private val trackLock = Any()
     private var activeTrack: AudioTrack? = null
 
@@ -222,70 +241,99 @@ class AndroidWavAudioPlayer(
     private var stopped = false
 
     override suspend fun playWavFile(filePath: String) = withContext(ioDispatcher) {
-        stopped = false
-        val file = File(filePath)
-        if (!file.exists() || file.length() <= WavRecorder.WAV_HEADER_SIZE) return@withContext
+        playMutex.withLock {
+            stopped = false
+            val file = File(filePath)
+            val fileLength = file.length()
+            if (!file.exists() || fileLength <= WavRecorder.WAV_HEADER_SIZE) return@withLock
 
-        val bytes = file.readBytes()
-        val parsed = parseWavMetadata(bytes)
-        val sampleRate = parsed.first
-        val dataOffset = parsed.second
-        val dataLength = parsed.third
-        if (dataLength <= 0 || dataOffset + dataLength > bytes.size) return@withContext
+            FileInputStream(file).use { fis ->
+                val header = ByteArray(WavRecorder.WAV_HEADER_SIZE)
+                if (readFully(fis, header) < WavRecorder.WAV_HEADER_SIZE) return@withLock
+                val (sampleRate, dataLength) = parseWavHeaderMetadata(header, fileLength)
+                if (dataLength <= 0L) return@withLock
 
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
 
-        synchronized(trackLock) {
-            activeTrack = track
-        }
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    runCatching { track.release() }
+                    throw IllegalStateException("AudioTrack failed to initialize")
+                }
 
-        try {
-            track.play()
-            var offset = dataOffset
-            var bytesWrittenTotal = 0L
-            val end = dataOffset + dataLength
-            while (!stopped && coroutineContext.isActive && offset < end) {
-                val chunk = minOf(minBuf, end - offset)
-                val written = track.write(bytes, offset, chunk, AudioTrack.WRITE_BLOCKING)
-                if (written <= 0) break
-                offset += written
-                bytesWrittenTotal += written.toLong()
-            }
+                val abortedBeforeStart = synchronized(trackLock) {
+                    if (stopped || !coroutineContext.isActive) {
+                        true
+                    } else {
+                        activeTrack = track
+                        false
+                    }
+                }
+                if (abortedBeforeStart) {
+                    runCatching { track.release() }
+                    return@withLock
+                }
 
-            if (!stopped && coroutineContext.isActive && bytesWrittenTotal > 0L) {
-                val totalFrames = bytesWrittenTotal / 2L
-                // In MODE_STREAM, stop() marks end-of-stream so buffered audio drains cleanly.
-                runCatching { track.stop() }
-                waitForPlaybackHeadDrain(track, totalFrames, sampleRate)
+                try {
+                    track.play()
+                    val chunkBuf = ByteArray(minBuf)
+                    var remaining = dataLength
+                    var bytesWrittenTotal = 0L
+                    while (!stopped && coroutineContext.isActive && remaining > 0L) {
+                        val toRead = minOf(chunkBuf.size.toLong(), remaining).toInt()
+                        val read = fis.read(chunkBuf, 0, toRead)
+                        if (read <= 0) break
+                        var chunkOffset = 0
+                        while (!stopped && coroutineContext.isActive && chunkOffset < read) {
+                            val written = track.write(
+                                chunkBuf,
+                                chunkOffset,
+                                read - chunkOffset,
+                                AudioTrack.WRITE_BLOCKING
+                            )
+                            if (written <= 0) break
+                            chunkOffset += written
+                            bytesWrittenTotal += written.toLong()
+                        }
+                        if (chunkOffset < read) break
+                        remaining -= read.toLong()
+                    }
+
+                    if (!stopped && coroutineContext.isActive && bytesWrittenTotal > 0L) {
+                        val totalFrames = bytesWrittenTotal / 2L
+                        // In MODE_STREAM, stop() marks end-of-stream so buffered audio drains cleanly.
+                        runCatching { track.stop() }
+                        waitForPlaybackHeadDrain(track, totalFrames, sampleRate)
+                    }
+                } finally {
+                    synchronized(trackLock) {
+                        if (activeTrack === track) activeTrack = null
+                    }
+                    runCatching { track.stop() }
+                    runCatching { track.release() }
+                }
             }
-        } finally {
-            synchronized(trackLock) {
-                if (activeTrack === track) activeTrack = null
-            }
-            runCatching { track.stop() }
-            runCatching { track.release() }
         }
     }
 
@@ -319,14 +367,25 @@ class AndroidWavAudioPlayer(
         }
     }
 
-    private fun parseWavMetadata(bytes: ByteArray): Triple<Int, Int, Int> {
-        if (bytes.size < WavRecorder.WAV_HEADER_SIZE) {
-            return Triple(WavRecorder.SAMPLE_RATE_HZ, 0, 0)
+    private fun readFully(fis: FileInputStream, dest: ByteArray): Int {
+        var total = 0
+        while (total < dest.size) {
+            val read = fis.read(dest, total, dest.size - total)
+            if (read <= 0) break
+            total += read
         }
-        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        return total
+    }
+
+    private fun parseWavHeaderMetadata(header: ByteArray, fileLength: Long): Pair<Int, Long> {
+        if (header.size < WavRecorder.WAV_HEADER_SIZE) {
+            return WavRecorder.SAMPLE_RATE_HZ to 0L
+        }
+        val buf = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
         val sampleRate = buf.getInt(24).takeIf { it in 8_000..192_000 } ?: WavRecorder.SAMPLE_RATE_HZ
-        val dataSize = buf.getInt(40).coerceIn(0, bytes.size - WavRecorder.WAV_HEADER_SIZE)
-        return Triple(sampleRate, WavRecorder.WAV_HEADER_SIZE, dataSize)
+        val maxData = (fileLength - WavRecorder.WAV_HEADER_SIZE).coerceAtLeast(0L)
+        val headerDataSize = buf.getInt(40).toLong().coerceIn(0L, maxData)
+        return sampleRate to headerDataSize
     }
 
     private companion object {
@@ -361,6 +420,7 @@ class WavRecorder(
 
     private val stateMutex = Mutex()
     private val recordingSessionToken = AtomicInteger(0)
+    private val playbackToken = AtomicInteger(0)
     private val micFrameQueue = Channel<Pair<Int, List<MicAccessUnit>>>(Channel.UNLIMITED)
 
     private var activeWriter: RecordingSessionWriter? = null
@@ -444,7 +504,7 @@ class WavRecorder(
         val acquireResult = try {
             transport.acquireMicStream(MIC_STREAM_OWNER)
         } catch (ce: CancellationException) {
-            withContext(ioDispatcher) {
+            withContext(NonCancellable + ioDispatcher) {
                 runCatching { writer.abort() }
                 runCatching { decoder.close() }
             }
@@ -514,6 +574,7 @@ class WavRecorder(
                 stopPlaybackLocked()
                 if (alreadyPlaying) return@withLock
 
+                val token = playbackToken.incrementAndGet()
                 _uiState.update { it.copy(playingFileId = recording.id, statusMessage = null) }
                 playbackJob = scope.launch {
                     try {
@@ -521,12 +582,16 @@ class WavRecorder(
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
-                        _uiState.update {
-                            it.copy(statusMessage = "Playback failed: ${t.message ?: "audio error"}")
+                        if (playbackToken.get() == token) {
+                            _uiState.update {
+                                it.copy(statusMessage = "Playback failed: ${t.message ?: "audio error"}")
+                            }
                         }
                     } finally {
-                        _uiState.update { state ->
-                            if (state.playingFileId == recording.id) state.copy(playingFileId = null) else state
+                        if (playbackToken.get() == token) {
+                            _uiState.update { state ->
+                                if (state.playingFileId == recording.id) state.copy(playingFileId = null) else state
+                            }
                         }
                     }
                 }
@@ -705,6 +770,7 @@ class WavRecorder(
     }
 
     private fun stopPlaybackLocked() {
+        playbackToken.incrementAndGet()
         playbackJob?.cancel()
         playbackJob = null
         runCatching { player.stop() }
@@ -739,6 +805,7 @@ class WavRecorder(
         const val CHANNELS: Int = 1
         const val BITS_PER_SAMPLE: Int = 16
         const val WAV_HEADER_SIZE: Int = 44
+        const val MAX_WAV_DATA_BYTES: Int = Int.MAX_VALUE - 36
         private const val WAVEFORM_BAR_COUNT: Int = 32
 
         /**
@@ -750,7 +817,7 @@ class WavRecorder(
             channels: Int = CHANNELS,
             bitsPerSample: Int = BITS_PER_SAMPLE
         ): ByteArray {
-            val safeDataBytes = dataBytes.coerceAtLeast(0)
+            val safeDataBytes = dataBytes.coerceIn(0, MAX_WAV_DATA_BYTES)
             val byteRate = sampleRate * channels * (bitsPerSample / 8)
             val blockAlign = channels * (bitsPerSample / 8)
             val chunkSize = 36 + safeDataBytes
@@ -807,9 +874,15 @@ class WavRecorder(
                 type = "audio/wav"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, recording.fileName)
+                clipData = ClipData.newRawUri(recording.fileName, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            return Intent.createChooser(sendIntent, "Share 64 kHz WAV Recording")
+            return Intent.createChooser(sendIntent, "Share 64 kHz WAV Recording").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (context !is Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
         }
     }
 }

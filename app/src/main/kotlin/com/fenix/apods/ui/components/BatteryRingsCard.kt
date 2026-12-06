@@ -40,6 +40,8 @@ import com.fenix.apods.protocol.model.EarPlacement
 import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.LocalReducedMotion
+import com.fenix.apods.ui.theme.apodsSemanticAmber
+import com.fenix.apods.ui.theme.apodsSemanticGreen
 import com.fenix.apods.ui.theme.tabular
 
 /**
@@ -135,12 +137,14 @@ fun BatteryRingGauge(
         animationSpec = ApodsMotion.standardSpring(reducedMotion),
         label = "batteryRing_$label"
     )
+    val semanticGreen = apodsSemanticGreen()
+    val semanticAmber = apodsSemanticAmber()
     val ringColor = when {
         level == null -> MaterialTheme.colorScheme.outline
-        isCharging -> ApodsColors.ReadyGreen
+        isCharging -> semanticGreen
         level <= 10 -> ApodsColors.ErrorRed
-        level <= 25 -> ApodsColors.WarningAmber
-        else -> ApodsColors.ReadyGreen
+        level <= 25 -> semanticAmber
+        else -> semanticGreen
     }
     val ringHighlight = when {
         level == null -> MaterialTheme.colorScheme.outline
@@ -163,6 +167,9 @@ fun BatteryRingGauge(
                 .size(ringSize)
                 .drawWithCache {
                     val strokePx = 6.dp.toPx()
+                    if (size.width <= strokePx || size.height <= strokePx) {
+                        return@drawWithCache onDrawBehind {}
+                    }
                     val glowStrokePx = strokePx * 1.9f
                     val trackStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
                     val glowStroke = Stroke(width = glowStrokePx, cap = StrokeCap.Round)
@@ -188,7 +195,7 @@ fun BatteryRingGauge(
                             size = arcSize,
                             style = trackStroke
                         )
-                        val progress = animatedFraction.value
+                        val progress = animatedFraction.value.coerceIn(0f, 1f)
                         if (level != null && progress > 0f) {
                             val sweep = 360f * progress
                             drawArc(
@@ -225,7 +232,7 @@ fun BatteryRingGauge(
                     Icon(
                         imageVector = Icons.Rounded.Bolt,
                         contentDescription = "Charging",
-                        tint = ApodsColors.ReadyGreen,
+                        tint = semanticGreen,
                         modifier = Modifier.size(14.dp)
                     )
                 }

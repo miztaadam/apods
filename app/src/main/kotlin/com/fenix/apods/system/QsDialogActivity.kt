@@ -20,7 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
@@ -41,6 +43,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fenix.apods.MainActivity
@@ -66,6 +69,7 @@ class QsDialogActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        window.isNavigationBarContrastEnforced = false
 
         setContent {
             ApodsTheme {
@@ -123,10 +127,13 @@ class QsDialogActivity : ComponentActivity() {
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .drawWithCache {
+                                    if (size.width <= 0f || size.height <= 0f) {
+                                        return@drawWithCache onDrawBehind {}
+                                    }
                                     val wash = Brush.radialGradient(
                                         colors = listOf(glowAccent.copy(alpha = 0.13f), Color.Transparent),
                                         center = Offset(size.width * 0.5f, size.height * 0.20f),
-                                        radius = size.width * 0.72f
+                                        radius = (size.width * 0.72f).coerceAtLeast(1f)
                                     )
                                     onDrawBehind {
                                         drawRect(brush = wash)
@@ -134,7 +141,9 @@ class QsDialogActivity : ComponentActivity() {
                                 }
                         ) {
                             Column(
-                                modifier = Modifier.padding(18.dp),
+                                modifier = Modifier
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(18.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
@@ -153,7 +162,9 @@ class QsDialogActivity : ComponentActivity() {
                                         Text(
                                             text = snapshot.targetName,
                                             style = MaterialTheme.typography.titleLarge,
-                                            fontWeight = FontWeight.Bold
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
                                             text = statusLabel,
@@ -199,7 +210,10 @@ class QsDialogActivity : ComponentActivity() {
                                 ) {
                                     Text(
                                         text = "Conversational Awareness",
-                                        style = MaterialTheme.typography.bodyMedium
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 12.dp)
                                     )
                                     Switch(
                                         checked = snapshot.conversationAwarenessEnabled,

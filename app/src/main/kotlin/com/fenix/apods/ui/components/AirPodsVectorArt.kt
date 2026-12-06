@@ -182,6 +182,9 @@ fun AirPodsVectorArt(
                 contentDescription = "AirPods Pro 3 artwork, lid ${if (lidOpen) "open" else "closed"}"
             }
             .drawWithCache {
+                if (size.width <= 0f || size.height <= 0f) {
+                    return@drawWithCache onDrawBehind {}
+                }
                 val cx = size.width * 0.5f
                 val cy = size.height * 0.52f
                 val unit = size.minDimension
@@ -193,7 +196,7 @@ fun AirPodsVectorArt(
                 val shadowTint = if (isDark) Color.Black.copy(alpha = 0.48f) else Color(0xFF0F172A).copy(alpha = 0.16f)
 
                 val backdropCenter = Offset(cx, cy)
-                val backdropRadius = unit * 0.50f
+                val backdropRadius = (unit * 0.50f).coerceAtLeast(1f)
                 val lightStudioBackdropBrush = if (!isDark) {
                     Brush.radialGradient(
                         colorStops = arrayOf(
@@ -215,7 +218,7 @@ fun AirPodsVectorArt(
                         Color.Transparent
                     ),
                     center = Offset(cx, cy),
-                    radius = unit * 0.92f
+                    radius = (unit * 0.92f).coerceAtLeast(1f)
                 )
 
                 val leftBudCache = buildBudCache(
@@ -369,7 +372,7 @@ private fun buildBudCache(
                 Color(0xFFB8C4D5).copy(alpha = 0.88f * alpha)
             ),
             center = Offset(tipCenter.x, tipCenter.y - tipSize.height * 0.22f),
-            radius = headRadius * 0.82f
+            radius = (headRadius * 0.82f).coerceAtLeast(1f)
         ),
         boreTopLeft = boreTopLeft,
         boreSize = boreSize,
@@ -382,7 +385,7 @@ private fun buildBudCache(
                 ApodsColors.PodCeramicShadow.copy(alpha = alpha)
             ),
             center = Offset(headCenter.x - dir * headRadius * 0.28f, headCenter.y - headRadius * 0.30f),
-            radius = headRadius * 1.48f
+            radius = (headRadius * 1.48f).coerceAtLeast(1f)
         ),
         ventTopLeft = ventTopLeft,
         ventSize = Size(ventW, ventH),
@@ -396,7 +399,7 @@ private fun buildBudCache(
         shadowBrush = Brush.radialGradient(
             colors = listOf(shadowTint.copy(alpha = shadowTint.alpha * alpha), Color.Transparent),
             center = shadowCenter,
-            radius = shadowRadius
+            radius = shadowRadius.coerceAtLeast(1f)
         )
     )
 }
@@ -481,14 +484,14 @@ private fun buildCaseCache(
                 Color.Transparent
             ),
             center = ledCenter,
-            radius = ledGlowRadius
+            radius = ledGlowRadius.coerceAtLeast(1f)
         ),
         shadowCenter = shadowCenter,
         shadowRadius = shadowRadius,
         shadowBrush = Brush.radialGradient(
             colors = listOf(shadowTint, Color.Transparent),
             center = shadowCenter,
-            radius = shadowRadius
+            radius = shadowRadius.coerceAtLeast(1f)
         )
     )
 }

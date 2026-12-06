@@ -40,6 +40,7 @@ data class HeartRateSessionSummary(
 interface HeartRateRepository {
     suspend fun startSession(startedAtEpochMs: Long): Long
     suspend fun endSession(sessionId: Long, endedAtEpochMs: Long)
+    suspend fun closeOrphanedSessions(fallbackEndedAtEpochMs: Long) = Unit
     suspend fun insertSample(sample: HeartRateSampleRecord): Long
     fun observeRecentSamples(limit: Int): Flow<List<HeartRateSampleRecord>>
     fun observeSessions(limit: Int): Flow<List<HeartRateSessionSummary>>
@@ -88,6 +89,19 @@ interface HeartRateDao {
 
     @Query("UPDATE heart_rate_sessions SET endedAtEpochMs = :endedAtEpochMs WHERE sessionId = :sessionId")
     suspend fun endSession(sessionId: Long, endedAtEpochMs: Long)
+
+    @Query(
+        """
+        UPDATE heart_rate_sessions
+        SET endedAtEpochMs = COALESCE(
+            (SELECT MAX(timestampEpochMs) FROM heart_rate_samples WHERE sessionId = heart_rate_sessions.sessionId),
+            startedAtEpochMs,
+            :fallbackEndedAtEpochMs
+        )
+        WHERE endedAtEpochMs IS NULL
+        """
+    )
+    suspend fun closeOrphanedSessions(fallbackEndedAtEpochMs: Long)
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertSample(sample: HeartRateSampleEntity): Long
@@ -175,6 +189,10 @@ class RoomHeartRateRepository(
 
     override suspend fun endSession(sessionId: Long, endedAtEpochMs: Long) {
         dao.endSession(sessionId = sessionId, endedAtEpochMs = endedAtEpochMs)
+    }
+
+    override suspend fun closeOrphanedSessions(fallbackEndedAtEpochMs: Long) {
+        dao.closeOrphanedSessions(fallbackEndedAtEpochMs = fallbackEndedAtEpochMs)
     }
 
     override suspend fun insertSample(sample: HeartRateSampleRecord): Long =

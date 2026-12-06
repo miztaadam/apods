@@ -53,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -74,6 +75,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -128,6 +130,7 @@ class MainActivity : ComponentActivity() {
     private var showHealthConnectRationale by mutableStateOf(false)
     private var showPermanentDenialDialog by mutableStateOf<String?>(null)
     private var setupComplete by mutableStateOf(false)
+    private var checklistRefreshTick by mutableIntStateOf(0)
     private var pendingExtraRoute by mutableStateOf<String?>(null)
 
     private val bluetoothPermissionsLauncher =
@@ -184,6 +187,7 @@ class MainActivity : ComponentActivity() {
                     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                     OnboardingSheet(
                         targetMac = uiState.snapshot.targetMac,
+                        refreshSignal = checklistRefreshTick,
                         onRequestBluetooth = ::requestBluetoothPermissionsSafely,
                         onRequestNotifications = ::requestNotificationPermissionSafely,
                         onRequestCdmAssociation = {
@@ -324,6 +328,7 @@ class MainActivity : ComponentActivity() {
     private fun refreshSetupStatusAndService() {
         val status = readSetupChecklistStatus(this)
         setupComplete = status.coreComplete
+        checklistRefreshTick++
         if (hasAnyBluetoothPermission()) {
             ApodsForegroundService.start(this)
         }
@@ -399,10 +404,15 @@ private fun ApodsRoot(
 
     LaunchedEffect(pendingExtraRoute, registeredTools) {
         val targetRoute = pendingExtraRoute ?: return@LaunchedEffect
-        if (registeredTools.values.any { it.route == targetRoute }) {
+        val isKnownRoute = targetRoute == ROUTE_DIAGNOSTICS ||
+            TopTab.entries.any { it.route == targetRoute } ||
+            registeredTools.values.any { it.route == targetRoute }
+        if (isKnownRoute) {
             navController.navigate(targetRoute) {
                 launchSingleTop = true
             }
+            onConsumedExtraRoute()
+        } else if (registeredTools.isNotEmpty()) {
             onConsumedExtraRoute()
         }
     }
@@ -495,8 +505,16 @@ private fun ApodsRoot(
                         registeredTools = registeredTools,
                         contentPadding = listContentPadding,
                         onRenameAirPods = viewModel::renameAirPods,
-                        onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
-                        onOpenExtraTool = { tool -> navController.navigate(tool.route) },
+                        onOpenDiagnostics = {
+                            navController.navigate(ROUTE_DIAGNOSTICS) {
+                                launchSingleTop = true
+                            }
+                        },
+                        onOpenExtraTool = { tool ->
+                            navController.navigate(tool.route) {
+                                launchSingleTop = true
+                            }
+                        },
                         onDismissError = viewModel::dismissErrorBanner,
                         onDismissNotice = viewModel::dismissStatusNotice
                     )
@@ -535,13 +553,21 @@ private fun ApodsRoot(
                     DiagnosticsScreen(
                         snapshot = uiState.snapshot,
                         packets = packets,
-                        onBack = { navController.popBackStack() }
+                        onBack = {
+                            if (navController.previousBackStackEntry != null) {
+                                navController.popBackStack()
+                            }
+                        }
                     )
                 }
 
                 registeredTools.values.forEach { destination ->
                     composable(destination.route) {
-                        destination.content { navController.popBackStack() }
+                        destination.content {
+                            if (navController.previousBackStackEntry != null) {
+                                navController.popBackStack()
+                            }
+                        }
                     }
                 }
             }
@@ -600,9 +626,16 @@ private fun FloatingPillDock(
                     val corner = CornerRadius(24.dp.toPx(), 24.dp.toPx())
                     val borderStroke = Stroke(width = 1.dp.toPx())
                     onDrawBehind {
+                        if (size.width <= 0f || size.height <= 0f) return@onDrawBehind
                         val count = TopTab.entries.size
                         val tabWidth = size.width / count
-                        val left = animatedIndex.value.coerceIn(0f, (count - 1).toFloat()) * tabWidth
+                        val clamped = animatedIndex.value.coerceIn(0f, (count - 1).toFloat())
+                        val visualIndex = if (layoutDirection == LayoutDirection.Rtl) {
+                            (count - 1) - clamped
+                        } else {
+                            clamped
+                        }
+                        val left = visualIndex * tabWidth
                         drawRoundRect(
                             color = pillFill,
                             topLeft = Offset(left, 0f),

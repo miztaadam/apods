@@ -234,6 +234,7 @@ class ApodsBleScanner internal constructor(
     private var scanDesired: Boolean = false
     private var scanActive: Boolean = false
     private var priority: BleScanPriority = BleScanPriority.LOW_POWER
+    private var activePriority: BleScanPriority? = null
     private var retryJob: Job? = null
     private var tickJob: Job? = null
     private var retryIndex: Int = 0
@@ -253,11 +254,13 @@ class ApodsBleScanner internal constructor(
         override fun onScanFailed(errorCode: Int) {
             synchronized(lock) {
                 scanActive = false
+                activePriority = null
             }
             if (errorCode == SCAN_FAILED_ALREADY_STARTED) {
                 synchronized(lock) {
                     if (scanDesired) {
                         scanActive = true
+                        activePriority = priority
                     }
                 }
                 return
@@ -316,6 +319,7 @@ class ApodsBleScanner internal constructor(
             val shouldStop = synchronized(lock) {
                 if (!scanDesired && scanActive) {
                     scanActive = false
+                    activePriority = null
                     true
                 } else {
                     false
@@ -353,6 +357,7 @@ class ApodsBleScanner internal constructor(
             synchronized(lock) {
                 if (!scanDesired) return
                 currentPriority = priority
+                if (scanActive && activePriority == currentPriority) return
                 val nowMs = clock.elapsedRealtimeMs()
                 while (recentStartTimestamps.isNotEmpty() &&
                     (nowMs - recentStartTimestamps.first()) > THROTTLE_WINDOW_MS
@@ -366,6 +371,7 @@ class ApodsBleScanner internal constructor(
                 if (scanActive) {
                     stopPlatformScannerCall()
                     scanActive = false
+                    activePriority = null
                 }
                 recentStartTimestamps.addLast(nowMs)
             }
@@ -375,9 +381,11 @@ class ApodsBleScanner internal constructor(
                 val stoppedDuringStart = synchronized(lock) {
                     if (!scanDesired) {
                         scanActive = false
+                        activePriority = null
                         true
                     } else {
                         scanActive = true
+                        activePriority = currentPriority
                         false
                     }
                 }
@@ -385,9 +393,15 @@ class ApodsBleScanner internal constructor(
                     stopPlatformScannerCall()
                 }
             } catch (_: SecurityException) {
-                synchronized(lock) { scanActive = false }
+                synchronized(lock) {
+                    scanActive = false
+                    activePriority = null
+                }
             } catch (_: IllegalStateException) {
-                synchronized(lock) { scanActive = false }
+                synchronized(lock) {
+                    scanActive = false
+                    activePriority = null
+                }
                 scheduleRetryBackoff()
             }
         }

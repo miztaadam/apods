@@ -15,21 +15,62 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+
+internal interface L2capSocketHandle {
+    val isConnected: Boolean
+    val inputStream: InputStream
+    val outputStream: OutputStream
+    fun connect()
+    fun close()
+}
+
+private class AndroidBluetoothSocketHandle(
+    private val delegate: BluetoothSocket
+) : L2capSocketHandle {
+    override val isConnected: Boolean
+        get() = delegate.isConnected
+    override val inputStream: InputStream
+        get() = delegate.inputStream
+    override val outputStream: OutputStream
+        get() = delegate.outputStream
+
+    @SuppressLint("MissingPermission")
+    override fun connect() {
+        delegate.connect()
+    }
+
+    override fun close() {
+        delegate.close()
+    }
+}
 
 /**
  * Classic BR/EDR L2CAP PSM `0x1001` (`4097`) implementation of [AacpTransport].
  * Callers must verify `Manifest.permission.BLUETOOTH_CONNECT` before invoking [connect].
  */
-class L2capAacpTransport(
-    private val adapter: BluetoothAdapter,
-    private val device: BluetoothDevice,
+class L2capAacpTransport internal constructor(
+    private val socketFactory: () -> L2capSocketHandle,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AacpTransport {
 
+    constructor(
+        adapter: BluetoothAdapter,
+        device: BluetoothDevice,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ) : this(
+        socketFactory = {
+            AndroidBluetoothSocketHandle(L2capSocketFactory.createAacpSocket(adapter, device))
+        },
+        ioDispatcher = ioDispatcher
+    )
+
+    private val socketLock = Any()
     private val writeMutex = Mutex()
 
     @Volatile
-    private var socket: BluetoothSocket? = null
+    private var socket: L2capSocketHandle? = null
 
     @Volatile
     private var closedExplicitly: Boolean = false
@@ -37,12 +78,24 @@ class L2capAacpTransport(
     override val isConnected: Boolean
         get() = socket?.isConnected == true
 
-    @SuppressLint("MissingPermission")
     override suspend fun connect() {
         withContext(ioDispatcher) {
-            closedExplicitly = false
-            val created = L2capSocketFactory.createAacpSocket(adapter, device)
-            socket = created
+            if (closedExplicitly || !currentCoroutineContext().isActive) {
+                throw CancellationException("AACP L2CAP connect cancelled")
+            }
+            val created = socketFactory()
+            val shouldAbort = synchronized(socketLock) {
+                if (closedExplicitly) {
+                    true
+                } else {
+                    socket = created
+                    false
+                }
+            }
+            if (shouldAbort) {
+                runCatching { created.close() }
+                throw CancellationException("AACP L2CAP connect cancelled")
+            }
             val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
                 if (cause != null) {
                     runCatching { created.close() }
@@ -56,8 +109,10 @@ class L2capAacpTransport(
                 }
             } catch (t: Throwable) {
                 runCatching { created.close() }
-                if (socket === created) {
-                    socket = null
+                synchronized(socketLock) {
+                    if (socket === created) {
+                        socket = null
+                    }
                 }
                 throw t
             } finally {
@@ -83,9 +138,12 @@ class L2capAacpTransport(
     }
 
     override fun close() {
-        closedExplicitly = true
-        val active = socket
-        socket = null
+        val active = synchronized(socketLock) {
+            closedExplicitly = true
+            val current = socket
+            socket = null
+            current
+        }
         if (active != null) {
             runCatching { active.close() }
         }

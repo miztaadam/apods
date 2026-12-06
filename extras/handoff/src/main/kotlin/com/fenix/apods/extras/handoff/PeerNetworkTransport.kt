@@ -124,23 +124,23 @@ class PeerNetworkTransport(
             transportScope = childScope
 
             syncPeerStatusSeed()
-            childScope.launch { runTcpServerLoop() }
-            childScope.launch { runUdpReceiverLoop() }
-            childScope.launch { runHeartbeatAndSweepLoop() }
+            childScope.launch { runTcpServerLoop(childScope) }
+            childScope.launch { runUdpReceiverLoop(childScope) }
+            childScope.launch { runHeartbeatAndSweepLoop(childScope) }
             childScope.launch { startNsdSafely() }
         }
     }
 
     override fun stop() {
         synchronized(lifecycleLock) {
-            stopNsdSafely()
+            transportJob?.cancel()
+            transportJob = null
+            transportScope = null
+            stopNsdSafelyLocked()
             runCatching { tcpServerSocket?.close() }
             tcpServerSocket = null
             runCatching { udpSocket?.close() }
             udpSocket = null
-            transportJob?.cancel()
-            transportJob = null
-            transportScope = null
         }
     }
 
@@ -183,26 +183,40 @@ class PeerNetworkTransport(
         delivered
     }
 
-    private suspend fun runTcpServerLoop() {
+    private suspend fun runTcpServerLoop(sessionScope: CoroutineScope) {
         val bindPort = port
-        while (transportScope?.isActive == true) {
+        while (sessionScope.isActive) {
             var server: ServerSocket? = null
             try {
                 server = ServerSocket().apply {
                     reuseAddress = true
                     bind(InetSocketAddress(bindPort))
                 }
-                tcpServerSocket = server
-                while (transportScope?.isActive == true && !server.isClosed) {
+                val stillActive = synchronized(lifecycleLock) {
+                    if (transportScope === sessionScope && sessionScope.isActive) {
+                        tcpServerSocket = server
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!stillActive) break
+                while (sessionScope.isActive && !server.isClosed) {
                     val client = server.accept()
-                    transportScope?.launch(ioDispatcher) {
-                        handleTcpClient(client)
-                    } ?: runCatching { client.close() }
+                    if (sessionScope.isActive) {
+                        sessionScope.launch(ioDispatcher) {
+                            handleTcpClient(client)
+                        }
+                    } else {
+                        runCatching { client.close() }
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
-                delay(RETRY_BIND_DELAY_MS)
+                if (sessionScope.isActive) {
+                    delay(RETRY_BIND_DELAY_MS)
+                }
             } finally {
                 runCatching { server?.close() }
                 if (tcpServerSocket === server) {
@@ -231,9 +245,9 @@ class PeerNetworkTransport(
         }
     }
 
-    private suspend fun runUdpReceiverLoop() {
+    private suspend fun runUdpReceiverLoop(sessionScope: CoroutineScope) {
         val bindPort = port
-        while (transportScope?.isActive == true) {
+        while (sessionScope.isActive) {
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket(null).apply {
@@ -241,9 +255,17 @@ class PeerNetworkTransport(
                     broadcast = true
                     bind(InetSocketAddress(bindPort))
                 }
-                udpSocket = socket
+                val stillActive = synchronized(lifecycleLock) {
+                    if (transportScope === sessionScope && sessionScope.isActive) {
+                        udpSocket = socket
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!stillActive) break
                 val buffer = ByteArray(MAX_PACKET_BYTES)
-                while (transportScope?.isActive == true && !socket.isClosed) {
+                while (sessionScope.isActive && !socket.isClosed) {
                     val packet = DatagramPacket(buffer, buffer.size)
                     socket.receive(packet)
                     val envelope = String(packet.data, packet.offset, packet.length, Charsets.UTF_8).trim()
@@ -256,7 +278,9 @@ class PeerNetworkTransport(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
-                delay(RETRY_BIND_DELAY_MS)
+                if (sessionScope.isActive) {
+                    delay(RETRY_BIND_DELAY_MS)
+                }
             } finally {
                 runCatching { socket?.close() }
                 if (udpSocket === socket) {
@@ -266,8 +290,8 @@ class PeerNetworkTransport(
         }
     }
 
-    private suspend fun runHeartbeatAndSweepLoop() {
-        while (transportScope?.isActive == true) {
+    private suspend fun runHeartbeatAndSweepLoop(sessionScope: CoroutineScope) {
+        while (sessionScope.isActive) {
             try {
                 sendHeartbeats()
                 sweepOfflinePeers()
@@ -354,6 +378,7 @@ class PeerNetworkTransport(
     )
 
     private fun broadcastLanUdp(envelope: String) {
+        if (port !in 1..65535) return
         val socket = udpSocket ?: return
         val bytes = envelope.toByteArray(Charsets.UTF_8)
         val targets = LinkedHashSet<InetAddress>()
@@ -563,85 +588,105 @@ class PeerNetworkTransport(
         ) {
             return
         }
-        val serviceName = "apods-${pairingStore.state.value.localDeviceId.take(8)}"
-        val serviceInfo = NsdServiceInfo().apply {
-            this.serviceName = serviceName
-            this.serviceType = NSD_SERVICE_TYPE
-            this.port = this@PeerNetworkTransport.port
-        }
+        synchronized(lifecycleLock) {
+            if (transportJob?.isActive != true) return
+            if (registrationListener != null || discoveryListener != null) return
 
-        val regListener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(info: NsdServiceInfo) = Unit
-            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
-            override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
-            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
-        }
-        registrationListener = regListener
-        runCatching {
-            manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, regListener)
-        }
-
-        val discListener = object : NsdManager.DiscoveryListener {
-            override fun onDiscoveryStarted(regType: String) = Unit
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
-            override fun onDiscoveryStopped(serviceType: String) = Unit
-
-            override fun onServiceFound(service: NsdServiceInfo) {
-                if (service.serviceName == serviceName) return
-                registerServiceResolution(manager, service)
+            val serviceName = "apods-${pairingStore.state.value.localDeviceId.take(8)}"
+            val serviceInfo = NsdServiceInfo().apply {
+                this.serviceName = serviceName
+                this.serviceType = NSD_SERVICE_TYPE
+                this.port = this@PeerNetworkTransport.port
             }
 
-            override fun onServiceLost(service: NsdServiceInfo) {
-                discoveredLanHosts.remove(service.serviceName)
-                activeServiceCallbacks.remove(service.serviceName)?.let { cb ->
-                    runCatching { manager.unregisterServiceInfoCallback(cb) }
+            val regListener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(info: NsdServiceInfo) = Unit
+                override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                    synchronized(lifecycleLock) {
+                        if (registrationListener === this) registrationListener = null
+                    }
+                }
+                override fun onServiceUnregistered(info: NsdServiceInfo) = Unit
+                override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) = Unit
+            }
+            registrationListener = regListener
+            runCatching {
+                manager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, regListener)
+            }.onFailure {
+                registrationListener = null
+            }
+
+            val discListener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) = Unit
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    synchronized(lifecycleLock) {
+                        if (discoveryListener === this) discoveryListener = null
+                    }
+                }
+                override fun onDiscoveryStopped(serviceType: String) = Unit
+
+                override fun onServiceFound(service: NsdServiceInfo) {
+                    if (service.serviceName == serviceName) return
+                    registerServiceResolution(manager, service)
+                }
+
+                override fun onServiceLost(service: NsdServiceInfo) {
+                    discoveredLanHosts.remove(service.serviceName)
+                    activeServiceCallbacks.remove(service.serviceName)?.let { cb ->
+                        runCatching { manager.unregisterServiceInfoCallback(cb) }
+                    }
                 }
             }
-        }
-        discoveryListener = discListener
-        runCatching {
-            manager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discListener)
+            discoveryListener = discListener
+            runCatching {
+                manager.discoverServices(NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discListener)
+            }.onFailure {
+                discoveryListener = null
+            }
         }
     }
 
     private fun registerServiceResolution(manager: NsdManager, service: NsdServiceInfo) {
         val name = service.serviceName ?: return
-        if (activeServiceCallbacks.containsKey(name)) return
-        val callback = object : NsdManager.ServiceInfoCallback {
-            override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
-                activeServiceCallbacks.remove(name)
-            }
+        synchronized(lifecycleLock) {
+            if (transportJob?.isActive != true) return
+            if (activeServiceCallbacks.containsKey(name)) return
+            val callback = object : NsdManager.ServiceInfoCallback {
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    activeServiceCallbacks.remove(name)
+                }
 
-            override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
-                val ipv4 = serviceInfo.hostAddresses
-                    .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
-                    ?: serviceInfo.hostAddresses.firstOrNull { !it.isLoopbackAddress }
-                if (ipv4 != null) {
-                    discoveredLanHosts[name] = ipv4
-                    transportScope?.launch(ioDispatcher) {
-                        runCatching { sendHeartbeats() }
+                override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
+                    val ipv4 = serviceInfo.hostAddresses
+                        .firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                        ?: serviceInfo.hostAddresses.firstOrNull { !it.isLoopbackAddress }
+                    if (ipv4 != null) {
+                        discoveredLanHosts[name] = ipv4
+                        transportScope?.launch(ioDispatcher) {
+                            runCatching { sendHeartbeats() }
+                        }
                     }
                 }
-            }
 
-            override fun onServiceLost() {
-                discoveredLanHosts.remove(name)
-            }
+                override fun onServiceLost() {
+                    discoveredLanHosts.remove(name)
+                }
 
-            override fun onServiceInfoCallbackUnregistered() {
+                override fun onServiceInfoCallbackUnregistered() {
+                    activeServiceCallbacks.remove(name)
+                }
+            }
+            activeServiceCallbacks[name] = callback
+            runCatching {
+                manager.registerServiceInfoCallback(service, nsdExecutor, callback)
+            }.onFailure {
                 activeServiceCallbacks.remove(name)
             }
-        }
-        activeServiceCallbacks[name] = callback
-        runCatching {
-            manager.registerServiceInfoCallback(service, nsdExecutor, callback)
-        }.onFailure {
-            activeServiceCallbacks.remove(name)
         }
     }
 
-    private fun stopNsdSafely() {
+    private fun stopNsdSafelyLocked() {
         val manager = nsdManager ?: return
         discoveryListener?.let { listener ->
             runCatching { manager.stopServiceDiscovery(listener) }

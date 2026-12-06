@@ -78,6 +78,10 @@ class ApodsViewModelTest {
         override var shizukuFallbackEnabled: Boolean = true
 
         var nextListeningModeDeferred: CompletableDeferred<CommandResult>? = null
+        var nextListeningModeThrow: Throwable? = null
+        var nextConnectDeferred: CompletableDeferred<ProfileResult>? = null
+        var nextDisconnectDeferred: CompletableDeferred<ProfileResult>? = null
+        var nextDisconnectResult: ProfileResult = ProfileResult.Disconnected(ProfileDriverTier.DIRECT_A2DP)
         val listeningModeCalls = mutableListOf<ListeningMode>()
         val adaptiveStrengthCalls = mutableListOf<Int>()
         val ppeCalls = mutableListOf<Pair<Boolean, Int>>()
@@ -96,11 +100,18 @@ class ApodsViewModelTest {
             _confirmedControls.value = controls
         }
 
-        override suspend fun connect(): ProfileResult = ProfileResult.Connected(ProfileDriverTier.DIRECT_A2DP)
-        override suspend fun disconnect(): ProfileResult = ProfileResult.Disconnected(ProfileDriverTier.DIRECT_A2DP)
+        override suspend fun connect(): ProfileResult =
+            nextConnectDeferred?.await() ?: ProfileResult.Connected(ProfileDriverTier.DIRECT_A2DP)
+
+        override suspend fun disconnect(): ProfileResult =
+            nextDisconnectDeferred?.await() ?: nextDisconnectResult
 
         override suspend fun setListeningMode(mode: ListeningMode): CommandResult {
             listeningModeCalls += mode
+            nextListeningModeThrow?.let { err ->
+                nextListeningModeThrow = null
+                throw err
+            }
             _snapshot.value = _snapshot.value.copy(pendingListeningMode = mode)
             val deferred = nextListeningModeDeferred
             val result = deferred?.await() ?: CommandResult.Confirmed(byteArrayOf(mode.wireByte))
@@ -584,4 +595,121 @@ class ApodsViewModelTest {
             runCurrent()
             assertNull(vm.uiState.value.errorBanner)
         }
+
+    @Test
+    fun testSetPpeOffCancelsPendingCapDebounceSoHearingProtectionIsNotReEnabled() = runTest(testDispatcher) {
+        val actions = FakeApodsActions(
+            initialSnapshot = ApodsSnapshot(
+                connectionPhase = ConnectionPhase.READY,
+                ppeEnabled = true,
+                ppeCapLevel = 50
+            )
+        )
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        vm.onPpeCapLevelChanged(80)
+        advanceTimeBy(100)
+        vm.setPpe(enabled = false)
+        runCurrent()
+
+        advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS + 100)
+        runCurrent()
+
+        assertTrue("Pending cap debounce must be cancelled when PPE is toggled off", actions.ppeCapLevelCalls.isEmpty())
+        assertEquals(listOf(false to 80), actions.ppeCalls)
+        assertFalse(vm.uiState.value.snapshot.ppeEnabled)
+    }
+
+    @Test
+    fun testResetAccommodationFlatMarksDraftDirtyAgainstHardwareEcho() = runTest(testDispatcher) {
+        val initialAcc = HeadphoneAccommodation(
+            eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 75f },
+            mediaEnabled = true,
+            phoneEnabled = false
+        )
+        val actions = FakeApodsActions(
+            initialSnapshot = ApodsSnapshot(
+                connectionPhase = ConnectionPhase.READY,
+                headphoneAccommodation = initialAcc
+            ),
+            echoEqAndAccommodationToSnapshot = false
+        )
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        vm.resetAccommodationFlat()
+        assertEquals(50f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+
+        // Subsequent hardware emission must NOT overwrite the unsaved Reset Flat draft
+        val incomingHwAcc = HeadphoneAccommodation(
+            eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 82f },
+            mediaEnabled = true,
+            phoneEnabled = true
+        )
+        actions.updateSnapshot { it.copy(headphoneAccommodation = incomingHwAcc) }
+        runCurrent()
+        assertEquals(50f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+
+        // After Save & Apply, dirty clears so subsequent fresh hardware updates sync normally
+        vm.applyHeadphoneAccommodation()
+        runCurrent()
+        val newerHwAcc = HeadphoneAccommodation(
+            eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 64f },
+            mediaEnabled = false,
+            phoneEnabled = false
+        )
+        actions.updateSnapshot { it.copy(headphoneAccommodation = newerHwAcc) }
+        runCurrent()
+        assertEquals(64f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+    }
+
+    @Test
+    fun testDisconnectSurfacesFailureAndOverlappingOpsTrackBusyState() = runTest(testDispatcher) {
+        val actions = FakeApodsActions()
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        val connectGate = CompletableDeferred<ProfileResult>()
+        val disconnectGate = CompletableDeferred<ProfileResult>()
+        actions.nextConnectDeferred = connectGate
+        actions.nextDisconnectDeferred = disconnectGate
+
+        vm.connect()
+        vm.disconnect()
+        runCurrent()
+        assertTrue(vm.uiState.value.isConnectInProgress)
+
+        connectGate.complete(ProfileResult.Connected(ProfileDriverTier.DIRECT_A2DP))
+        runCurrent()
+        assertTrue("Busy must remain true while disconnect is still in flight", vm.uiState.value.isConnectInProgress)
+
+        disconnectGate.complete(ProfileResult.Failed("A2DP detach failed"))
+        runCurrent()
+        assertFalse(vm.uiState.value.isConnectInProgress)
+        assertEquals("A2DP detach failed", vm.uiState.value.errorBanner)
+    }
+
+    @Test
+    fun testSelectListeningModeExceptionClearsPendingAndOutOfRangeSlidersClamp() = runTest(testDispatcher) {
+        val actions = FakeApodsActions(
+            initialSnapshot = ApodsSnapshot(
+                connectionPhase = ConnectionPhase.READY,
+                adaptiveStrength = 140,
+                ppeCapLevel = -15
+            )
+        )
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        assertEquals(100, vm.uiState.value.adaptiveStrengthSlider)
+        assertEquals(0, vm.uiState.value.ppeCapSlider)
+
+        actions.nextListeningModeThrow = IllegalStateException("Socket closed")
+        vm.selectListeningMode(ListeningMode.TRANSPARENCY)
+        runCurrent()
+
+        assertNull(vm.uiState.value.pendingListeningMode)
+        assertEquals("Socket closed", vm.uiState.value.errorBanner)
+    }
 }
