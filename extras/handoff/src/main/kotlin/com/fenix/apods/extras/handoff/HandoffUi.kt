@@ -227,7 +227,6 @@ fun HandoffSettingsScreen(
     var importUriDraft by remember { mutableStateOf("") }
     var ignoredPkgDraft by remember { mutableStateOf("") }
     var showQrCode by remember { mutableStateOf(false) }
-    var localFeedback by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(coordinator) {
         coordinator.refreshPairingUri()
@@ -389,7 +388,6 @@ fun HandoffSettingsScreen(
                         coordinator.setLocalDeviceName(localNameDraft)
                         scope.launch {
                             coordinator.refreshPairingUri()
-                            localFeedback = "Updated local device label"
                         }
                     }
                 ) {
@@ -416,7 +414,6 @@ fun HandoffSettingsScreen(
                         coordinator.setCustomAdvertiseIp(advertiseIpDraft)
                         scope.launch {
                             coordinator.refreshPairingUri()
-                            localFeedback = "Updated pairing IP"
                         }
                     }
                 ) {
@@ -454,7 +451,7 @@ fun HandoffSettingsScreen(
                             if (uri.isNotBlank()) {
                                 val clipboard = context.getSystemService(ClipboardManager::class.java)
                                 clipboard?.setPrimaryClip(ClipData.newPlainText("Apods Pairing URI", uri))
-                                localFeedback = "Copied pairing URI (contains 256-bit HMAC key)"
+                                coordinator.setStatusMessage("Copied pairing URI (contains 256-bit HMAC key)")
                             }
                         }
                     },
@@ -546,7 +543,6 @@ fun HandoffSettingsScreen(
                             }
                             if (res.isSuccess) {
                                 importUriDraft = ""
-                                localFeedback = "Paired ${res.getOrNull()?.displayName}"
                             }
                         }
                     },
@@ -659,7 +655,7 @@ fun HandoffSettingsScreen(
                 }
             }
 
-            val displayStatus = localFeedback ?: state.statusMessage
+            val displayStatus = state.statusMessage
             if (!displayStatus.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(

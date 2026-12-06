@@ -229,9 +229,13 @@ class PeerPairingStore(
     }
 
     suspend fun rotateLocalPairingSecret(): ByteArray = secretMutex.withLock {
+        rotateLocalPairingSecretLocked()
+    }
+
+    private suspend fun rotateLocalPairingSecretLocked(): ByteArray {
         val generated = HandoffSigner.generateSecretKey()
         secretStore.putSecret(LOCAL_PAIRING_SECRET_KEY, Base64.getEncoder().encodeToString(generated))
-        generated
+        return generated
     }
 
     suspend fun buildPairingUri(
@@ -364,6 +368,8 @@ class PeerPairingStore(
         }
         secretMutex.withLock {
             secretStore.deleteSecret(peerSecretKey(cleanId))
+            // Invalidate the shared 1-scan pairing secret so a removed peer cannot silently re-pair.
+            rotateLocalPairingSecretLocked()
         }
     }
 

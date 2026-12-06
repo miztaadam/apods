@@ -1,23 +1,33 @@
 package com.fenix.apods.extras.handoff
 
+import android.content.ContextWrapper
 import com.fenix.apods.engine.audio.ProfileDriverTier
 import com.fenix.apods.engine.audio.ProfileResult
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.MonotonicClock
 import com.fenix.apods.engine.transport.ConnectionPhase
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -681,5 +691,315 @@ class HandoffCoordinatorTest {
         assertEquals(1, bundle.engineA.connectCalls)
         assertEquals(ConnectionPhase.READY, bundle.engineA.snapshot.value.connectionPhase)
         assertEquals(ConnectionPhase.DISCONNECTED, bundle.engineB.snapshot.value.connectionPhase)
+    }
+
+    @Test
+    fun testStalePendingOutgoingGrabTimesOutCleanlyForMediaAndCallGrabs() = runTest {
+        val clock = MonotonicClock { testScheduler.currentTime }
+        val wallClock = { 1_700_000_000_000L + testScheduler.currentTime }
+        val peerA = PairedPeer("phone-a", "Find X9 Ultra", tailscaleIp = "100.64.0.1")
+        val peerB = PairedPeer("phone-b", "Find X10 Pro Max", tailscaleIp = "100.64.0.2")
+
+        val storeB = PeerPairingStore(
+            persistence = InMemoryPeerConfigPersistence(
+                localDeviceId = peerB.deviceId,
+                localDeviceName = peerB.displayName,
+                initialPeers = listOf(peerA)
+            ),
+            secretStore = InMemoryHandoffSecretStore()
+        )
+        val engineB = FakeHandoffEngineBridge(initialPhase = ConnectionPhase.DISCONNECTED)
+        val playbackB = FakeMediaPlaybackStateProvider()
+        val bannerB = FakeHandoffNotificationBanner()
+
+        // Transport where broadcast delivers (1) to peerA, but peerA drops reply silently.
+        val incomingB = MutableSharedFlow<IncomingPeerMessage>(extraBufferCapacity = 32)
+        val sentFromB = mutableListOf<HandoffMessage>()
+        val silentDropTransport = object : PeerTransport {
+            override val incomingMessages: SharedFlow<IncomingPeerMessage> = incomingB.asSharedFlow()
+            override val peerStatuses: StateFlow<Map<String, PeerPresence>> = MutableStateFlow(
+                mapOf(
+                    peerA.deviceId to PeerPresence(
+                        deviceId = peerA.deviceId,
+                        displayName = peerA.displayName,
+                        isOnline = true,
+                        lastSeenEpochMs = 1_700_000_000_000L
+                    )
+                )
+            )
+            override suspend fun sendToPeer(peerDeviceId: String, message: HandoffMessage): Boolean {
+                sentFromB += message
+                return true
+            }
+            override suspend fun broadcast(message: HandoffMessage): Int {
+                sentFromB += message
+                return 1
+            }
+            override fun start() = Unit
+            override fun stop() = Unit
+        }
+
+        val coordB = HandoffCoordinator(
+            engineBridge = engineB,
+            pairingStore = storeB,
+            playbackProvider = playbackB,
+            peerTransport = silentDropTransport,
+            notificationBanner = bannerB,
+            scope = backgroundScope,
+            clock = clock,
+            wallClockEpochMs = wallClock
+        )
+        coordB.start()
+        runCurrent()
+
+        // 1. MEDIA grab sent at t=1500ms, peer silently drops reply.
+        playbackB.updateAndNotify(
+            PlaybackSample(isAudioActive = true, isMusicVolumeZero = false, activeMediaPackages = setOf("com.spotify.music"))
+        )
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertEquals(1, sentFromB.count { it.type == HandoffMessageType.GRAB_AIRPODS && it.reason == GrabReason.MEDIA })
+        assertEquals(0, engineB.connectCalls)
+
+        // Advance past OUTGOING_GRAB_TIMEOUT_MS (1500ms) -> stale MEDIA pendingOutgoingGrab clears without connecting.
+        advanceTimeBy(HandoffCoordinator.OUTGOING_GRAB_TIMEOUT_MS)
+        runCurrent()
+        assertEquals(0, engineB.connectCalls)
+
+        // Now even if peerA sends a GRAB_AIRPODS(MEDIA) with a LATER timestamp, Phone B no longer has
+        // a stale pendingOutgoingGrab blocking peerA and replies RELEASED cleanly.
+        incomingB.emit(
+            IncomingPeerMessage(
+                message = HandoffMessage(
+                    type = HandoffMessageType.GRAB_AIRPODS,
+                    senderDeviceId = peerA.deviceId,
+                    senderName = peerA.displayName,
+                    airPodsMac = "AA:BB:CC:DD:EE:FF",
+                    reason = GrabReason.MEDIA,
+                    timestampEpochMs = wallClock() + 500L,
+                    nonce = HandoffSigner.generateNonce()
+                )
+            )
+        )
+        runCurrent()
+        assertEquals(1, sentFromB.count { it.type == HandoffMessageType.RELEASED })
+
+        // 2. INCOMING_CALL grab where peer reply is lost -> times out after 1500ms and falls back to local connect.
+        playbackB.updateAndNotify(
+            PlaybackSample(isAudioActive = false, isMusicVolumeZero = false, isIncomingCall = true)
+        )
+        runCurrent()
+        assertEquals(0, engineB.connectCalls)
+        advanceTimeBy(HandoffCoordinator.OUTGOING_GRAB_TIMEOUT_MS)
+        runCurrent()
+        assertEquals(1, engineB.connectCalls)
+        assertEquals(ConnectionPhase.READY, engineB.snapshot.value.connectionPhase)
+    }
+
+    @Test
+    fun testRemovePeerRotatesLocalPairingSecretAndRejectsRemovedPeerEnvelope() = runTest {
+        val secretStoreA = InMemoryHandoffSecretStore()
+        val storeA = PeerPairingStore(
+            persistence = InMemoryPeerConfigPersistence(
+                localDeviceId = "phone-a",
+                localDeviceName = "Find X9 Ultra"
+            ),
+            secretStore = secretStoreA
+        )
+        val uri = storeA.buildPairingUri(advertiseIp = "100.64.0.1")
+        val initialSecret = storeA.getLocalPairingSecretOrNull()!!
+
+        // Simulate peer B importing A's URI and authenticating once with initialSecret.
+        val storeB = PeerPairingStore(
+            persistence = InMemoryPeerConfigPersistence(
+                localDeviceId = "phone-b",
+                localDeviceName = "Find X10 Pro Max"
+            ),
+            secretStore = InMemoryHandoffSecretStore()
+        )
+        storeB.importPairingUri(uri).getOrThrow()
+        val secretSeenByB = storeB.getPeerSecret("phone-a")!!
+
+        val transportA = PeerNetworkTransport(
+            context = ContextWrapper(null),
+            pairingStore = storeA,
+            localStatusProvider = { LocalHandoffStatus("AA:BB:CC:DD:EE:FF", holdsAudio = false, inVoiceCall = false) },
+            scope = backgroundScope,
+            wallClockEpochMs = { 1_700_000_000_000L }
+        )
+
+        // First 1-scan packet from B authenticates and auto-binds B on A.
+        val firstHeartbeat = HandoffSigner.sign(
+            HandoffMessage(
+                type = HandoffMessageType.HEARTBEAT,
+                senderDeviceId = "phone-b",
+                senderName = "Find X10 Pro Max",
+                airPodsMac = "AA:BB:CC:DD:EE:FF",
+                timestampEpochMs = 1_700_000_000_000L,
+                nonce = HandoffSigner.generateNonce()
+            ),
+            secretSeenByB
+        )
+        transportA.processIncomingEnvelopeForTest(firstHeartbeat, "100.64.0.2")
+        assertTrue(storeA.state.value.peers.any { it.deviceId == "phone-b" })
+        assertNotNull(storeA.getPeerSecret("phone-b"))
+
+        // Remove peer B -> deletes peer secret AND rotates handoff_local_pairing_secret.
+        storeA.removePeer("phone-b")
+        assertFalse(storeA.state.value.peers.any { it.deviceId == "phone-b" })
+        assertNull(storeA.getPeerSecret("phone-b"))
+        val rotatedSecret = storeA.getLocalPairingSecretOrNull()!!
+        assertNotEquals(
+            initialSecret.toList(),
+            rotatedSecret.toList()
+        )
+
+        // Removed peer B trying to re-pair or grab with the old secret MUST be rejected.
+        val forgedRePair = HandoffSigner.sign(
+            HandoffMessage(
+                type = HandoffMessageType.HEARTBEAT,
+                senderDeviceId = "phone-b",
+                senderName = "Find X10 Pro Max",
+                airPodsMac = "AA:BB:CC:DD:EE:FF",
+                timestampEpochMs = 1_700_000_000_100L,
+                nonce = HandoffSigner.generateNonce()
+            ),
+            secretSeenByB
+        )
+        transportA.processIncomingEnvelopeForTest(forgedRePair, "100.64.0.2")
+        assertTrue(storeA.state.value.peers.none { it.deviceId == "phone-b" })
+    }
+
+    @Test
+    fun testSendHeartbeatsProbesAllCandidateHostsIncludingTailscaleAfterStaleLanIp() = runBlocking {
+        val sharedSecret = HandoffSigner.generateSecretKey()
+        val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        val secretStoreB = InMemoryHandoffSecretStore()
+        val storeB = PeerPairingStore(
+            persistence = InMemoryPeerConfigPersistence(
+                localDeviceId = "phone-b",
+                localDeviceName = "Find X10 Pro Max",
+                initialPeers = listOf(PairedPeer("phone-a", "Find X9 Ultra"))
+            ),
+            secretStore = secretStoreB
+        )
+        storeB.savePeerSecret("phone-a", sharedSecret)
+
+        val transportB = PeerNetworkTransport(
+            context = ContextWrapper(null),
+            pairingStore = storeB,
+            localStatusProvider = { LocalHandoffStatus("AA:BB:CC:DD:EE:FF", holdsAudio = false, inVoiceCall = false) },
+            scope = ioScope,
+            port = 0
+        )
+
+        val secretStoreA = InMemoryHandoffSecretStore()
+        val storeA = PeerPairingStore(
+            persistence = InMemoryPeerConfigPersistence(
+                localDeviceId = "phone-a",
+                localDeviceName = "Find X9 Ultra"
+            ),
+            secretStore = secretStoreA
+        )
+        storeA.savePeerSecret("phone-b", sharedSecret)
+
+        val transportA = PeerNetworkTransport(
+            context = ContextWrapper(null),
+            pairingStore = storeA,
+            localStatusProvider = { LocalHandoffStatus("AA:BB:CC:DD:EE:FF", holdsAudio = true, inVoiceCall = false) },
+            scope = ioScope,
+            port = 0
+        )
+
+        val receivedOnB = mutableListOf<IncomingPeerMessage>()
+        val collectJob = ioScope.launch {
+            transportB.incomingMessages.collect { msg ->
+                synchronized(receivedOnB) {
+                    receivedOnB += msg
+                }
+            }
+        }
+
+        try {
+            transportB.start()
+            transportA.start()
+
+            // Wait for ephemeral UDP sockets to bind cleanly.
+            val portB = withTimeout(3_000L) {
+                while (transportB.boundUdpPort() <= 0 || transportA.boundUdpPort() <= 0) {
+                    delay(10L)
+                }
+                transportB.boundUdpPort()
+            }
+
+            // 1. Stale unreachable Wi-Fi IP first + live Tailscale/loopback IP second:
+            // sendHeartbeats must NOT break after the first sendUdpEnvelope(192.0.2.1)!
+            storeA.upsertPeer(
+                PairedPeer(
+                    deviceId = "phone-b",
+                    displayName = "Find X10 Pro Max",
+                    lanHost = "192.0.2.1",
+                    tailscaleIp = "127.0.0.1",
+                    port = portB
+                )
+            )
+            transportA.sendHeartbeatsOnceForTest()
+
+            withTimeout(3_000L) {
+                while (synchronized(receivedOnB) { receivedOnB.isEmpty() }) {
+                    delay(10L)
+                }
+            }
+            assertTrue(transportB.peerStatuses.value["phone-a"]?.isOnline == true)
+
+            // 2. Both candidate hosts reachable ("localhost" + "127.0.0.1") -> BOTH arrive with distinct nonces!
+            synchronized(receivedOnB) { receivedOnB.clear() }
+            storeA.updatePeerEndpoints(
+                deviceId = "phone-b",
+                lanHost = "localhost",
+                tailscaleIp = "127.0.0.1"
+            )
+            transportA.sendHeartbeatsOnceForTest()
+
+            withTimeout(3_000L) {
+                while (synchronized(receivedOnB) { receivedOnB.size < 2 }) {
+                    delay(10L)
+                }
+            }
+            val captured = synchronized(receivedOnB) { receivedOnB.toList() }
+            assertEquals(2, captured.size)
+            assertNotEquals(captured[0].message.nonce, captured[1].message.nonce)
+        } finally {
+            collectJob.cancel()
+            transportA.stop()
+            transportB.stop()
+            ioScope.cancel()
+        }
+    }
+
+    @Test
+    fun testUpdatePeerEndpointClearsStaleTailscaleIpWhenSwitchingToLan() = runTest {
+        val bundle = createCoordinatorPair(
+            scope = this,
+            initialPhaseA = ConnectionPhase.READY,
+            initialPhaseB = ConnectionPhase.DISCONNECTED
+        )
+        runCurrent()
+
+        assertEquals("100.64.0.2", bundle.coordA.uiState.value.peers.single().tailscaleIp)
+        assertEquals("", bundle.coordA.uiState.value.peers.single().lanHost)
+
+        // Switching from Tailscale IP to LAN IP clears stale tailscaleIp.
+        bundle.coordA.updatePeerTailscaleIp("phone-b", "192.168.1.50")
+        val updatedLan = bundle.coordA.uiState.value.peers.single()
+        assertEquals("", updatedLan.tailscaleIp)
+        assertEquals("192.168.1.50", updatedLan.lanHost)
+
+        // Switching back to Tailscale IP clears stale lanHost.
+        bundle.coordA.updatePeerTailscaleIp("phone-b", "100.64.0.88")
+        val updatedTailscale = bundle.coordA.uiState.value.peers.single()
+        assertEquals("100.64.0.88", updatedTailscale.tailscaleIp)
+        assertEquals("", updatedTailscale.lanHost)
     }
 }

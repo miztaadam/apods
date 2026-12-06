@@ -84,8 +84,10 @@ class PeerNetworkTransport(
     private val port: Int = PeerPairingStore.HANDOFF_PORT
 ) : PeerTransport {
 
-    private val appContext = context.applicationContext
-    private val nsdManager: NsdManager? = appContext.getSystemService(NsdManager::class.java)
+    private val appContext = context.applicationContext ?: context
+    private val nsdManager: NsdManager? = runCatching {
+        appContext.getSystemService(NsdManager::class.java)
+    }.getOrNull()
     private val replayCache = ReplayNonceCache(maxSize = 512, ttlMs = 60_000L)
     private val nsdExecutor: Executor = Executor { runnable ->
         transportScope?.launch(ioDispatcher) { runnable.run() }
@@ -182,12 +184,13 @@ class PeerNetworkTransport(
     }
 
     private suspend fun runTcpServerLoop() {
+        val bindPort = port
         while (transportScope?.isActive == true) {
             var server: ServerSocket? = null
             try {
                 server = ServerSocket().apply {
                     reuseAddress = true
-                    bind(InetSocketAddress(port))
+                    bind(InetSocketAddress(bindPort))
                 }
                 tcpServerSocket = server
                 while (transportScope?.isActive == true && !server.isClosed) {
@@ -229,13 +232,14 @@ class PeerNetworkTransport(
     }
 
     private suspend fun runUdpReceiverLoop() {
+        val bindPort = port
         while (transportScope?.isActive == true) {
             var socket: DatagramSocket? = null
             try {
                 socket = DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
-                    bind(InetSocketAddress(port))
+                    bind(InetSocketAddress(bindPort))
                 }
                 udpSocket = socket
                 val buffer = ByteArray(MAX_PACKET_BYTES)
@@ -279,34 +283,23 @@ class PeerNetworkTransport(
     private suspend fun sendHeartbeats() {
         val state = pairingStore.state.value
         val localStatus = localStatusProvider()
-        val msg = HandoffMessage(
-            type = HandoffMessageType.HEARTBEAT,
-            senderDeviceId = state.localDeviceId,
-            senderName = state.localDeviceName,
-            airPodsMac = localStatus.airPodsMac,
-            reason = GrabReason.MEDIA,
-            timestampEpochMs = wallClockEpochMs(),
-            nonce = HandoffSigner.generateNonce(),
-            holdsAudio = localStatus.holdsAudio,
-            inVoiceCall = localStatus.inVoiceCall
-        )
 
-        // Direct unicast to every paired peer (supports Tailscale + known LAN IP).
+        // Direct unicast to every paired peer across ALL distinct candidate hosts (active, LAN, Tailscale)
+        // using a fresh nonce per datagram so stale Wi-Fi routes never prevent Tailscale failover.
         for (peer in state.peers) {
             val secret = pairingStore.getPeerSecret(peer.deviceId) ?: continue
-            val envelope = HandoffSigner.sign(msg, secret)
             val hosts = buildCandidateHosts(peer)
-            var sent = false
-            for (host in hosts) {
-                if (sendUdpEnvelope(host, peer.port, envelope) ||
-                    sendTcpEnvelope(host, peer.port, envelope)
-                ) {
-                    sent = true
-                    break
-                }
+            if (hosts.isEmpty()) {
+                val broadcastMsg = buildHeartbeatMessage(state, localStatus)
+                broadcastLanUdp(HandoffSigner.sign(broadcastMsg, secret))
+                continue
             }
-            if (!sent && hosts.isEmpty()) {
-                broadcastLanUdp(envelope)
+            for (host in hosts) {
+                val perHostMsg = buildHeartbeatMessage(state, localStatus)
+                val envelope = HandoffSigner.sign(perHostMsg, secret)
+                if (!sendUdpEnvelope(host, peer.port, envelope)) {
+                    sendTcpEnvelope(host, peer.port, envelope)
+                }
             }
         }
 
@@ -314,7 +307,8 @@ class PeerNetworkTransport(
         // peers on the same Wi-Fi discover live LAN IP quickly.
         val localSecret = pairingStore.getLocalPairingSecretOrNull()
         if (localSecret != null) {
-            val localEnvelope = HandoffSigner.sign(msg, localSecret)
+            val localMsg = buildHeartbeatMessage(state, localStatus)
+            val localEnvelope = HandoffSigner.sign(localMsg, localSecret)
             broadcastLanUdp(localEnvelope)
         }
 
@@ -323,11 +317,41 @@ class PeerNetworkTransport(
             val host = addr.hostAddress ?: continue
             for (peer in state.peers) {
                 val secret = pairingStore.getPeerSecret(peer.deviceId) ?: continue
-                val envelope = HandoffSigner.sign(msg, secret)
+                val probeMsg = buildHeartbeatMessage(state, localStatus)
+                val envelope = HandoffSigner.sign(probeMsg, secret)
                 sendUdpEnvelope(host, peer.port, envelope)
             }
         }
     }
+
+    internal fun boundUdpPort(): Int = udpSocket?.localPort ?: port
+
+    internal suspend fun sendHeartbeatsOnceForTest() {
+        sendHeartbeats()
+    }
+
+    internal suspend fun processIncomingEnvelopeForTest(
+        envelope: String,
+        remoteAddress: String,
+        remotePort: Int = port
+    ) {
+        processIncomingEnvelope(envelope, remoteAddress, remotePort)
+    }
+
+    private fun buildHeartbeatMessage(
+        state: PeerPairingState,
+        localStatus: LocalHandoffStatus
+    ): HandoffMessage = HandoffMessage(
+        type = HandoffMessageType.HEARTBEAT,
+        senderDeviceId = state.localDeviceId,
+        senderName = state.localDeviceName,
+        airPodsMac = localStatus.airPodsMac,
+        reason = GrabReason.MEDIA,
+        timestampEpochMs = wallClockEpochMs(),
+        nonce = HandoffSigner.generateNonce(),
+        holdsAudio = localStatus.holdsAudio,
+        inVoiceCall = localStatus.inVoiceCall
+    )
 
     private fun broadcastLanUdp(envelope: String) {
         val socket = udpSocket ?: return
