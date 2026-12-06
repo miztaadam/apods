@@ -1,12 +1,41 @@
-# Keep Jetpack Compose & Glance runtime hooks
+# Keep Apods classes, Room entities/DAOs, Glance widgets, Services, and Receivers
 -keep class com.fenix.apods.** { *; }
 
 # Keep Protobuf generated messages used by :protocol
 -keep class * extends com.google.protobuf.GeneratedMessageLite { *; }
 
-# Keep HiddenApiBypass & Bluetooth reflection targets
+# Keep HiddenApiBypass & Android Bluetooth / Shizuku reflection targets
 -keep class org.lsposed.hiddenapibypass.** { *; }
 -keepclassmembers class android.bluetooth.BluetoothSocket { *; }
 -keepclassmembers class android.bluetooth.BluetoothA2dp { *; }
 -keepclassmembers class android.bluetooth.BluetoothHeadset { *; }
 -keepclassmembers class android.bluetooth.BluetoothDevice { *; }
+-keepclassmembers class com.android.modules.utils.SynchronousResultReceiver { *; }
+-dontwarn android.bluetooth.**
+-dontwarn com.android.modules.utils.**
+
+# Keep Shizuku binder & provider interfaces
+-keep class rikka.shizuku.** { *; }
+-keep class moe.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
+-dontwarn moe.shizuku.**
+
+# Keep Room & Health Connect
+-keep class * extends androidx.room.RoomDatabase
+-keep @androidx.room.Entity class *
+-keep class * extends androidx.health.connect.client.records.Record { *; }
+-dontwarn androidx.room.**
+
+# Keep ML Kit Translate & Google Play Services bridges
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+
+# OkHttp / Okio optional TLS provider suppressions
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn javax.annotation.**
