@@ -116,7 +116,8 @@ class ApodsEngine private constructor(
     )
     private val earController = EarDetectionAudioController(
         bridge = AndroidMediaPlaybackBridge(application),
-        clock = monotonicClock
+        clock = monotonicClock,
+        scope = engineScope
     )
     private val rawGestureCoordinator = RawGestureConfigCoordinator { packet ->
         stateMachine.sendFireAndForget(packet)
@@ -172,6 +173,7 @@ class ApodsEngine private constructor(
     private var pendingCdmCallback: ((Boolean) -> Unit)? = null
     private var pendingCdmLifecycleCleanup: (() -> Unit)? = null
     private val listeningModeRequestSeq = AtomicLong(0L)
+    private val lastEarResyncElapsedMs = AtomicLong(Long.MIN_VALUE)
 
     init {
         HiddenApiBridge.ensureExemptions()
@@ -800,6 +802,29 @@ class ApodsEngine private constructor(
         engineScope.launch {
             stateMachine.events.collect { event ->
                 reconciler.onAacpEvent(event)
+                if (event is AacpEvent.ControlCommandReceived &&
+                    event.command.id == ControlId.LISTENING_MODE
+                ) {
+                    val mode = ListeningMode.fromWireByte(event.command.value.getOrElse(0) { 0 })
+                    val snap = reconciler.snapshot.value
+                    val exactlyOneInEar = (snap.leftPlacement == com.fenix.apods.protocol.model.EarPlacement.IN_EAR) xor
+                        (snap.rightPlacement == com.fenix.apods.protocol.model.EarPlacement.IN_EAR)
+                    if ((mode == ListeningMode.ANC || mode == ListeningMode.ADAPTIVE) &&
+                        !snap.oneBudAnc &&
+                        exactlyOneInEar
+                    ) {
+                        // AirPods switched to ANC/Adaptive with One-Bud ANC off -> both buds are
+                        // physically in ear, so request a fresh state sync in case rapid reinsert
+                        // during primary-bud handoff dropped the 0x06 (00 00) notification.
+                        val nowMs = monotonicClock.elapsedRealtimeMs()
+                        val prevMs = lastEarResyncElapsedMs.get()
+                        if (prevMs == Long.MIN_VALUE || (nowMs - prevMs) >= EAR_RESYNC_COOLDOWN_MS) {
+                            if (lastEarResyncElapsedMs.compareAndSet(prevMs, nowMs)) {
+                                stateMachine.sendFireAndForget(AacpPacketCodec.encodeRequestNotifications())
+                            }
+                        }
+                    }
+                }
                 if (event is AacpEvent.MagicKeys) {
                     val mac = reconciler.snapshot.value.targetMac
                     if (!mac.isNullOrEmpty() && (event.irk != null || event.encKey != null)) {
@@ -1222,6 +1247,7 @@ class ApodsEngine private constructor(
         private const val SCREEN_ON_SCAN_BOOST_MS: Long = 15_000L
         private const val SCREEN_ON_BOOST_COOLDOWN_MS: Long = 10_000L
         private const val AUTO_CONNECT_WAKEUP_RETRY_MS: Long = 450L
+        private const val EAR_RESYNC_COOLDOWN_MS: Long = 2_000L
         private val FAST_AACP_RECONNECT_DELAYS_MS: List<Long> = listOf(250L, 600L, 1_500L)
 
         @Volatile

@@ -9,6 +9,11 @@ import android.view.KeyEvent
 import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.store.MonotonicClock
 import com.fenix.apods.protocol.model.EarPlacement
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 interface MediaPlaybackBridge {
@@ -107,7 +112,8 @@ class AndroidMediaPlaybackBridge(context: Context) : MediaPlaybackBridge {
 class EarDetectionAudioController(
     private val bridge: MediaPlaybackBridge,
     private val clock: MonotonicClock,
-    private val resumeWindowMs: Long = DEFAULT_RESUME_WINDOW_MS
+    private val resumeWindowMs: Long = DEFAULT_RESUME_WINDOW_MS,
+    private val scope: CoroutineScope? = null
 ) {
     private val lock = Any()
 
@@ -117,6 +123,7 @@ class EarDetectionAudioController(
     private var pausedByApods: Boolean = false
     private var pausedAtElapsedMs: Long = 0L
     private var resumeTargetInEarCount: Int = 2
+    private var deferredResumeJob: Job? = null
 
     private var routedCallToEarpieceByApods: Boolean = false
 
@@ -135,6 +142,8 @@ class EarDetectionAudioController(
             previousRight = right
 
             if (policy == EarDetectionPolicy.DISABLED) {
+                deferredResumeJob?.cancel()
+                deferredResumeJob = null
                 pausedByApods = false
                 routedCallToEarpieceByApods = false
                 return
@@ -187,6 +196,8 @@ class EarDetectionAudioController(
 
     fun reset() {
         synchronized(lock) {
+            deferredResumeJob?.cancel()
+            deferredResumeJob = null
             previousLeft = null
             previousRight = null
             pausedByApods = false
@@ -229,6 +240,8 @@ class EarDetectionAudioController(
         }
 
         if (shouldPause) {
+            deferredResumeJob?.cancel()
+            deferredResumeJob = null
             if (bridge.isMusicActive()) {
                 bridge.sendPause()
                 pausedByApods = true
@@ -245,12 +258,19 @@ class EarDetectionAudioController(
             return
         }
 
+        if (newInEarCount < resumeTargetInEarCount) {
+            deferredResumeJob?.cancel()
+            deferredResumeJob = null
+        }
+
         if (pausedByApods && newInEarCount >= resumeTargetInEarCount && newInEarCount > prevInEarCount) {
             val elapsedSincePause = (clock.elapsedRealtimeMs() - pausedAtElapsedMs).coerceAtLeast(0L)
             if (elapsedSincePause < MIN_RESUME_DEBOUNCE_MS) {
-                // Ignore sub-350ms optical ear-sensor bounce as a bud leaves the ear canal so
-                // pausedByApods is never cleared before the player finishes pausing.
-                logEar("Bounce ignored (${elapsedSincePause}ms < ${MIN_RESUME_DEBOUNCE_MS}ms): $prevInEarCount->$newInEarCount")
+                // Quick reinsert OR optical removal bounce: schedule a settle check instead of
+                // dropping auto-resume. A real bounce (2->1->2->1) cancels this job on exit,
+                // while a genuine quick reinsert (2->1->2) resumes cleanly once pause settles.
+                logEar("Quick reinsert/bounce (${elapsedSincePause}ms) -> scheduling settle resume")
+                scheduleDeferredResumeLocked(DEFERRED_RESUME_DELAY_MS)
                 return
             }
             if (elapsedSincePause > resumeWindowMs) {
@@ -258,18 +278,67 @@ class EarDetectionAudioController(
                 return
             }
             if (bridge.isMusicActive()) {
-                // Keep pausedByApods armed if the player is still settling asynchronously from
-                // our recent sendPause(); clear it once past settle window (user resumed manually).
-                if (elapsedSincePause >= PAUSE_SETTLE_WINDOW_MS) {
+                // Player may still be settling asynchronously from our recent sendPause().
+                if (elapsedSincePause < PAUSE_SETTLE_WINDOW_MS) {
+                    logEar("Player still settling (${elapsedSincePause}ms) -> scheduling settle resume")
+                    scheduleDeferredResumeLocked(DEFERRED_RESUME_DELAY_MS)
+                } else {
                     pausedByApods = false
+                    logEar("Resume skipped (user manually resumed, elapsed=${elapsedSincePause}ms)")
                 }
-                logEar("Resume skipped (musicActive=true, elapsed=${elapsedSincePause}ms, armed=$pausedByApods)")
                 return
             }
+            deferredResumeJob?.cancel()
+            deferredResumeJob = null
             pausedByApods = false
             logEar("Auto-resuming playback ($prevInEarCount->$newInEarCount, elapsed=${elapsedSincePause}ms)")
             bridge.sendPlay()
         }
+    }
+
+    private fun scheduleDeferredResumeLocked(delayMs: Long, allowRetry: Boolean = true) {
+        val coroutineScope = scope ?: return
+        deferredResumeJob?.cancel()
+        lateinit var thisJob: Job
+        thisJob = coroutineScope.launch(start = CoroutineStart.LAZY) {
+            delay(delayMs)
+            val shouldPlay = synchronized(lock) {
+                if (deferredResumeJob !== thisJob) {
+                    return@synchronized false
+                }
+                val currentInEar = countInEar(previousLeft, previousRight)
+                if (!pausedByApods || currentInEar < resumeTargetInEarCount) {
+                    deferredResumeJob = null
+                    return@synchronized false
+                }
+                val elapsed = (clock.elapsedRealtimeMs() - pausedAtElapsedMs).coerceAtLeast(0L)
+                if (elapsed > resumeWindowMs) {
+                    pausedByApods = false
+                    deferredResumeJob = null
+                    return@synchronized false
+                }
+                if (bridge.isMusicActive()) {
+                    if (allowRetry && elapsed < PAUSE_SETTLE_WINDOW_MS) {
+                        scheduleDeferredResumeLocked(DEFERRED_RESUME_DELAY_MS, allowRetry = false)
+                    } else {
+                        if (elapsed >= PAUSE_SETTLE_WINDOW_MS) {
+                            pausedByApods = false
+                        }
+                        deferredResumeJob = null
+                    }
+                    return@synchronized false
+                }
+                pausedByApods = false
+                deferredResumeJob = null
+                true
+            }
+            if (shouldPlay) {
+                logEar("Deferred auto-resume firing after settle")
+                bridge.sendPlay()
+            }
+        }
+        deferredResumeJob = thisJob
+        thisJob.start()
     }
 
     private fun logEar(message: String) {
@@ -301,6 +370,7 @@ class EarDetectionAudioController(
         const val DEFAULT_RESUME_WINDOW_MS: Long = 5 * 60_000L
         private const val EAR_LOG_TAG: String = "ApodsEar"
         private const val MIN_RESUME_DEBOUNCE_MS: Long = 350L
+        private const val DEFERRED_RESUME_DELAY_MS: Long = 450L
         private const val PAUSE_SETTLE_WINDOW_MS: Long = 1_500L
         private const val DUCK_RATIO: Float = 0.25f
         private val SPEAKING_START_LEVELS = 1..2

@@ -3,6 +3,10 @@ package com.fenix.apods.engine.audio
 import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.store.MonotonicClock
 import com.fenix.apods.protocol.model.EarPlacement
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -323,5 +327,47 @@ class EarDetectionAudioControllerTest {
         )
         assertEquals(1, bridge.playCount)
         assertEquals(EarPlacement.IN_CASE, EarPlacement.fromWireByte(0x03))
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testQuickRemoveAndReinsertWithinDebounceStillAutoResumesAfterSettle() = runTest {
+        val clock = FakeClock(elapsedMs = 10_000L)
+        val bridge = FakeMediaPlaybackBridge().apply { musicActive = true }
+        val controller = EarDetectionAudioController(
+            bridge = bridge,
+            clock = clock,
+            resumeWindowMs = 300_000L,
+            scope = this
+        )
+
+        controller.onEarPlacementChanged(
+            EarPlacement.IN_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+
+        // Pull Left bud out (2 -> 1) -> pauses immediately.
+        controller.onEarPlacementChanged(
+            EarPlacement.OUT_OF_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+        assertEquals(1, bridge.pauseCount)
+
+        // Put Left bud straight back in 200ms later (< 350ms debounce) and keep it in!
+        clock.elapsedMs = 10_200L
+        controller.onEarPlacementChanged(
+            EarPlacement.IN_EAR,
+            EarPlacement.IN_EAR,
+            EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+        )
+        assertEquals(0, bridge.playCount)
+
+        // After 450ms settle timer, both buds are still in ear -> deferred auto-resume fires!
+        clock.elapsedMs = 10_650L
+        advanceTimeBy(450L)
+        runCurrent()
+        assertEquals(1, bridge.playCount)
     }
 }

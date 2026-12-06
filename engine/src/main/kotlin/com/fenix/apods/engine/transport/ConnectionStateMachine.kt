@@ -679,7 +679,9 @@ class ConnectionStateMachine(
         if (packet.size >= 6 &&
             (packet[4] == AacpOpcodes.CONTROL_COMMAND ||
                 packet[4] == AacpOpcodes.EAR_DETECTION ||
-                packet[4] == AacpOpcodes.BUD_ROLE)
+                packet[4] == AacpOpcodes.BUD_ROLE ||
+                packet[4] == AacpOpcodes.BATTERY_INFO ||
+                packet[4] == AacpOpcodes.REQUEST_NOTIFICATIONS)
         ) {
             runCatching { Log.d(AACP_LOG_TAG, "${direction.name} ${entry.rawHex}") }
         }
