@@ -1,5 +1,9 @@
 package com.fenix.apods.extras.audiopro
 
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
+import com.fenix.apods.engine.MicStreamAcquireResult
+import com.fenix.apods.engine.MicStreamLeaseCoordinator
 import com.fenix.apods.engine.RawGestureConfigCoordinator
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.CommandResult
@@ -55,11 +59,14 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -77,7 +84,8 @@ class AudioProAndTranslationTest {
             connectionPhase = ConnectionPhase.READY,
             listeningMode = ListeningMode.ANC
         ),
-        private val rawGestureCoordinator: RawGestureConfigCoordinator? = null
+        private val rawGestureCoordinator: RawGestureConfigCoordinator? = null,
+        private val micStreamCoordinator: MicStreamLeaseCoordinator? = null
     ) : TranslationTransport {
         private val _snapshot = MutableStateFlow(initialSnapshot)
         override val snapshot: StateFlow<ApodsSnapshot> = _snapshot.asStateFlow()
@@ -109,6 +117,17 @@ class AudioProAndTranslationTest {
             _snapshot.value = _snapshot.value.copy(listeningMode = mode)
             return CommandResult.Confirmed(byteArrayOf(mode.wireByte))
         }
+
+        override suspend fun acquireMicStream(owner: String): MicStreamAcquireResult {
+            return micStreamCoordinator?.acquire(owner) ?: super.acquireMicStream(owner)
+        }
+
+        override suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean): Boolean {
+            return micStreamCoordinator?.release(owner, sendStopPacket)
+                ?: super.releaseMicStream(owner, sendStopPacket)
+        }
+
+        override fun currentMicStreamOwner(): String? = micStreamCoordinator?.currentOwner()
 
         override suspend fun updateRawGestureSubscription(
             owner: String,
@@ -1081,6 +1100,193 @@ class AudioProAndTranslationTest {
         runCurrent()
         assertTrue(coordinator.uiState.value.isActive)
         assertEquals(1, audioRouter.beginPlaybackSessionCalls)
+    }
+
+    @Test
+    fun testMicStreamLeaseMutualExclusionBetweenWavRecorderAndLiveTranslation() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        lateinit var transport: FakeTranslationTransport
+        val micStreamCoordinator = MicStreamLeaseCoordinator { packet ->
+            transport.sendPacket(packet)
+        }
+        transport = FakeTranslationTransport(micStreamCoordinator = micStreamCoordinator)
+        val audioRouter = FakeTranslationAudioRouter()
+        val geminiEngine = FakeTranslationEngine()
+        val offlineEngine = FakeTranslationEngine()
+
+        val fakeStorage = object : RecordingStorage {
+            override fun openSession(fileName: String, createdAtEpochMs: Long): RecordingSessionWriter =
+                object : RecordingSessionWriter {
+                    override fun appendPcm(pcmBytes: ByteArray) = Unit
+                    override fun finish(): SavedRecording? = null
+                    override fun abort() = Unit
+                }
+
+            override fun listRecordings(): List<SavedRecording> = emptyList()
+            override fun deleteRecording(recording: SavedRecording): Boolean = true
+        }
+        val recorder = WavRecorder(
+            transport = object : RecorderTransport {
+                override val snapshot = transport.snapshot
+                override val events = transport.events
+                override suspend fun sendPacket(raw: ByteArray): Boolean = transport.sendPacket(raw)
+                override suspend fun acquireMicStream(owner: String) = transport.acquireMicStream(owner)
+                override suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean) =
+                    transport.releaseMicStream(owner, sendStopPacket)
+                override fun currentMicStreamOwner(): String? = transport.currentMicStreamOwner()
+            },
+            storage = fakeStorage,
+            player = object : WavAudioPlayer {
+                override suspend fun playWavFile(filePath: String) = Unit
+                override fun stop() = Unit
+            },
+            decoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        val coordinator = LiveTranslationCoordinator(
+            transport = transport,
+            audioRouter = audioRouter,
+            geminiKeyProvider = GeminiKeyProvider { null },
+            foregroundStateProvider = ForegroundStateProvider { false },
+            geminiEngine = geminiEngine,
+            offlineEngine = offlineEngine,
+            eldDecoderFactory = { FakeEldFrameDecoder() },
+            scope = backgroundScope,
+            ioDispatcher = dispatcher
+        )
+        runCurrent()
+
+        val startPacket = MicrophoneFrameParser.encodeStartStream()
+        val stopPacket = MicrophoneFrameParser.encodeStopStream()
+
+        // 1. WavRecorder acquires 0x58 lease first.
+        assertTrue(recorder.startRecording())
+        runCurrent()
+        assertEquals(WavRecorder.MIC_STREAM_OWNER, micStreamCoordinator.currentOwner())
+        assertEquals(1, transport.sentPackets.count { it.contentEquals(startPacket) })
+        assertEquals(0, transport.sentPackets.count { it.contentEquals(stopPacket) })
+
+        // 2. Live Translation (background L2CAP mode) is denied cleanly without sending start or stop.
+        assertFalse(coordinator.startTranslation(isForeground = false))
+        runCurrent()
+        assertFalse(coordinator.uiState.value.isActive)
+        assertTrue(
+            coordinator.uiState.value.statusMessage.orEmpty().contains("Hi-Res Recorder", ignoreCase = true)
+        )
+        assertEquals(1, transport.sentPackets.count { it.contentEquals(startPacket) })
+        assertEquals(0, transport.sentPackets.count { it.contentEquals(stopPacket) })
+
+        // 3. Non-owner release MUST NOT clear active owner or send encodeStopStream().
+        assertFalse(micStreamCoordinator.release(LiveTranslationCoordinator.LIVE_TRANSLATION_MIC_OWNER, sendStopPacket = true))
+        assertEquals(WavRecorder.MIC_STREAM_OWNER, micStreamCoordinator.currentOwner())
+        assertEquals(0, transport.sentPackets.count { it.contentEquals(stopPacket) })
+
+        // 4. Stopping WavRecorder releases lease and sends encodeStopStream() once.
+        recorder.stopRecording()
+        runCurrent()
+        assertNull(micStreamCoordinator.currentOwner())
+        assertEquals(1, transport.sentPackets.count { it.contentEquals(stopPacket) })
+
+        // 5. Now Live Translation acquires 0x58 lease; WavRecorder is denied cleanly without touching stream.
+        assertTrue(coordinator.startTranslation(isForeground = false))
+        runCurrent()
+        assertEquals(LiveTranslationCoordinator.LIVE_TRANSLATION_MIC_OWNER, micStreamCoordinator.currentOwner())
+        assertEquals(2, transport.sentPackets.count { it.contentEquals(startPacket) })
+
+        assertFalse(recorder.startRecording())
+        runCurrent()
+        assertFalse(recorder.uiState.value.isRecording)
+        assertTrue(
+            recorder.uiState.value.statusMessage.orEmpty().contains("Live Translation", ignoreCase = true)
+        )
+        assertEquals(2, transport.sentPackets.count { it.contentEquals(startPacket) })
+        assertEquals(1, transport.sentPackets.count { it.contentEquals(stopPacket) })
+
+        // Non-owner release by wav_recorder does NOT stop Live Translation's stream.
+        assertFalse(micStreamCoordinator.release(WavRecorder.MIC_STREAM_OWNER, sendStopPacket = true))
+        assertEquals(LiveTranslationCoordinator.LIVE_TRANSLATION_MIC_OWNER, micStreamCoordinator.currentOwner())
+        assertEquals(1, transport.sentPackets.count { it.contentEquals(stopPacket) })
+
+        // Stopping Live Translation releases lease cleanly and lets WavRecorder record again.
+        coordinator.stopTranslation()
+        runCurrent()
+        assertNull(micStreamCoordinator.currentOwner())
+        assertEquals(2, transport.sentPackets.count { it.contentEquals(stopPacket) })
+        assertTrue(recorder.startRecording())
+        runCurrent()
+        assertTrue(recorder.uiState.value.isRecording)
+        recorder.stopRecording()
+        runCurrent()
+    }
+
+    @Test
+    fun testGeminiTranscriptDeltaPreservesBpeSubwordsAndCjkAndOfflineTtsRejectsUnsupportedLocale() = runTest {
+        // 1. BPE subwords and CJK tokens append directly without synthetic space injection.
+        val bpeBuilder = StringBuilder()
+        GeminiLiveTranslationEngine.appendTranscriptDelta(bpeBuilder, "  hel")
+        GeminiLiveTranslationEngine.appendTranscriptDelta(bpeBuilder, "lo")
+        GeminiLiveTranslationEngine.appendTranscriptDelta(bpeBuilder, " world")
+        assertEquals("hello world", bpeBuilder.toString())
+
+        val cjkBuilder = StringBuilder()
+        GeminiLiveTranslationEngine.appendTranscriptDelta(cjkBuilder, "こん")
+        GeminiLiveTranslationEngine.appendTranscriptDelta(cjkBuilder, "にちは")
+        assertEquals("こんにちは", cjkBuilder.toString())
+
+        // 2. OfflineTtsSynthesizer checks setLanguage() status and surfaces error on missing/unsupported data.
+        assertTrue(OfflineMlKitTranslationEngine.isTtsLanguageSupported(TextToSpeech.LANG_AVAILABLE))
+        assertFalse(OfflineMlKitTranslationEngine.isTtsLanguageSupported(TextToSpeech.LANG_MISSING_DATA))
+        assertFalse(OfflineMlKitTranslationEngine.isTtsLanguageSupported(TextToSpeech.LANG_NOT_SUPPORTED))
+
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val unsupportedCallbacks = mutableListOf<Pair<Locale, Int>>()
+        var synthesizeCalls = 0
+        val tempDir = File(System.getProperty("java.io.tmpdir"), "apods_tts_test_${System.nanoTime()}").apply {
+            mkdirs()
+        }
+        try {
+            val synthesizer = OfflineMlKitTranslationEngine.OfflineTtsSynthesizer(
+                context = null,
+                ioDispatcher = dispatcher,
+                mainDispatcher = dispatcher,
+                onLanguageUnsupported = { locale, status -> unsupportedCallbacks += locale to status },
+                cacheDirProvider = { tempDir },
+                engineFactory = { onInit, _ ->
+                    onInit(TextToSpeech.SUCCESS)
+                    object : OfflineMlKitTranslationEngine.TtsEngineAdapter {
+                        override fun setLanguage(locale: Locale): Int =
+                            if (locale.language == "ja") TextToSpeech.LANG_MISSING_DATA else TextToSpeech.LANG_NOT_SUPPORTED
+
+                        override fun synthesizeToFile(
+                            text: String,
+                            params: Bundle,
+                            file: File,
+                            utteranceId: String
+                        ): Int {
+                            synthesizeCalls++
+                            return TextToSpeech.SUCCESS
+                        }
+
+                        override fun stop() = Unit
+                        override fun shutdown() = Unit
+                    }
+                }
+            )
+
+            assertNull(synthesizer.synthesizeToPcm("こんにちは", Locale.JAPAN))
+            assertNull(synthesizer.synthesizeToPcm("Hola", Locale.forLanguageTag("es-ES")))
+            assertEquals(0, synthesizeCalls)
+            assertEquals(
+                listOf(
+                    Locale.JAPAN to TextToSpeech.LANG_MISSING_DATA,
+                    Locale.forLanguageTag("es-ES") to TextToSpeech.LANG_NOT_SUPPORTED
+                ),
+                unsupportedCallbacks
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     private fun shortsToLeBytes(samples: ShortArray): ByteArray {

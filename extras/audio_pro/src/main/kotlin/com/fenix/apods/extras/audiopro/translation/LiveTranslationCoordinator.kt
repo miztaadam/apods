@@ -16,6 +16,7 @@ import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import com.fenix.apods.engine.ApodsEngine
+import com.fenix.apods.engine.MicStreamAcquireResult
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.CommandResult
 import com.fenix.apods.engine.transport.ConnectionPhase
@@ -97,6 +98,18 @@ interface TranslationTransport {
     suspend fun sendPacket(raw: ByteArray): Boolean
     suspend fun setListeningMode(mode: ListeningMode): CommandResult
 
+    suspend fun acquireMicStream(owner: String): MicStreamAcquireResult =
+        if (sendPacket(MicrophoneFrameParser.encodeStartStream())) {
+            MicStreamAcquireResult.Acquired
+        } else {
+            MicStreamAcquireResult.TransportFailed
+        }
+
+    suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean = true): Boolean =
+        if (sendStopPacket) sendPacket(MicrophoneFrameParser.encodeStopStream()) else true
+
+    fun currentMicStreamOwner(): String? = null
+
     suspend fun updateRawGestureSubscription(
         owner: String,
         single: Boolean = false,
@@ -121,6 +134,14 @@ class EngineTranslationTransport(
     override val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = engine.confirmedControls
     override suspend fun sendPacket(raw: ByteArray): Boolean = engine.sendFireAndForget(raw)
     override suspend fun setListeningMode(mode: ListeningMode): CommandResult = engine.setListeningMode(mode)
+    override suspend fun acquireMicStream(owner: String): MicStreamAcquireResult =
+        engine.acquireMicStream(owner)
+
+    override suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean): Boolean =
+        engine.releaseMicStream(owner, sendStopPacket)
+
+    override fun currentMicStreamOwner(): String? = engine.currentMicStreamOwner()
+
     override suspend fun updateRawGestureSubscription(
         owner: String,
         single: Boolean,
@@ -703,6 +724,7 @@ class LiveTranslationCoordinator(
     private var isStarting: Boolean = false
     private var backgroundedDuringStart: Boolean = false
     private var speakerTailUnmuteJob: Job? = null
+    private var lastMicStreamConflictMessage: String? = null
 
     @Volatile
     private var listenMutedForSpeakerPlayback: Boolean = false
@@ -842,6 +864,15 @@ class LiveTranslationCoordinator(
                 }
                 return@withLock null to false
             }
+            if (!isForeground) {
+                val activeOwner = transport.currentMicStreamOwner()
+                if (activeOwner != null && activeOwner != LIVE_TRANSLATION_MIC_OWNER) {
+                    _uiState.update {
+                        it.copy(statusMessage = formatMicBusyMessage(activeOwner))
+                    }
+                    return@withLock null to false
+                }
+            }
 
             isStarting = true
             backgroundedDuringStart = false
@@ -958,13 +989,15 @@ class LiveTranslationCoordinator(
                 cancelEngineCollectors()
                 activeEngine = null
                 usePhoneMicForListen = false
+                val conflictMsg = lastMicStreamConflictMessage
+                lastMicStreamConflictMessage = null
                 _uiState.update {
                     it.copy(
                         isActive = false,
                         isPhoneMicActive = false,
                         isAirPodsMicStreaming = false,
                         isDownloadingModel = false,
-                        statusMessage = if (effectiveForeground) {
+                        statusMessage = conflictMsg ?: if (effectiveForeground) {
                             "No microphone input available — grant Mic permission or connect AirPods Pro 3"
                         } else {
                             "Failed to start AirPods 64 kHz L2CAP microphone stream"
@@ -1075,10 +1108,13 @@ class LiveTranslationCoordinator(
                         false
                     }
                     if (!l2capStarted) {
+                        val conflictMsg = lastMicStreamConflictMessage
+                        lastMicStreamConflictMessage = null
                         engineToStop = stopTranslationLocked(restoreMode = true)
                         _uiState.update {
                             it.copy(
-                                statusMessage = "Live Translation stopped — phone mic paused in background and AirPods unavailable"
+                                statusMessage = conflictMsg
+                                    ?: "Live Translation stopped — phone mic paused in background and AirPods unavailable"
                             )
                         }
                     } else {
@@ -1381,8 +1417,17 @@ class LiveTranslationCoordinator(
     }
 
     private suspend fun startAirPodsMicStreamLocked(): Boolean {
+        lastMicStreamConflictMessage = null
         if (transport.snapshot.value.connectionPhase != ConnectionPhase.READY) return false
         if (_uiState.value.isAirPodsMicStreaming && activeDecoder != null) return true
+
+        val currentOwner = transport.currentMicStreamOwner()
+        if (currentOwner != null && currentOwner != LIVE_TRANSLATION_MIC_OWNER) {
+            val conflictMsg = formatMicBusyMessage(currentOwner)
+            lastMicStreamConflictMessage = conflictMsg
+            _uiState.update { it.copy(statusMessage = conflictMsg) }
+            return false
+        }
 
         val decoder = withContext(ioDispatcher) {
             try {
@@ -1395,8 +1440,8 @@ class LiveTranslationCoordinator(
             }
         } ?: return false
 
-        val sent = try {
-            transport.sendPacket(MicrophoneFrameParser.encodeStartStream())
+        val acquireResult = try {
+            transport.acquireMicStream(LIVE_TRANSLATION_MIC_OWNER)
         } catch (ce: CancellationException) {
             withContext(ioDispatcher) { runCatching { decoder.close() } }
             throw ce
@@ -1406,9 +1451,19 @@ class LiveTranslationCoordinator(
             return false
         }
 
-        if (!sent) {
-            withContext(ioDispatcher) { runCatching { decoder.close() } }
-            return false
+        when (acquireResult) {
+            MicStreamAcquireResult.Acquired -> Unit
+            is MicStreamAcquireResult.HeldByOther -> {
+                withContext(ioDispatcher) { runCatching { decoder.close() } }
+                val conflictMsg = formatMicBusyMessage(acquireResult.activeOwner)
+                lastMicStreamConflictMessage = conflictMsg
+                _uiState.update { it.copy(statusMessage = conflictMsg) }
+                return false
+            }
+            MicStreamAcquireResult.TransportFailed -> {
+                withContext(ioDispatcher) { runCatching { decoder.close() } }
+                return false
+            }
         }
 
         resampler.reset()
@@ -1424,8 +1479,12 @@ class LiveTranslationCoordinator(
         withContext(ioDispatcher) {
             runCatching { decoder?.close() }
         }
-        if (transport.snapshot.value.connectionPhase == ConnectionPhase.READY) {
-            runCatching { transport.sendPacket(MicrophoneFrameParser.encodeStopStream()) }
+        val shouldSendStop = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
+        runCatching {
+            transport.releaseMicStream(
+                owner = LIVE_TRANSLATION_MIC_OWNER,
+                sendStopPacket = shouldSendStop
+            )
         }
         _uiState.update { it.copy(isAirPodsMicStreaming = false) }
     }
@@ -1525,6 +1584,14 @@ class LiveTranslationCoordinator(
         }
     }
 
+    private fun formatMicBusyMessage(activeOwner: String): String {
+        val ownerLabel = when (activeOwner) {
+            "wav_recorder" -> "Hi-Res Recorder"
+            else -> activeOwner
+        }
+        return "Stop $ownerLabel before starting Live Translation"
+    }
+
     private data class StartPlan(
         val token: Int,
         val config: TranslationConfig,
@@ -1536,6 +1603,7 @@ class LiveTranslationCoordinator(
     companion object {
         const val GEMINI_API_KEY_SECRET_NAME: String = "gemini_api_key"
         const val LIVE_TRANSLATION_GESTURE_OWNER: String = "live_translation"
+        const val LIVE_TRANSLATION_MIC_OWNER: String = "live_translation"
         const val DEFAULT_SPEAKER_ECHO_TAIL_HOLD_MS: Long = 150L
         private const val MAX_TRANSCRIPT_TURNS: Int = 80
 

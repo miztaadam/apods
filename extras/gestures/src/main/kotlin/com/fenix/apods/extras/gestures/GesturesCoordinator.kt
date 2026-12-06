@@ -261,7 +261,13 @@ class GesturesCoordinator(
     }
 
     fun calibratePosture() {
-        val currentPitch = _uiState.value.latestReading?.orientation1?.toInt() ?: 0
+        val reading = _uiState.value.latestReading ?: run {
+            _uiState.update {
+                it.copy(statusMessage = "Wait for live 6-DOF IMU reading before calibrating")
+            }
+            return
+        }
+        val currentPitch = reading.orientation1.toInt()
         postureMonitor.calibrate(currentPitch)
         runCatching { settingsStore.calibratedBaselinePitch = currentPitch }
         _uiState.update {

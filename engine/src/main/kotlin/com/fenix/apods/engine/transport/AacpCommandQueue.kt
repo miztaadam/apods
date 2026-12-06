@@ -82,16 +82,31 @@ class AacpCommandQueue(
         value: ByteArray,
         preflight: (() -> ByteArray)? = null
     ): CommandResult {
+        if (!scope.isActive) {
+            return CommandResult.TransportError("Command queue scope inactive")
+        }
         val cmd = QueuedCommand(
             id = id,
             value = value.copyOf(),
             preflight = preflight
         )
-        synchronized(lock) {
-            channel.trySend(cmd)
-            if (workerJob?.isActive != true) {
-                workerJob = scope.launch { runWorker() }
+        val launchedJob = synchronized(lock) {
+            if (!scope.isActive) {
+                null
+            } else {
+                channel.trySend(cmd)
+                if (workerJob?.isActive != true) {
+                    workerJob = scope.launch { runWorker() }
+                }
+                workerJob
             }
+        }
+        if (launchedJob == null || launchedJob.isCancelled || !scope.isActive) {
+            synchronized(lock) {
+                cmd.cancelled = true
+                cmd.completion.complete(CommandResult.TransportError("Command queue scope inactive"))
+            }
+            return CommandResult.TransportError("Command queue scope inactive")
         }
         return try {
             cmd.completion.await()

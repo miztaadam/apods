@@ -269,6 +269,21 @@ class FindMyCoordinator(
                 val shouldCaptureDisconnect = locationStore.shouldCaptureOnPhaseTransition(snap.connectionPhase)
 
                 _uiState.update { current ->
+                    val pendingTarget = current.pendingRequestedPingTarget
+                    val (updatedPrompt, updatedPending) = if (pendingTarget != null) {
+                        if (snap.connectionPhase != ConnectionPhase.READY) {
+                            null to null
+                        } else {
+                            val detected = detectInEarTarget(
+                                requested = pendingTarget,
+                                leftPlacement = snap.leftPlacement,
+                                rightPlacement = snap.rightPlacement
+                            )
+                            if (detected == null) null to null else detected to pendingTarget
+                        }
+                    } else {
+                        current.blockedInEarPrompt to null
+                    }
                     current.copy(
                         targetName = snap.targetName,
                         targetMac = snap.targetMac,
@@ -280,6 +295,8 @@ class FindMyCoordinator(
                         proximity = proximity,
                         isPinging = pingPlayer.isPlaying.value,
                         activePingTarget = pingPlayer.activeTarget.value,
+                        blockedInEarPrompt = updatedPrompt,
+                        pendingRequestedPingTarget = updatedPending,
                         dropLocation = locationStore.lastDropLocation.value,
                         hasLocationPermission = locationStore.hasLocationPermission(),
                         statusMessage = if (targetStillPlaying == EarStopNotice.IN_EAR) {
@@ -390,6 +407,15 @@ class FindMyCoordinator(
             dropLocation = locationStore.lastDropLocation.value,
             hasLocationPermission = locationStore.hasLocationPermission()
         )
+    }
+
+    private fun detectInEarTarget(
+        requested: PingTarget,
+        leftPlacement: EarPlacement,
+        rightPlacement: EarPlacement
+    ): PingTarget? {
+        if (!isTargetInEar(requested, leftPlacement, rightPlacement)) return null
+        return resolveInEarTarget(requested, leftPlacement, rightPlacement)
     }
 
     private fun isTargetInEar(

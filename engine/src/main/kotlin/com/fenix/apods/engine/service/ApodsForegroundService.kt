@@ -22,6 +22,7 @@ import androidx.core.content.ContextCompat
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.protocol.model.ChargeStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -261,8 +262,12 @@ class ApodsForegroundService : Service() {
         val leftLevel: Int?,
         val rightLevel: Int?,
         val caseLevel: Int?,
+        val leftCharge: ChargeStatus?,
+        val rightCharge: ChargeStatus?,
+        val caseCharge: ChargeStatus?,
         val mode: String,
-        val pendingMode: String?
+        val pendingMode: String?,
+        val allowOffMode: Boolean
     ) {
         companion object {
             fun from(s: ApodsSnapshot): NotificationKey = NotificationKey(
@@ -271,8 +276,12 @@ class ApodsForegroundService : Service() {
                 leftLevel = s.leftBattery?.level,
                 rightLevel = s.rightBattery?.level,
                 caseLevel = s.caseBattery?.level,
+                leftCharge = s.leftBattery?.status,
+                rightCharge = s.rightBattery?.status,
+                caseCharge = s.caseBattery?.status,
                 mode = s.listeningMode.name,
-                pendingMode = s.pendingListeningMode?.name
+                pendingMode = s.pendingListeningMode?.name,
+                allowOffMode = s.allowOffMode
             )
         }
     }

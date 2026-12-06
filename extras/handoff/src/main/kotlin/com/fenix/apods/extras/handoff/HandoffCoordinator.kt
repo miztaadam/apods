@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -278,6 +279,7 @@ class HandoffCoordinator(
     private var observerJobs = mutableListOf<Job>()
     private var debounceJob: Job? = null
     private var outgoingGrabTimeoutJob: Job? = null
+    private var cooldownResetJob: Job? = null
 
     private var actionSeq: Long = 0L
     private var pendingOutgoingGrab: GrabCandidate? = null
@@ -342,14 +344,41 @@ class HandoffCoordinator(
             }
         }
         observerJobs += scope.launch {
+            var prevHolding = holdsAudio()
             engineBridge.snapshot.collect { snap ->
                 val holding = isPhaseHoldingAudio(snap.connectionPhase)
                 val inCall = engineBridge.isInVoiceCall()
-                _uiState.update {
-                    it.copy(
-                        localHoldsAudio = holding,
-                        localInVoiceCall = inCall
-                    )
+                val transitionedToHolding = !prevHolding && holding
+                prevHolding = holding
+                if (transitionedToHolding) {
+                    stateMutex.withLock {
+                        val hadUndo = clearUndoBannerLocked()
+                        _uiState.update {
+                            if (hadUndo) {
+                                it.copy(
+                                    localHoldsAudio = holding,
+                                    localInVoiceCall = inCall,
+                                    movedToPeerId = null,
+                                    movedToPeerName = null,
+                                    canUndo = false,
+                                    isCooldownActive = isInCooldown(clock.elapsedRealtimeMs())
+                                )
+                            } else {
+                                it.copy(
+                                    localHoldsAudio = holding,
+                                    localInVoiceCall = inCall,
+                                    isCooldownActive = isInCooldown(clock.elapsedRealtimeMs())
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            localHoldsAudio = holding,
+                            localInVoiceCall = inCall
+                        )
+                    }
                 }
             }
         }
@@ -365,6 +394,8 @@ class HandoffCoordinator(
         debounceJob = null
         outgoingGrabTimeoutJob?.cancel()
         outgoingGrabTimeoutJob = null
+        cooldownResetJob?.cancel()
+        cooldownResetJob = null
         observerJobs.forEach { it.cancel() }
         observerJobs.clear()
         runCatching { playbackProvider.unregisterListener() }
@@ -431,6 +462,7 @@ class HandoffCoordinator(
         var targetPeerId: String? = null
         var undoMsg: HandoffMessage? = null
         var undoSeq = 0L
+        var undoCandidate: GrabCandidate? = null
 
         stateMutex.withLock {
             val resolvedPeer = lastMovedToPeerId
@@ -443,27 +475,33 @@ class HandoffCoordinator(
             debounceJob = null
             outgoingGrabTimeoutJob?.cancel()
             outgoingGrabTimeoutJob = null
-            pendingOutgoingGrab = null
+
+            val nowWall = wallClockEpochMs()
+            val pState = pairingStore.state.value
+            val candidate = GrabCandidate(
+                reason = GrabReason.MANUAL,
+                timestampEpochMs = nowWall,
+                senderDeviceId = pState.localDeviceId
+            )
+            undoCandidate = candidate
+            pendingOutgoingGrab = candidate
 
             val nowElapsed = clock.elapsedRealtimeMs()
-            cooldownUntilElapsedMs = nowElapsed + cooldownMs
+            armCooldownLocked(nowElapsed)
 
-            val pState = pairingStore.state.value
             undoMsg = HandoffMessage(
                 type = HandoffMessageType.UNDO_HANDOFF,
                 senderDeviceId = pState.localDeviceId,
                 senderName = pState.localDeviceName,
                 airPodsMac = engineBridge.snapshot.value.targetMac.orEmpty(),
                 reason = GrabReason.MANUAL,
-                timestampEpochMs = wallClockEpochMs(),
+                timestampEpochMs = nowWall,
                 nonce = HandoffSigner.generateNonce(),
                 holdsAudio = false,
                 inVoiceCall = engineBridge.isInVoiceCall()
             )
 
-            lastMovedToPeerId = null
-            lastMovedToPeerName = null
-            notificationBanner.dismissMovedBanner()
+            clearUndoBannerLocked()
 
             _uiState.update {
                 it.copy(
@@ -478,9 +516,22 @@ class HandoffCoordinator(
 
         val peerId = targetPeerId ?: return false
         val msg = undoMsg ?: return false
+        val candidate = undoCandidate ?: return false
 
-        runCatching { peerTransport.sendToPeer(peerId, msg) }
-        if (isActionSeqCurrent(undoSeq)) {
+        val delivered = runCatching { peerTransport.sendToPeer(peerId, msg) }.getOrDefault(false)
+        var connectImmediately = false
+        stateMutex.withLock {
+            if (actionSeq != undoSeq || pendingOutgoingGrab != candidate) {
+                return@withLock
+            }
+            if (!delivered) {
+                pendingOutgoingGrab = null
+                connectImmediately = true
+            } else {
+                scheduleOutgoingGrabTimeoutLocked(undoSeq, candidate)
+            }
+        }
+        if (connectImmediately && isActionSeqCurrent(undoSeq)) {
             runCatching { engineBridge.connectForHandoff() }
             refreshLocalFlags()
         }
@@ -488,9 +539,7 @@ class HandoffCoordinator(
     }
 
     fun dismissUndoBanner() {
-        lastMovedToPeerId = null
-        lastMovedToPeerName = null
-        notificationBanner.dismissMovedBanner()
+        clearUndoBannerLocked()
         _uiState.update {
             it.copy(movedToPeerId = null, movedToPeerName = null, canUndo = false)
         }
@@ -616,9 +665,7 @@ class HandoffCoordinator(
             timestampEpochMs = nowWall,
             senderDeviceId = pState.localDeviceId
         )
-        lastMovedToPeerId = null
-        lastMovedToPeerName = null
-        notificationBanner.dismissMovedBanner()
+        clearUndoBannerLocked()
 
         if (pState.peers.isEmpty()) {
             outgoingGrabTimeoutJob?.cancel()
@@ -725,7 +772,7 @@ class HandoffCoordinator(
                         it.copy(statusMessage = "Auto-handoff timed out waiting for peer")
                     }
                 } else {
-                    cooldownUntilElapsedMs = clock.elapsedRealtimeMs() + cooldownMs
+                    armCooldownLocked(clock.elapsedRealtimeMs())
                     timeoutConnectSeq = nextSeq
                     _uiState.update {
                         it.copy(
@@ -789,7 +836,7 @@ class HandoffCoordinator(
             debounceJob?.cancel()
             debounceJob = null
             detector.suppressCurrentMediaSession()
-            cooldownUntilElapsedMs = nowElapsed + cooldownMs
+            armCooldownLocked(nowElapsed)
 
             engineBridge.pauseLocalMedia()
             val reply = buildReplyMessageLocked(
@@ -814,7 +861,7 @@ class HandoffCoordinator(
         // Rule 4 (Normal Release): Holder pauses media, disconnects, sends RELEASED, shows Undo.
         val seq = ++actionSeq
         val wasHolding = holdsAudio()
-        cooldownUntilElapsedMs = nowElapsed + cooldownMs
+        armCooldownLocked(nowElapsed)
         debounceJob?.cancel()
         debounceJob = null
         detector.suppressCurrentMediaSession()
@@ -855,11 +902,9 @@ class HandoffCoordinator(
         pendingOutgoingGrab = null
         outgoingGrabTimeoutJob?.cancel()
         outgoingGrabTimeoutJob = null
-        cooldownUntilElapsedMs = nowElapsed + cooldownMs
+        armCooldownLocked(nowElapsed)
 
-        lastMovedToPeerId = null
-        lastMovedToPeerName = null
-        notificationBanner.dismissMovedBanner()
+        clearUndoBannerLocked()
 
         _uiState.update {
             it.copy(
@@ -881,7 +926,7 @@ class HandoffCoordinator(
         debounceJob?.cancel()
         debounceJob = null
         detector.suppressCurrentMediaSession()
-        cooldownUntilElapsedMs = nowElapsed + cooldownMs
+        armCooldownLocked(nowElapsed)
 
         _uiState.update {
             it.copy(
@@ -900,13 +945,16 @@ class HandoffCoordinator(
         debounceJob?.cancel()
         debounceJob = null
         detector.suppressCurrentMediaSession()
-        cooldownUntilElapsedMs = nowElapsed + cooldownMs
+        armCooldownLocked(nowElapsed)
 
-        lastMovedToPeerId = null
-        lastMovedToPeerName = null
-        notificationBanner.dismissMovedBanner()
+        clearUndoBannerLocked()
 
         engineBridge.pauseLocalMedia()
+        val reply = buildReplyMessageLocked(
+            type = HandoffMessageType.RELEASED,
+            reason = msg.reason,
+            holdsAudioOverride = false
+        )
 
         _uiState.update {
             it.copy(
@@ -917,7 +965,7 @@ class HandoffCoordinator(
                 statusMessage = "Moved back to ${msg.senderName}"
             )
         }
-        return IncomingEffect.DisconnectOnly(seq)
+        return IncomingEffect.DisconnectAndReply(seq, msg.senderDeviceId, reply)
     }
 
     private suspend fun executeIncomingEffect(effect: IncomingEffect) {
@@ -971,11 +1019,54 @@ class HandoffCoordinator(
         stateMutex.withLock { actionSeq == expectedSeq }
 
     private fun refreshLocalFlags() {
+        val nowElapsed = clock.elapsedRealtimeMs()
         _uiState.update {
             it.copy(
                 localHoldsAudio = holdsAudio(),
-                localInVoiceCall = engineBridge.isInVoiceCall()
+                localInVoiceCall = engineBridge.isInVoiceCall(),
+                isCooldownActive = isInCooldown(nowElapsed)
             )
+        }
+    }
+
+    private fun clearUndoBannerLocked(): Boolean {
+        val hadUndo = lastMovedToPeerId != null ||
+            lastMovedToPeerName != null ||
+            _uiState.value.canUndo
+        lastMovedToPeerId = null
+        lastMovedToPeerName = null
+        if (hadUndo) {
+            notificationBanner.dismissMovedBanner()
+        }
+        return hadUndo
+    }
+
+    private fun armCooldownLocked(nowElapsed: Long) {
+        if (cooldownMs <= 0L) {
+            cooldownUntilElapsedMs = null
+            cooldownResetJob?.cancel()
+            cooldownResetJob = null
+            return
+        }
+        val until = nowElapsed + cooldownMs
+        cooldownUntilElapsedMs = until
+        cooldownResetJob?.cancel()
+        cooldownResetJob = scope.launch {
+            while (isActive) {
+                val remainingMs = stateMutex.withLock {
+                    val target = cooldownUntilElapsedMs ?: return@withLock 0L
+                    (target - clock.elapsedRealtimeMs()).coerceAtLeast(0L)
+                }
+                if (remainingMs <= 0L) break
+                delay(remainingMs)
+            }
+            stateMutex.withLock {
+                if (!isInCooldown(clock.elapsedRealtimeMs())) {
+                    cooldownUntilElapsedMs = null
+                    cooldownResetJob = null
+                    _uiState.update { it.copy(isCooldownActive = false) }
+                }
+            }
         }
     }
 

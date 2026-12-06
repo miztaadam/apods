@@ -255,6 +255,17 @@ class ApodsViewModel(
     private var lastObservedHardwareAccommodation: HeadphoneAccommodation? =
         actions.snapshot.value.headphoneAccommodation
     private var accommodationDirty: Boolean = false
+    private val initialStemAndSettings = applyConfirmedControlsMap(
+        StemAndSettingsState(
+            earDetectionPolicy = actions.earDetectionPolicy,
+            autoConnectEnabled = actions.autoConnectEnabled,
+            shizukuFallbackEnabled = actions.shizukuFallbackEnabled,
+            qsTileOpensSheet = actions.qsTileOpensSheet
+        ),
+        actions.confirmedControls.value
+    )
+    private var lastConfirmedChimeVolume: Int = initialStemAndSettings.chimeVolume
+    private var lastConfirmedInCaseToneVolume: Int = initialStemAndSettings.inCaseToneVolume
 
     private val _uiState = MutableStateFlow(
         ApodsUiState(
@@ -268,15 +279,7 @@ class ApodsViewModel(
                     mediaEnabled = false,
                     phoneEnabled = false
                 ),
-            stemAndSettings = applyConfirmedControlsMap(
-                StemAndSettingsState(
-                    earDetectionPolicy = actions.earDetectionPolicy,
-                    autoConnectEnabled = actions.autoConnectEnabled,
-                    shizukuFallbackEnabled = actions.shizukuFallbackEnabled,
-                    qsTileOpensSheet = actions.qsTileOpensSheet
-                ),
-                actions.confirmedControls.value
-            ),
+            stemAndSettings = initialStemAndSettings,
             bondedDevices = actions.listBondedAirPodsDevices()
         )
     )
@@ -352,8 +355,25 @@ class ApodsViewModel(
         viewModelScope.launch {
             actions.confirmedControls.collect { controls ->
                 if (controls.isEmpty()) return@collect
+                controls[ControlId.CHIME_VOLUME]?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    lastConfirmedChimeVolume = decodeLeInt(raw).coerceIn(0, 100)
+                }
+                controls[ControlId.IN_CASE_TONE_VOLUME]?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    lastConfirmedInCaseToneVolume = decodeLeInt(raw).coerceIn(0, 100)
+                }
+                val chimeDebounceActive = chimeVolumeDebounceJob?.isActive == true
+                val caseToneDebounceActive = inCaseToneVolumeDebounceJob?.isActive == true
+                val filteredControls = if (!chimeDebounceActive && !caseToneDebounceActive) {
+                    controls
+                } else {
+                    controls.filterKeys { key ->
+                        !(chimeDebounceActive && key == ControlId.CHIME_VOLUME) &&
+                            !(caseToneDebounceActive && key == ControlId.IN_CASE_TONE_VOLUME)
+                    }
+                }
+                if (filteredControls.isEmpty()) return@collect
                 _uiState.update { state ->
-                    val hydrated = applyConfirmedControlsMap(state.stemAndSettings, controls)
+                    val hydrated = applyConfirmedControlsMap(state.stemAndSettings, filteredControls)
                     if (hydrated === state.stemAndSettings) state else state.copy(stemAndSettings = hydrated)
                 }
             }
@@ -449,7 +469,9 @@ class ApodsViewModel(
         adaptiveDebounceJob = viewModelScope.launch {
             delay(SLIDER_DEBOUNCE_MS)
             val result = actions.setAdaptiveStrength(clamped)
-            if (result !is CommandResult.Confirmed) {
+            if (result is CommandResult.Confirmed) {
+                clearLocalError()
+            } else {
                 localErrorBanner = formatCommandFailure("Adaptive strength", result)
                 _uiState.update { state ->
                     state.copy(
@@ -497,7 +519,9 @@ class ApodsViewModel(
             } else {
                 actions.setPpe(true, clamped)
             }
-            if (result !is CommandResult.Confirmed) {
+            if (result is CommandResult.Confirmed) {
+                clearLocalError()
+            } else {
                 localErrorBanner = formatCommandFailure("Hearing Protection limit", result)
                 _uiState.update { state ->
                     state.copy(
@@ -694,8 +718,16 @@ class ApodsViewModel(
         chimeVolumeDebounceJob = viewModelScope.launch {
             delay(SLIDER_DEBOUNCE_MS)
             val result = actions.setControl(ControlId.CHIME_VOLUME, intToLe4(clamped))
-            if (result !is CommandResult.Confirmed) {
+            if (result is CommandResult.Confirmed) {
+                lastConfirmedChimeVolume = clamped
+                clearLocalError()
+            } else {
                 setLocalError(formatCommandFailure("Chime volume", result))
+                _uiState.update { state ->
+                    state.copy(
+                        stemAndSettings = state.stemAndSettings.copy(chimeVolume = lastConfirmedChimeVolume)
+                    )
+                }
             }
         }
     }
@@ -716,8 +748,18 @@ class ApodsViewModel(
         inCaseToneVolumeDebounceJob = viewModelScope.launch {
             delay(SLIDER_DEBOUNCE_MS)
             val result = actions.setControl(ControlId.IN_CASE_TONE_VOLUME, intToLe4(clamped))
-            if (result !is CommandResult.Confirmed) {
+            if (result is CommandResult.Confirmed) {
+                lastConfirmedInCaseToneVolume = clamped
+                clearLocalError()
+            } else {
                 setLocalError(formatCommandFailure("Case tone volume", result))
+                _uiState.update { state ->
+                    state.copy(
+                        stemAndSettings = state.stemAndSettings.copy(
+                            inCaseToneVolume = lastConfirmedInCaseToneVolume
+                        )
+                    )
+                }
             }
         }
     }
@@ -809,6 +851,19 @@ class ApodsViewModel(
     }
 
     private fun applyHardwareControlEcho(id: ControlId, value: ByteArray) {
+        if (value.isNotEmpty()) {
+            when (id) {
+                ControlId.CHIME_VOLUME -> {
+                    lastConfirmedChimeVolume = decodeLeInt(value).coerceIn(0, 100)
+                    if (chimeVolumeDebounceJob?.isActive == true) return
+                }
+                ControlId.IN_CASE_TONE_VOLUME -> {
+                    lastConfirmedInCaseToneVolume = decodeLeInt(value).coerceIn(0, 100)
+                    if (inCaseToneVolumeDebounceJob?.isActive == true) return
+                }
+                else -> Unit
+            }
+        }
         _uiState.update { state ->
             val current = state.stemAndSettings
             val next = reduceStemControl(current, id, value)

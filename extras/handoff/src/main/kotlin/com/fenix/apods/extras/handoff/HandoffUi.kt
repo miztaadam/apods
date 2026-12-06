@@ -1,7 +1,9 @@
 package com.fenix.apods.extras.handoff
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.os.PersistableBundle
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -450,7 +452,12 @@ fun HandoffSettingsScreen(
                             val uri = coordinator.uiState.value.pairingUri
                             if (uri.isNotBlank()) {
                                 val clipboard = context.getSystemService(ClipboardManager::class.java)
-                                clipboard?.setPrimaryClip(ClipData.newPlainText("Apods Pairing URI", uri))
+                                val clip = ClipData.newPlainText("Apods Pairing URI", uri).apply {
+                                    description.extras = PersistableBundle().apply {
+                                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                    }
+                                }
+                                clipboard?.setPrimaryClip(clip)
                                 coordinator.setStatusMessage("Copied pairing URI (contains 256-bit HMAC key)")
                             }
                         }

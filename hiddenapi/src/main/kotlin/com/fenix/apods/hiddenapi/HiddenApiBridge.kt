@@ -12,7 +12,8 @@ object HiddenApiBridge {
     private var exempted: Boolean = false
 
     /**
-     * Grants hidden API exemptions for `android.bluetooth` and `android.os` classes.
+     * Grants hidden API exemptions for `android.bluetooth`, `android.os`, and
+     * `com.android.modules.utils` classes (needed for Shizuku `SynchronousResultReceiver`).
      * Safe, thread-safe, and idempotent to call multiple times or from JVM unit tests.
      */
     fun ensureExemptions(): Boolean {
@@ -22,7 +23,8 @@ object HiddenApiBridge {
             val granted = try {
                 HiddenApiBypass.addHiddenApiExemptions(
                     "Landroid/bluetooth/",
-                    "Landroid/os/"
+                    "Landroid/os/",
+                    "Lcom/android/modules/utils/"
                 )
             } catch (_: Throwable) {
                 false

@@ -92,6 +92,10 @@ class ApodsViewModelTest {
             _snapshot.value = transform(_snapshot.value)
         }
 
+        fun updateConfirmedControls(controls: Map<ControlId, ByteArray>) {
+            _confirmedControls.value = controls
+        }
+
         override suspend fun connect(): ProfileResult = ProfileResult.Connected(ProfileDriverTier.DIRECT_A2DP)
         override suspend fun disconnect(): ProfileResult = ProfileResult.Disconnected(ProfileDriverTier.DIRECT_A2DP)
 
@@ -487,4 +491,97 @@ class ApodsViewModelTest {
         assertFalse(settings.inCaseToneEnabled)
         assertEquals(65, settings.inCaseToneVolume)
     }
+
+    @Test
+    fun testChimeAndCaseToneSlidersRevertOnFailureClearErrorsOnConfirmAndIgnoreMidDebounceOverwrite() =
+        runTest(testDispatcher) {
+            val actions = FakeApodsActions(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    adaptiveStrength = 50,
+                    ppeEnabled = true,
+                    ppeCapLevel = 40
+                ),
+                initialConfirmedControls = mapOf(
+                    ControlId.CHIME_VOLUME to byteArrayOf(70, 0, 0, 0),
+                    ControlId.IN_CASE_TONE_VOLUME to byteArrayOf(55, 0, 0, 0)
+                )
+            )
+            val vm = ApodsViewModel(actions)
+            runCurrent()
+
+            assertEquals(70, vm.uiState.value.stemAndSettings.chimeVolume)
+            assertEquals(55, vm.uiState.value.stemAndSettings.inCaseToneVolume)
+
+            // 1. Mid-debounce confirmedControls emission must NOT clobber active chime or case-tone slider drags.
+            vm.onChimeVolumeChanged(25)
+            vm.onInCaseToneVolumeChanged(15)
+            assertEquals(25, vm.uiState.value.stemAndSettings.chimeVolume)
+            assertEquals(15, vm.uiState.value.stemAndSettings.inCaseToneVolume)
+
+            actions.updateConfirmedControls(
+                mapOf(
+                    ControlId.CHIME_VOLUME to byteArrayOf(72, 0, 0, 0),
+                    ControlId.IN_CASE_TONE_VOLUME to byteArrayOf(58, 0, 0, 0)
+                )
+            )
+            runCurrent()
+            assertEquals(25, vm.uiState.value.stemAndSettings.chimeVolume)
+            assertEquals(15, vm.uiState.value.stemAndSettings.inCaseToneVolume)
+
+            // Simulate timeout on both sliders -> must revert to latest confirmed values (72 and 58).
+            actions.controlResult = CommandResult.TimedOut
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertEquals(72, vm.uiState.value.stemAndSettings.chimeVolume)
+            assertEquals(58, vm.uiState.value.stemAndSettings.inCaseToneVolume)
+            assertNotNull(vm.uiState.value.errorBanner)
+
+            // 2. Confirmed retries on adaptive, PPE cap, chime, and case-tone sliders clear errorBanner.
+            actions.controlResult = CommandResult.Confirmed(byteArrayOf(0x01))
+            vm.onChimeVolumeChanged(45)
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertEquals(45, vm.uiState.value.stemAndSettings.chimeVolume)
+            assertNull(vm.uiState.value.errorBanner)
+
+            actions.controlResult = CommandResult.TimedOut
+            vm.onInCaseToneVolumeChanged(90)
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertEquals(58, vm.uiState.value.stemAndSettings.inCaseToneVolume)
+            assertNotNull(vm.uiState.value.errorBanner)
+
+            actions.controlResult = CommandResult.Confirmed(byteArrayOf(0x01))
+            vm.onInCaseToneVolumeChanged(85)
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertEquals(85, vm.uiState.value.stemAndSettings.inCaseToneVolume)
+            assertNull(vm.uiState.value.errorBanner)
+
+            // Adaptive strength & PPE cap clear a pre-existing errorBanner on Confirmed.
+            actions.nextPpeCapResult = CommandResult.TimedOut
+            vm.onPpeCapLevelChanged(80)
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertNotNull(vm.uiState.value.errorBanner)
+
+            actions.nextPpeCapResult = CommandResult.Confirmed(byteArrayOf(60))
+            vm.onPpeCapLevelChanged(60)
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertNull(vm.uiState.value.errorBanner)
+
+            // Seed another errorBanner via PPE timeout, then clear it via confirmed Adaptive strength change.
+            actions.nextPpeCapResult = CommandResult.TimedOut
+            vm.onPpeCapLevelChanged(75)
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertNotNull(vm.uiState.value.errorBanner)
+
+            vm.onAdaptiveStrengthChanged(65)
+            advanceTimeBy(ApodsViewModel.SLIDER_DEBOUNCE_MS)
+            runCurrent()
+            assertNull(vm.uiState.value.errorBanner)
+        }
 }

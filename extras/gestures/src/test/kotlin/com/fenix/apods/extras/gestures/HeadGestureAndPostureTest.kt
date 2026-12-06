@@ -744,4 +744,42 @@ class HeadGestureAndPostureTest {
         assertTrue(failedToneReleased)
         assertTrue(scheduledOnFail.isEmpty())
     }
+
+    @Test
+    fun testCalibratePostureRequiresLiveImuReadingAndUpdatesOnceReadingArrives() =
+        runTest(StandardTestDispatcher()) {
+            val transport = FakeGesturesTransport(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    metadata = testMetadata(version3 = "9A123")
+                )
+            )
+            val store = InMemoryGesturesSettingsStore().apply {
+                calibratedBaselinePitch = 150
+            }
+            val coordinator = GesturesCoordinator(
+                transport = transport,
+                settingsStore = store,
+                callGestureCoordinator = CallGestureCoordinator(FakeCallActionBridge(permissionsGranted = false, ringing = false)),
+                notificationBridge = FakeNotificationGestureBridge(),
+                postureAlertBridge = FakePostureAlertBridge(),
+                cameraShutterBridge = FakeCameraShutterBridge(),
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            // Before any IMU reading arrives, calibratePosture() must NOT overwrite baseline with 0.
+            assertNull(coordinator.uiState.value.latestReading)
+            coordinator.calibratePosture()
+            assertEquals(150, store.calibratedBaselinePitch)
+            assertEquals(150, coordinator.uiState.value.postureState.calibratedBaselinePitch)
+            assertTrue(coordinator.uiState.value.statusMessage.orEmpty().contains("IMU", ignoreCase = true))
+
+            // Once a live IMU reading arrives, calibratePosture() calibrates to its pitch.
+            transport.emitEvent(AacpEvent.RtBuddyReceived(motion(pitch = 320, tMs = 500L)))
+            runCurrent()
+            coordinator.calibratePosture()
+            assertEquals(320, store.calibratedBaselinePitch)
+            assertEquals(320, coordinator.uiState.value.postureState.calibratedBaselinePitch)
+        }
 }

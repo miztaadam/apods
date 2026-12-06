@@ -1002,4 +1002,170 @@ class HandoffCoordinatorTest {
         assertEquals("100.64.0.88", updatedTailscale.tailscaleIp)
         assertEquals("", updatedTailscale.lanHost)
     }
+
+    @Test
+    fun testUndoWaitsForReleasedOrTimeoutFallbackManualReconnectClearsUndoAndCooldownAutoClears() = runTest {
+        val clock = MonotonicClock { testScheduler.currentTime }
+        val wallClock = { 1_700_000_000_000L + testScheduler.currentTime }
+        val peerA = PairedPeer("phone-a", "Find X9 Ultra", tailscaleIp = "100.64.0.1")
+        val peerB = PairedPeer("phone-b", "Find X10 Pro Max", tailscaleIp = "100.64.0.2")
+
+        // Part 1: Cooldown auto-clears after HANDOFF_COOLDOWN_MS, and manual reconnect clears canUndo.
+        val bundle = createCoordinatorPair(
+            scope = this,
+            initialPhaseA = ConnectionPhase.READY,
+            initialPhaseB = ConnectionPhase.DISCONNECTED
+        )
+        runCurrent()
+
+        bundle.playbackB.updateAndNotify(
+            PlaybackSample(isAudioActive = true, isMusicVolumeZero = false, activeMediaPackages = setOf("com.spotify.music"))
+        )
+        advanceTimeBy(1_500L)
+        runCurrent()
+
+        assertTrue(bundle.coordA.uiState.value.canUndo)
+        assertEquals("phone-b", bundle.coordA.uiState.value.movedToPeerId)
+        assertTrue(bundle.coordA.uiState.value.isCooldownActive)
+        assertTrue(bundle.coordB.uiState.value.isCooldownActive)
+
+        // Advance past HANDOFF_COOLDOWN_MS (4000ms) -> isCooldownActive flips back to false automatically.
+        advanceTimeBy(HandoffCoordinator.HANDOFF_COOLDOWN_MS)
+        runCurrent()
+        assertFalse(bundle.coordA.uiState.value.isCooldownActive)
+        assertFalse(bundle.coordB.uiState.value.isCooldownActive)
+
+        // Manual reconnect on Phone A clears canUndo and dismisses the undo notification.
+        val dismissBeforeReconnect = bundle.bannerA.dismissCount
+        bundle.engineA.connectForHandoff()
+        runCurrent()
+        assertFalse(bundle.coordA.uiState.value.canUndo)
+        assertNull(bundle.coordA.uiState.value.movedToPeerId)
+        assertNull(bundle.coordA.uiState.value.movedToPeerName)
+        assertTrue(bundle.bannerA.dismissCount > dismissBeforeReconnect)
+
+        // Part 2: undoLastHandoff waits for RELEASED (does NOT connect immediately) and falls back after 1500ms if peer drops reply.
+        val storeA = PeerPairingStore(
+            persistence = InMemoryPeerConfigPersistence(
+                localDeviceId = peerA.deviceId,
+                localDeviceName = peerA.displayName,
+                initialPeers = listOf(peerB)
+            ),
+            secretStore = InMemoryHandoffSecretStore()
+        )
+        val engineA = FakeHandoffEngineBridge(initialPhase = ConnectionPhase.READY)
+        val playbackA = FakeMediaPlaybackStateProvider()
+        val bannerA = FakeHandoffNotificationBanner()
+        val incomingA = MutableSharedFlow<IncomingPeerMessage>(extraBufferCapacity = 16)
+        val sentFromA = mutableListOf<HandoffMessage>()
+        val controlledTransport = object : PeerTransport {
+            override val incomingMessages: SharedFlow<IncomingPeerMessage> = incomingA.asSharedFlow()
+            override val peerStatuses: StateFlow<Map<String, PeerPresence>> = MutableStateFlow(
+                mapOf(
+                    peerB.deviceId to PeerPresence(
+                        deviceId = peerB.deviceId,
+                        displayName = peerB.displayName,
+                        isOnline = true,
+                        lastSeenEpochMs = 1_700_000_000_000L,
+                        holdsAudio = false
+                    )
+                )
+            )
+            override suspend fun sendToPeer(peerDeviceId: String, message: HandoffMessage): Boolean {
+                sentFromA += message
+                return true
+            }
+            override suspend fun broadcast(message: HandoffMessage): Int {
+                sentFromA += message
+                return 1
+            }
+            override fun start() = Unit
+            override fun stop() = Unit
+        }
+        val coordA = HandoffCoordinator(
+            engineBridge = engineA,
+            pairingStore = storeA,
+            playbackProvider = playbackA,
+            peerTransport = controlledTransport,
+            notificationBanner = bannerA,
+            scope = backgroundScope,
+            clock = clock,
+            wallClockEpochMs = wallClock
+        )
+        coordA.start()
+        runCurrent()
+
+        // Peer B grabs -> Phone A yields and sets canUndo = true.
+        incomingA.emit(
+            IncomingPeerMessage(
+                message = HandoffMessage(
+                    type = HandoffMessageType.GRAB_AIRPODS,
+                    senderDeviceId = peerB.deviceId,
+                    senderName = peerB.displayName,
+                    airPodsMac = "AA:BB:CC:DD:EE:FF",
+                    reason = GrabReason.MEDIA,
+                    timestampEpochMs = wallClock(),
+                    nonce = HandoffSigner.generateNonce()
+                )
+            )
+        )
+        runCurrent()
+        assertTrue(coordA.uiState.value.canUndo)
+        assertEquals(0, engineA.connectCalls)
+
+        // Tap Undo -> sends UNDO_HANDOFF and waits for RELEASED instead of racing connectForHandoff().
+        assertTrue(coordA.undoLastHandoff())
+        runCurrent()
+        assertEquals(1, sentFromA.count { it.type == HandoffMessageType.UNDO_HANDOFF })
+        assertEquals(0, engineA.connectCalls)
+
+        // Delayed RELEASED arrives at +200ms -> connects cleanly without waiting for 1500ms fallback.
+        advanceTimeBy(200L)
+        runCurrent()
+        assertEquals(0, engineA.connectCalls)
+        incomingA.emit(
+            IncomingPeerMessage(
+                message = HandoffMessage(
+                    type = HandoffMessageType.RELEASED,
+                    senderDeviceId = peerB.deviceId,
+                    senderName = peerB.displayName,
+                    airPodsMac = "AA:BB:CC:DD:EE:FF",
+                    reason = GrabReason.MANUAL,
+                    timestampEpochMs = wallClock(),
+                    nonce = HandoffSigner.generateNonce()
+                )
+            )
+        )
+        runCurrent()
+        assertEquals(1, engineA.connectCalls)
+
+        // Verify timeout fallback (1500ms) when peer never replies to UNDO_HANDOFF.
+        advanceTimeBy(HandoffCoordinator.HANDOFF_COOLDOWN_MS)
+        runCurrent()
+        incomingA.emit(
+            IncomingPeerMessage(
+                message = HandoffMessage(
+                    type = HandoffMessageType.GRAB_AIRPODS,
+                    senderDeviceId = peerB.deviceId,
+                    senderName = peerB.displayName,
+                    airPodsMac = "AA:BB:CC:DD:EE:FF",
+                    reason = GrabReason.MEDIA,
+                    timestampEpochMs = wallClock(),
+                    nonce = HandoffSigner.generateNonce()
+                )
+            )
+        )
+        runCurrent()
+        assertTrue(coordA.undoLastHandoff())
+        runCurrent()
+        assertEquals(1, engineA.connectCalls)
+
+        advanceTimeBy(HandoffCoordinator.OUTGOING_GRAB_TIMEOUT_MS - 1L)
+        runCurrent()
+        assertEquals(1, engineA.connectCalls)
+
+        advanceTimeBy(1L)
+        runCurrent()
+        assertEquals(2, engineA.connectCalls)
+    }
 }

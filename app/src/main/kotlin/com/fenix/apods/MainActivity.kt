@@ -361,7 +361,11 @@ private fun ApodsRoot(
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
+        contentWindowInsets = if (isTopTab || currentDestination == null) {
+            WindowInsets.safeDrawing
+        } else {
+            WindowInsets(0, 0, 0, 0)
+        },
         bottomBar = {
             if (isTopTab || currentDestination == null) {
                 NavigationBar {

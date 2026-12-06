@@ -8,6 +8,7 @@ import android.media.AudioTrack
 import androidx.compose.runtime.Immutable
 import androidx.core.content.FileProvider
 import com.fenix.apods.engine.ApodsEngine
+import com.fenix.apods.engine.MicStreamAcquireResult
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.aacp.AacpEvent
@@ -46,6 +47,18 @@ interface RecorderTransport {
     val snapshot: StateFlow<ApodsSnapshot>
     val events: SharedFlow<AacpEvent>
     suspend fun sendPacket(raw: ByteArray): Boolean
+
+    suspend fun acquireMicStream(owner: String): MicStreamAcquireResult =
+        if (sendPacket(MicrophoneFrameParser.encodeStartStream())) {
+            MicStreamAcquireResult.Acquired
+        } else {
+            MicStreamAcquireResult.TransportFailed
+        }
+
+    suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean = true): Boolean =
+        if (sendStopPacket) sendPacket(MicrophoneFrameParser.encodeStopStream()) else true
+
+    fun currentMicStreamOwner(): String? = null
 }
 
 class EngineRecorderTransport(
@@ -54,6 +67,13 @@ class EngineRecorderTransport(
     override val snapshot: StateFlow<ApodsSnapshot> = engine.snapshot
     override val events: SharedFlow<AacpEvent> = engine.events
     override suspend fun sendPacket(raw: ByteArray): Boolean = engine.sendFireAndForget(raw)
+    override suspend fun acquireMicStream(owner: String): MicStreamAcquireResult =
+        engine.acquireMicStream(owner)
+
+    override suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean): Boolean =
+        engine.releaseMicStream(owner, sendStopPacket)
+
+    override fun currentMicStreamOwner(): String? = engine.currentMicStreamOwner()
 }
 
 @Immutable
@@ -378,6 +398,14 @@ class WavRecorder(
             return@withLock false
         }
 
+        val currentOwner = transport.currentMicStreamOwner()
+        if (currentOwner != null && currentOwner != MIC_STREAM_OWNER) {
+            _uiState.update {
+                it.copy(statusMessage = formatMicBusyMessage(currentOwner))
+            }
+            return@withLock false
+        }
+
         stopPlaybackLocked()
 
         val nowMs = clockEpochMs()
@@ -413,8 +441,8 @@ class WavRecorder(
             return@withLock false
         }
 
-        val started = try {
-            transport.sendPacket(MicrophoneFrameParser.encodeStartStream())
+        val acquireResult = try {
+            transport.acquireMicStream(MIC_STREAM_OWNER)
         } catch (ce: CancellationException) {
             withContext(ioDispatcher) {
                 runCatching { writer.abort() }
@@ -432,15 +460,28 @@ class WavRecorder(
             return@withLock false
         }
 
-        if (!started) {
-            withContext(ioDispatcher) {
-                runCatching { writer.abort() }
-                runCatching { decoder.close() }
+        when (acquireResult) {
+            MicStreamAcquireResult.Acquired -> Unit
+            is MicStreamAcquireResult.HeldByOther -> {
+                withContext(ioDispatcher) {
+                    runCatching { writer.abort() }
+                    runCatching { decoder.close() }
+                }
+                _uiState.update {
+                    it.copy(statusMessage = formatMicBusyMessage(acquireResult.activeOwner))
+                }
+                return@withLock false
             }
-            _uiState.update {
-                it.copy(statusMessage = "AirPods did not accept 64 kHz mic stream command")
+            MicStreamAcquireResult.TransportFailed -> {
+                withContext(ioDispatcher) {
+                    runCatching { writer.abort() }
+                    runCatching { decoder.close() }
+                }
+                _uiState.update {
+                    it.copy(statusMessage = "AirPods did not accept 64 kHz mic stream command")
+                }
+                return@withLock false
             }
-            return@withLock false
         }
 
         recordingSessionToken.incrementAndGet()
@@ -622,8 +663,12 @@ class WavRecorder(
             // Discard unconsumed tail frames from ended session.
         }
 
-        if (sendStopPacket && transport.snapshot.value.connectionPhase == ConnectionPhase.READY) {
-            runCatching { transport.sendPacket(MicrophoneFrameParser.encodeStopStream()) }
+        val shouldSendStop = sendStopPacket && transport.snapshot.value.connectionPhase == ConnectionPhase.READY
+        runCatching {
+            transport.releaseMicStream(
+                owner = MIC_STREAM_OWNER,
+                sendStopPacket = shouldSendStop
+            )
         }
 
         val (saved, saveError, updatedList) = withContext(ioDispatcher) {
@@ -680,7 +725,16 @@ class WavRecorder(
         }
     }
 
+    private fun formatMicBusyMessage(activeOwner: String): String {
+        val ownerLabel = when (activeOwner) {
+            "live_translation" -> "Live Translation"
+            else -> activeOwner
+        }
+        return "Stop $ownerLabel before starting Hi-Res Recorder"
+    }
+
     companion object {
+        const val MIC_STREAM_OWNER: String = "wav_recorder"
         const val SAMPLE_RATE_HZ: Int = 64_000
         const val CHANNELS: Int = 1
         const val BITS_PER_SAMPLE: Int = 16

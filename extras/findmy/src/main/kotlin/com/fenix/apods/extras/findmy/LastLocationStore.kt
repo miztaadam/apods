@@ -266,8 +266,9 @@ class AndroidLocationProviderBridge(
 }
 
 /**
- * Records and persists the AirPods' last-known GPS drop location strictly on
- * `ConnectionPhase.READY -> ConnectionPhase.DISCONNECTED` transitions when location permission is
+ * Records and persists the AirPods' last-known GPS drop location whenever an active
+ * `ConnectionPhase.READY` session drops to `ConnectionPhase.DISCONNECTED` or `ConnectionPhase.BLE_NEARBY`
+ * (including transitions through `ConnectionPhase.RECONNECTING`) when location permission is
  * granted, while isolating all location/persistence exceptions away from `:engine`.
  */
 class LastLocationStore(
@@ -278,7 +279,7 @@ class LastLocationStore(
     private val phaseLock = Any()
     private val writeLock = Any()
     private val captureGeneration = AtomicLong(0L)
-    private var previousPhase: ConnectionPhase? = null
+    private var hadReadySession: Boolean = false
 
     private val _lastDropLocation = MutableStateFlow(
         runCatching { persistence.load() }.getOrNull()
@@ -292,13 +293,22 @@ class LastLocationStore(
         runCatching { locationProvider.hasLocationPermission() }.getOrDefault(false)
 
     fun shouldCaptureOnPhaseTransition(phase: ConnectionPhase): Boolean {
-        val isReadyToDisconnected = synchronized(phaseLock) {
-            val matched = previousPhase == ConnectionPhase.READY &&
-                phase == ConnectionPhase.DISCONNECTED
-            previousPhase = phase
-            matched
+        val lostReadySession = synchronized(phaseLock) {
+            when (phase) {
+                ConnectionPhase.READY -> {
+                    hadReadySession = true
+                    false
+                }
+                ConnectionPhase.DISCONNECTED,
+                ConnectionPhase.BLE_NEARBY -> {
+                    val wasReady = hadReadySession
+                    hadReadySession = false
+                    wasReady
+                }
+                else -> false
+            }
         }
-        return isReadyToDisconnected && hasLocationPermission()
+        return lostReadySession && hasLocationPermission()
     }
 
     suspend fun onConnectionPhaseChanged(

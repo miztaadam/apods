@@ -46,11 +46,13 @@ import com.fenix.apods.hiddenapi.HiddenApiBridge
 import com.fenix.apods.protocol.aacp.AacpEvent
 import com.fenix.apods.protocol.aacp.AacpOpcodes
 import com.fenix.apods.protocol.aacp.AacpPacketCodec
+import com.fenix.apods.protocol.aacp.MicrophoneFrameParser
 import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.CustomEq
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
 import com.fenix.apods.protocol.model.ListeningMode
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -115,6 +117,9 @@ class ApodsEngine private constructor(
     private val rawGestureCoordinator = RawGestureConfigCoordinator { packet ->
         stateMachine.sendFireAndForget(packet)
     }
+    private val micStreamCoordinator = MicStreamLeaseCoordinator { packet ->
+        stateMachine.sendFireAndForget(packet)
+    }
     private val bleScanner = ApodsBleScanner(
         context = application,
         scope = engineScope,
@@ -150,6 +155,7 @@ class ApodsEngine private constructor(
     @Volatile
     var autoConnectEnabled: Boolean = true
 
+    private val handoffSuppressionLock = Any()
     private var handoffSuppressionJob: Job? = null
     private var pendingCdmCallback: ((Boolean) -> Unit)? = null
     private var pendingCdmLifecycleCleanup: (() -> Unit)? = null
@@ -298,12 +304,42 @@ class ApodsEngine private constructor(
         long = long
     )
 
+    /**
+     * Acquires the exclusive lease on the AirPods `MICROPHONE_STREAM` (`0x58`) channel for [owner]
+     * (`"wav_recorder"` or `"live_translation"`).
+     */
+    suspend fun acquireMicStream(owner: String): MicStreamAcquireResult =
+        micStreamCoordinator.acquire(owner)
+
+    /**
+     * Releases the `MICROPHONE_STREAM` (`0x58`) lease only if [owner] is the active lease holder.
+     */
+    suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean = true): Boolean =
+        micStreamCoordinator.release(owner, sendStopPacket)
+
+    fun currentMicStreamOwner(): String? = micStreamCoordinator.currentOwner()
+
     suspend fun disconnectForHandoff(): ProfileResult = connectMutex.withLock {
         reconciler.setHandoffSuppressed(true)
-        handoffSuppressionJob?.cancel()
-        handoffSuppressionJob = engineScope.launch {
-            delay(HANDOFF_SUPPRESSION_COOLDOWN_MS)
-            reconciler.setHandoffSuppressed(false)
+        synchronized(handoffSuppressionLock) {
+            handoffSuppressionJob?.cancel()
+            lateinit var thisJob: Job
+            thisJob = engineScope.launch(start = CoroutineStart.LAZY) {
+                delay(HANDOFF_SUPPRESSION_COOLDOWN_MS)
+                val shouldClear = synchronized(handoffSuppressionLock) {
+                    if (handoffSuppressionJob === thisJob) {
+                        handoffSuppressionJob = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldClear) {
+                    reconciler.setHandoffSuppressed(false)
+                }
+            }
+            handoffSuppressionJob = thisJob
+            thisJob.start()
         }
         stateMachine.disconnect()
         earController.reset()
@@ -315,8 +351,10 @@ class ApodsEngine private constructor(
     }
 
     suspend fun connectForHandoff(): ProfileResult {
-        handoffSuppressionJob?.cancel()
-        handoffSuppressionJob = null
+        synchronized(handoffSuppressionLock) {
+            handoffSuppressionJob?.cancel()
+            handoffSuppressionJob = null
+        }
         reconciler.setHandoffSuppressed(false)
         return connectInternal(preferredMac = reconciler.snapshot.value.targetMac)
     }
@@ -941,6 +979,58 @@ class RawGestureConfigCoordinator(
         triple = owners.values.any { it.triple },
         long = owners.values.any { it.long }
     )
+}
+
+sealed interface MicStreamAcquireResult {
+    data object Acquired : MicStreamAcquireResult
+    data class HeldByOther(val activeOwner: String) : MicStreamAcquireResult
+    data object TransportFailed : MicStreamAcquireResult
+}
+
+/**
+ * Thread-safe exclusive lease coordinator arbitrating the shared AirPods `MICROPHONE_STREAM`
+ * (`0x58`) channel between independent feature owners (`"wav_recorder"`, `"live_translation"`).
+ */
+class MicStreamLeaseCoordinator(
+    private val sendPacket: suspend (ByteArray) -> Boolean
+) {
+    private val mutex = Mutex()
+
+    @Volatile
+    private var activeOwner: String? = null
+
+    fun currentOwner(): String? = activeOwner
+
+    suspend fun acquire(owner: String): MicStreamAcquireResult = mutex.withLock {
+        require(owner.isNotBlank()) { "Mic stream owner must not be blank" }
+        val existing = activeOwner
+        if (existing != null && existing != owner) {
+            return@withLock MicStreamAcquireResult.HeldByOther(existing)
+        }
+        if (existing == owner) {
+            return@withLock MicStreamAcquireResult.Acquired
+        }
+        val sent = sendPacket(MicrophoneFrameParser.encodeStartStream())
+        if (sent) {
+            activeOwner = owner
+            MicStreamAcquireResult.Acquired
+        } else {
+            MicStreamAcquireResult.TransportFailed
+        }
+    }
+
+    suspend fun release(owner: String, sendStopPacket: Boolean = true): Boolean = mutex.withLock {
+        val existing = activeOwner
+        if (existing != owner) {
+            return@withLock false
+        }
+        activeOwner = null
+        if (sendStopPacket) {
+            sendPacket(MicrophoneFrameParser.encodeStopStream())
+        } else {
+            true
+        }
+    }
 }
 
 internal suspend fun runAudioConnectAttempt(

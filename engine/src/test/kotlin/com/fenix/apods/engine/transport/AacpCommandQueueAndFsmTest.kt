@@ -7,8 +7,12 @@ import com.fenix.apods.protocol.model.ControlCommand
 import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.EarPlacement
 import com.fenix.apods.protocol.model.ListeningMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.flow.take
@@ -673,6 +677,24 @@ class AacpCommandQueueAndFsmTest {
         assertFalse(phasesB.contains(ConnectionPhase.RECONNECTING))
         assertEquals(1, raceBTransports.size)
         assertTrue(raceBTransports[0].closeCount >= 1)
+    }
+
+    @Test
+    fun testSendVerifiedOnCancelledScopeReturnsTransportErrorWithoutHanging() = runTest {
+        val cancelledScope = CoroutineScope(SupervisorJob())
+        cancelledScope.cancel(CancellationException("Scope disposed"))
+        var writeCount = 0
+        val queue = AacpCommandQueue(
+            scope = cancelledScope,
+            writePacket = {
+                writeCount++
+                true
+            }
+        )
+
+        val result = queue.sendVerified(ControlId.LISTENING_MODE, byteArrayOf(0x02))
+        assertTrue(result is CommandResult.TransportError)
+        assertEquals(0, writeCount)
     }
 
     private class FakeAacpTransport(

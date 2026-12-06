@@ -118,7 +118,24 @@ class OfflineMlKitTranslationEngine(
             null
         }
 
-        val tts = OfflineTtsSynthesizer(appContext, ioDispatcher)
+        val tts = OfflineTtsSynthesizer(
+            context = appContext,
+            ioDispatcher = ioDispatcher,
+            onLanguageUnsupported = { locale, langResult ->
+                val langLabel = locale.displayLanguage.ifBlank { locale.toLanguageTag() }
+                val detail = if (langResult == TextToSpeech.LANG_MISSING_DATA) {
+                    "TTS voice data missing for $langLabel — install voice data in System Settings"
+                } else {
+                    "Offline TTS does not support $langLabel"
+                }
+                _statuses.tryEmit(
+                    TranslationEngineStatus(
+                        message = detail,
+                        isError = true
+                    )
+                )
+            }
+        )
         sessionMutex.withLock {
             active = true
             activeConfig = config
@@ -615,13 +632,24 @@ class OfflineMlKitTranslationEngine(
         }
     }
 
-    private class OfflineTtsSynthesizer(
-        private val context: Context,
-        private val ioDispatcher: CoroutineDispatcher
+    internal interface TtsEngineAdapter {
+        fun setLanguage(locale: Locale): Int
+        fun synthesizeToFile(text: String, params: Bundle, file: File, utteranceId: String): Int
+        fun stop()
+        fun shutdown()
+    }
+
+    internal class OfflineTtsSynthesizer(
+        private val context: Context?,
+        private val ioDispatcher: CoroutineDispatcher,
+        private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+        private val onLanguageUnsupported: (Locale, Int) -> Unit = { _, _ -> },
+        private val cacheDirProvider: () -> File = { context!!.cacheDir },
+        private val engineFactory: ((onInitStatus: (Int) -> Unit, listener: UtteranceProgressListener) -> TtsEngineAdapter)? = null
     ) {
         private val lock = Any()
         private val ttsMutex = Mutex()
-        private var tts: TextToSpeech? = null
+        private var tts: TtsEngineAdapter? = null
         private var readyDeferred = CompletableDeferred<Boolean>()
         private val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
@@ -632,30 +660,56 @@ class OfflineMlKitTranslationEngine(
                 } else {
                     CompletableDeferred<Boolean>().also { created ->
                         readyDeferred = created
-                        tts = TextToSpeech(context) { status ->
-                            created.complete(status == TextToSpeech.SUCCESS)
-                        }.apply {
-                            setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                override fun onStart(utteranceId: String?) = Unit
-                                override fun onDone(utteranceId: String?) {
-                                    if (utteranceId != null) {
-                                        pendingUtterances.remove(utteranceId)?.complete(true)
-                                    }
+                        val listener = object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) = Unit
+                            override fun onDone(utteranceId: String?) {
+                                if (utteranceId != null) {
+                                    pendingUtterances.remove(utteranceId)?.complete(true)
+                                }
+                            }
+
+                            @Suppress("OVERRIDE_DEPRECATION")
+                            override fun onError(utteranceId: String?) {
+                                if (utteranceId != null) {
+                                    pendingUtterances.remove(utteranceId)?.complete(false)
+                                }
+                            }
+
+                            override fun onError(utteranceId: String?, errorCode: Int) {
+                                if (utteranceId != null) {
+                                    pendingUtterances.remove(utteranceId)?.complete(false)
+                                }
+                            }
+                        }
+                        tts = if (engineFactory != null) {
+                            engineFactory.invoke({ status ->
+                                created.complete(status == TextToSpeech.SUCCESS)
+                            }, listener)
+                        } else {
+                            val androidTts = TextToSpeech(context!!) { status ->
+                                created.complete(status == TextToSpeech.SUCCESS)
+                            }.apply {
+                                setOnUtteranceProgressListener(listener)
+                            }
+                            object : TtsEngineAdapter {
+                                override fun setLanguage(locale: Locale): Int =
+                                    androidTts.setLanguage(locale)
+
+                                override fun synthesizeToFile(
+                                    text: String,
+                                    params: Bundle,
+                                    file: File,
+                                    utteranceId: String
+                                ): Int = androidTts.synthesizeToFile(text, params, file, utteranceId)
+
+                                override fun stop() {
+                                    androidTts.stop()
                                 }
 
-                                @Suppress("OVERRIDE_DEPRECATION")
-                                override fun onError(utteranceId: String?) {
-                                    if (utteranceId != null) {
-                                        pendingUtterances.remove(utteranceId)?.complete(false)
-                                    }
+                                override fun shutdown() {
+                                    androidTts.shutdown()
                                 }
-
-                                override fun onError(utteranceId: String?, errorCode: Int) {
-                                    if (utteranceId != null) {
-                                        pendingUtterances.remove(utteranceId)?.complete(false)
-                                    }
-                                }
-                            })
+                            }
                         }
                     }
                 }
@@ -666,14 +720,22 @@ class OfflineMlKitTranslationEngine(
         suspend fun synthesizeToPcm(text: String, locale: Locale): Pair<ByteArray, Int>? = ttsMutex.withLock {
             if (!ensureInitialized()) return@withLock null
             val engine = synchronized(lock) { tts } ?: return@withLock null
-            val outFile = File(context.cacheDir, "apods_tts_${UUID.randomUUID()}.wav")
+
+            val langResult = withContext(mainDispatcher) {
+                runCatching { engine.setLanguage(locale) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            }
+            if (!isTtsLanguageSupported(langResult)) {
+                onLanguageUnsupported(locale, langResult)
+                return@withLock null
+            }
+
+            val outFile = File(cacheDirProvider(), "apods_tts_${UUID.randomUUID()}.wav")
             val utteranceId = UUID.randomUUID().toString()
             val completion = CompletableDeferred<Boolean>()
             pendingUtterances[utteranceId] = completion
 
             return@withLock try {
-                withContext(Dispatchers.Main.immediate) {
-                    runCatching { engine.language = locale }
+                withContext(mainDispatcher) {
                     val res = engine.synthesizeToFile(text, Bundle(), outFile, utteranceId)
                     if (res != TextToSpeech.SUCCESS) {
                         pendingUtterances.remove(utteranceId)?.complete(false)
@@ -694,7 +756,7 @@ class OfflineMlKitTranslationEngine(
         }
 
         fun shutdown() {
-            val engine: TextToSpeech?
+            val engine: TtsEngineAdapter?
             synchronized(lock) {
                 engine = tts
                 tts = null
@@ -715,6 +777,10 @@ class OfflineMlKitTranslationEngine(
 
         fun resolveMlKitLanguage(code: String): String? =
             TranslateLanguage.fromLanguageTag(code.trim().lowercase(Locale.US))
+
+        internal fun isTtsLanguageSupported(langResult: Int): Boolean =
+            langResult != TextToSpeech.LANG_MISSING_DATA &&
+                langResult != TextToSpeech.LANG_NOT_SUPPORTED
 
         fun toLocale(code: String): Locale = when (code.trim().lowercase(Locale.US)) {
             "es" -> Locale.forLanguageTag("es-ES")

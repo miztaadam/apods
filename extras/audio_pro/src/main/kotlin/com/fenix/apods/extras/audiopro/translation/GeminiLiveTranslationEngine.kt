@@ -349,14 +349,7 @@ class GeminiLiveTranslationEngine(
         }
 
         private fun appendSegment(builder: StringBuilder, incoming: String) {
-            val trimmed = incoming
-            if (builder.isEmpty()) {
-                builder.append(trimmed.trimStart())
-            } else if (!builder.last().isWhitespace() && trimmed.firstOrNull()?.isWhitespace() == false) {
-                builder.append(' ').append(trimmed)
-            } else {
-                builder.append(trimmed)
-            }
+            appendTranscriptDelta(builder, incoming)
         }
 
         private fun nextTurnId(): String = "${channel.name}_${turnIdSeq.getAndIncrement()}"
@@ -553,6 +546,14 @@ class GeminiLiveTranslationEngine(
             val match = RATE_REGEX.find(mimeType) ?: return OUTPUT_PCM_RATE_HZ
             return match.groupValues.getOrNull(1)?.toIntOrNull()?.takeIf { it in 8_000..96_000 }
                 ?: OUTPUT_PCM_RATE_HZ
+        }
+
+        internal fun appendTranscriptDelta(builder: StringBuilder, incoming: String) {
+            if (builder.isEmpty()) {
+                builder.append(incoming.trimStart())
+            } else {
+                builder.append(incoming)
+            }
         }
 
         private fun languageDisplayName(code: String): String =

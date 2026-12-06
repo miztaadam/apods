@@ -414,7 +414,11 @@ fun LiveTranslationScreen(
             title = { Text("Phone microphone unavailable") },
             text = {
                 Text(
-                    "Live Translation is running with your AirPods 64 kHz mic. Grant Microphone permission in App Info anytime to use the phone microphone for nearby speakers."
+                    if (uiState.isActive) {
+                        "Live Translation is running with your AirPods 64 kHz mic. Grant Microphone permission in App Info anytime to use the phone microphone for nearby speakers."
+                    } else {
+                        "Phone mic permission is denied. Connect your AirPods Pro 3 to use AirPods-only mode, or grant Microphone permission in Settings for two-way nearby speech."
+                    }
                 )
             },
             confirmButton = {

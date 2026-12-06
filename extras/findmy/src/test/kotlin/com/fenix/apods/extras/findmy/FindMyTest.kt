@@ -310,18 +310,28 @@ class FindMyTest {
                 timestampEpochMs = 1_700_000_001_000L
             )
 
-            // Non-READY -> DISCONNECTED transitions MUST NOT record a drop pin.
+            // Non-READY -> DISCONNECTED transitions (without ever reaching READY) MUST NOT record a drop pin.
             assertNull(store.onConnectionPhaseChanged(ConnectionPhase.BLE_NEARBY, "AirPods Pro 3"))
             assertNull(store.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED, "AirPods Pro 3"))
             assertEquals(0, locationProvider.fetchCalls)
             assertNull(store.lastDropLocation.value)
             assertNull(persistence.stored)
 
-            // READY -> RECONNECTING -> DISCONNECTED is not strict READY -> DISCONNECTED.
+            // READY -> RECONNECTING -> DISCONNECTED captures a drop pin on real walk-away disconnects.
             assertNull(store.onConnectionPhaseChanged(ConnectionPhase.READY, "AirPods Pro 3"))
             assertNull(store.onConnectionPhaseChanged(ConnectionPhase.RECONNECTING, "AirPods Pro 3"))
+            val walkAwayDrop = store.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED, "AirPods Pro 3")
+            assertNotNull(walkAwayDrop)
+            assertEquals(1, locationProvider.fetchCalls)
+
+            // READY -> RECONNECTING -> BLE_NEARBY -> DISCONNECTED captures once on BLE_NEARBY and not again on DISCONNECTED.
+            assertNull(store.onConnectionPhaseChanged(ConnectionPhase.READY, "AirPods Pro 3"))
+            assertNull(store.onConnectionPhaseChanged(ConnectionPhase.RECONNECTING, "AirPods Pro 3"))
+            val nearbyDrop = store.onConnectionPhaseChanged(ConnectionPhase.BLE_NEARBY, "AirPods Pro 3")
+            assertNotNull(nearbyDrop)
+            assertEquals(2, locationProvider.fetchCalls)
             assertNull(store.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED, "AirPods Pro 3"))
-            assertEquals(0, locationProvider.fetchCalls)
+            assertEquals(2, locationProvider.fetchCalls)
 
             // Strict READY -> DISCONNECTED transition records & persists DropLocation.
             assertNull(store.onConnectionPhaseChanged(ConnectionPhase.READY, "Alex's AirPods Pro 3"))
@@ -688,6 +698,62 @@ class FindMyTest {
             runCurrent()
             assertEquals(1, sink.writtenChunks.size)
             assertFalse(player.isPlaying.value)
+        }
+
+    @Test
+    fun testBlockedInEarPromptUpdatesAndClearsWhenPlacementsOrConnectionChange() =
+        runTest(StandardTestDispatcher()) {
+            val engine = FakeFindMyEngineBridge(
+                ApodsSnapshot(
+                    targetName = "AirPods Pro 3",
+                    connectionPhase = ConnectionPhase.READY,
+                    leftPlacement = EarPlacement.IN_EAR,
+                    rightPlacement = EarPlacement.OUT_OF_EAR
+                )
+            )
+            val coordinator = FindMyCoordinator(
+                engineBridge = engine,
+                locationStore = LastLocationStore(
+                    FakeLocationProviderBridge(permissionGranted = false),
+                    InMemoryDropLocationPersistence()
+                ),
+                pingPlayer = BudPingPlayer(FakeStereoAudioSink(), backgroundScope),
+                proximityEstimator = RssiProximityEstimator(),
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            val blocked = coordinator.playPing(PingTarget.BOTH)
+            assertEquals(PingResult.BlockedInEar(PingTarget.LEFT), blocked)
+            assertEquals(PingTarget.LEFT, coordinator.uiState.value.blockedInEarPrompt)
+            assertEquals(PingTarget.BOTH, coordinator.uiState.value.pendingRequestedPingTarget)
+
+            // Putting the second bud in ear while dialog is visible updates prompt to BOTH.
+            engine.updateSnapshot { it.copy(rightPlacement = EarPlacement.IN_EAR) }
+            runCurrent()
+            assertEquals(PingTarget.BOTH, coordinator.uiState.value.blockedInEarPrompt)
+            assertEquals(PingTarget.BOTH, coordinator.uiState.value.pendingRequestedPingTarget)
+
+            // Removing both buds clears the prompt cleanly.
+            engine.updateSnapshot {
+                it.copy(
+                    leftPlacement = EarPlacement.OUT_OF_EAR,
+                    rightPlacement = EarPlacement.OUT_OF_EAR
+                )
+            }
+            runCurrent()
+            assertNull(coordinator.uiState.value.blockedInEarPrompt)
+            assertNull(coordinator.uiState.value.pendingRequestedPingTarget)
+
+            // Disconnecting AirPods while dialog is open also clears the prompt cleanly.
+            engine.updateSnapshot { it.copy(leftPlacement = EarPlacement.IN_EAR) }
+            runCurrent()
+            coordinator.playPing(PingTarget.LEFT)
+            assertEquals(PingTarget.LEFT, coordinator.uiState.value.blockedInEarPrompt)
+            engine.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            assertNull(coordinator.uiState.value.blockedInEarPrompt)
+            assertNull(coordinator.uiState.value.pendingRequestedPingTarget)
         }
 
     private class FakeStereoTrackHandle : StereoTrackHandle {

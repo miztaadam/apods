@@ -52,14 +52,9 @@ object ApodsNotificationManager : ApodsNotificationBridge {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
 
         if (snapshot.connectionPhase == ConnectionPhase.READY) {
-            val modes = buildList {
-                add(ListeningMode.ANC)
-                add(ListeningMode.TRANSPARENCY)
-                add(ListeningMode.ADAPTIVE)
-                if (snapshot.allowOffMode) add(ListeningMode.OFF)
-            }
+            val modes = notificationActionModes(snapshot.listeningMode, snapshot.allowOffMode)
             for (mode in modes) {
-                val activeTag = if (snapshot.listeningMode == mode) "✓ " else ""
+                val activeTag = if (!snapshot.allowOffMode && snapshot.listeningMode == mode) "✓ " else ""
                 val actionIntent = PendingIntent.getBroadcast(
                     context,
                     REQ_MODE_BASE + mode.wireByte.toInt(),
@@ -149,6 +144,24 @@ object ApodsNotificationManager : ApodsNotificationBridge {
         ConnectionPhase.HANDSHAKING -> "Connecting…"
         ConnectionPhase.RECONNECTING -> "Reconnecting…"
         ConnectionPhase.DISCONNECTED -> "Standby"
+    }
+
+    internal fun notificationActionModes(
+        listeningMode: ListeningMode,
+        allowOffMode: Boolean
+    ): List<ListeningMode> = if (allowOffMode) {
+        listOf(
+            ListeningMode.ANC,
+            ListeningMode.TRANSPARENCY,
+            ListeningMode.ADAPTIVE,
+            ListeningMode.OFF
+        ).filter { it != listeningMode }.take(3)
+    } else {
+        listOf(
+            ListeningMode.ANC,
+            ListeningMode.TRANSPARENCY,
+            ListeningMode.ADAPTIVE
+        )
     }
 
     private const val REQ_OPEN_APP = 5100
