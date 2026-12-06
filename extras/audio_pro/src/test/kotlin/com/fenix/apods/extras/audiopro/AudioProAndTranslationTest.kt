@@ -319,33 +319,6 @@ class AudioProAndTranslationTest {
     }
 
     @Test
-    fun testWavHeaderWritesExactRiffSizesFor64kMono16Bit() {
-        val dataBytes = 256_000
-        val header = WavRecorder.buildWavHeader(
-            dataBytes = dataBytes,
-            sampleRate = 64_000,
-            channels = 1,
-            bitsPerSample = 16
-        )
-        assertEquals(44, header.size)
-
-        val buf = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
-        assertEquals("RIFF", String(header, 0, 4, Charsets.US_ASCII))
-        assertEquals(36 + dataBytes, buf.getInt(4))
-        assertEquals("WAVE", String(header, 8, 4, Charsets.US_ASCII))
-        assertEquals("fmt ", String(header, 12, 4, Charsets.US_ASCII))
-        assertEquals(16, buf.getInt(16))
-        assertEquals(1.toShort(), buf.getShort(20))
-        assertEquals(1.toShort(), buf.getShort(22))
-        assertEquals(64_000, buf.getInt(24))
-        assertEquals(128_000, buf.getInt(28))
-        assertEquals(2.toShort(), buf.getShort(32))
-        assertEquals(16.toShort(), buf.getShort(34))
-        assertEquals("data", String(header, 36, 4, Charsets.US_ASCII))
-        assertEquals(dataBytes, buf.getInt(40))
-    }
-
-    @Test
     fun testBackgroundStemTriggerUsesPureL2capMicWithoutPhoneMic() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val transport = FakeTranslationTransport()
@@ -790,105 +763,11 @@ class AudioProAndTranslationTest {
     @Test
     fun testExtractPcmFromSynthesizedWavSkipsHeaderAndReadsSampleRate() {
         val pcm = byteArrayOf(0x10, 0x20, 0x30, 0x40, 0x50, 0x60)
-        val header = WavRecorder.buildWavHeader(
-            dataBytes = pcm.size,
-            sampleRate = 22_050,
-            channels = 1,
-            bitsPerSample = 16
-        )
+        val header = testWavHeader(dataBytes = pcm.size, sampleRate = 22_050)
         val extracted = OfflineMlKitTranslationEngine.extractPcmFromWavBytes(header + pcm)
         assertNotNull(extracted)
         assertEquals(22_050, extracted!!.second)
         assertArrayEquals(pcm, extracted.first)
-    }
-
-    @Test
-    fun testWavRecorderWritesRiffHeaderAndIsolatesDecoderErrors() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        val transport = FakeTranslationTransport()
-        val writtenBytes = mutableListOf<Byte>()
-        val savedList = mutableListOf<SavedRecording>()
-        var headerDataSizePatched: Int? = null
-        var decoderThrow: Throwable? = null
-
-        val fakeStorage = object : RecordingStorage {
-            override fun openSession(fileName: String, createdAtEpochMs: Long): RecordingSessionWriter {
-                writtenBytes.clear()
-                return object : RecordingSessionWriter {
-                    var pcmCount = 0
-                    override fun appendPcm(pcmBytes: ByteArray) {
-                        pcmCount += pcmBytes.size
-                        writtenBytes.addAll(pcmBytes.toList())
-                    }
-
-                    override fun finish(): SavedRecording? {
-                        headerDataSizePatched = pcmCount
-                        if (pcmCount <= 0) return null
-                        val rec = SavedRecording(
-                            id = fileName,
-                            fileName = fileName,
-                            filePath = "/tmp/$fileName",
-                            sizeBytes = (WavRecorder.WAV_HEADER_SIZE + pcmCount).toLong(),
-                            durationMs = WavRecorder.computeDurationMs(pcmCount.toLong()),
-                            createdAtEpochMs = createdAtEpochMs
-                        )
-                        savedList.add(0, rec)
-                        return rec
-                    }
-
-                    override fun abort() = Unit
-                }
-            }
-
-            override fun listRecordings(): List<SavedRecording> = savedList.toList()
-            override fun deleteRecording(recording: SavedRecording): Boolean = savedList.remove(recording)
-        }
-
-        val fakePlayer = object : WavAudioPlayer {
-            override suspend fun playWavFile(filePath: String) = Unit
-            override fun stop() = Unit
-        }
-
-        val recorder = WavRecorder(
-            transport = object : RecorderTransport {
-                override val snapshot = transport.snapshot
-                override val events = transport.events
-                override suspend fun sendPacket(raw: ByteArray): Boolean = transport.sendPacket(raw)
-            },
-            storage = fakeStorage,
-            player = fakePlayer,
-            decoderFactory = {
-                object : EldFrameDecoder {
-                    override fun decodeToPcm64k(aacEldBytes: ByteArray): ByteArray {
-                        decoderThrow?.let { throw it }
-                        return ByteArray(64) { 0x33 }
-                    }
-
-                    override fun close() = Unit
-                }
-            },
-            scope = backgroundScope,
-            ioDispatcher = dispatcher
-        )
-        runCurrent()
-
-        assertTrue(recorder.startRecording())
-        runCurrent()
-        assertTrue(transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStartStream()) })
-
-        transport.emitEvent(AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(1u, byteArrayOf(1, 2)))))
-        runCurrent()
-        assertEquals(64, writtenBytes.size)
-
-        decoderThrow = IllegalStateException("MediaCodec reset")
-        transport.emitEvent(AacpEvent.MicrophoneFrames(listOf(MicAccessUnit(2u, byteArrayOf(3, 4)))))
-        runCurrent()
-
-        assertFalse(recorder.uiState.value.isRecording)
-        assertEquals(64, headerDataSizePatched)
-        assertEquals(1, recorder.uiState.value.recordings.size)
-        assertNotNull(recorder.uiState.value.statusMessage)
-        assertTrue(transport.sentPackets.any { it.contentEquals(MicrophoneFrameParser.encodeStopStream()) })
     }
 
     @Test
@@ -1103,124 +982,6 @@ class AudioProAndTranslationTest {
     }
 
     @Test
-    fun testMicStreamLeaseMutualExclusionBetweenWavRecorderAndLiveTranslation() = runTest {
-        val dispatcher = StandardTestDispatcher(testScheduler)
-        lateinit var transport: FakeTranslationTransport
-        val micStreamCoordinator = MicStreamLeaseCoordinator { packet ->
-            transport.sendPacket(packet)
-        }
-        transport = FakeTranslationTransport(micStreamCoordinator = micStreamCoordinator)
-        val audioRouter = FakeTranslationAudioRouter()
-        val geminiEngine = FakeTranslationEngine()
-        val offlineEngine = FakeTranslationEngine()
-
-        val fakeStorage = object : RecordingStorage {
-            override fun openSession(fileName: String, createdAtEpochMs: Long): RecordingSessionWriter =
-                object : RecordingSessionWriter {
-                    override fun appendPcm(pcmBytes: ByteArray) = Unit
-                    override fun finish(): SavedRecording? = null
-                    override fun abort() = Unit
-                }
-
-            override fun listRecordings(): List<SavedRecording> = emptyList()
-            override fun deleteRecording(recording: SavedRecording): Boolean = true
-        }
-        val recorder = WavRecorder(
-            transport = object : RecorderTransport {
-                override val snapshot = transport.snapshot
-                override val events = transport.events
-                override suspend fun sendPacket(raw: ByteArray): Boolean = transport.sendPacket(raw)
-                override suspend fun acquireMicStream(owner: String) = transport.acquireMicStream(owner)
-                override suspend fun releaseMicStream(owner: String, sendStopPacket: Boolean) =
-                    transport.releaseMicStream(owner, sendStopPacket)
-                override fun currentMicStreamOwner(): String? = transport.currentMicStreamOwner()
-            },
-            storage = fakeStorage,
-            player = object : WavAudioPlayer {
-                override suspend fun playWavFile(filePath: String) = Unit
-                override fun stop() = Unit
-            },
-            decoderFactory = { FakeEldFrameDecoder() },
-            scope = backgroundScope,
-            ioDispatcher = dispatcher
-        )
-        val coordinator = LiveTranslationCoordinator(
-            transport = transport,
-            audioRouter = audioRouter,
-            geminiKeyProvider = GeminiKeyProvider { null },
-            foregroundStateProvider = ForegroundStateProvider { false },
-            geminiEngine = geminiEngine,
-            offlineEngine = offlineEngine,
-            eldDecoderFactory = { FakeEldFrameDecoder() },
-            scope = backgroundScope,
-            ioDispatcher = dispatcher
-        )
-        runCurrent()
-
-        val startPacket = MicrophoneFrameParser.encodeStartStream()
-        val stopPacket = MicrophoneFrameParser.encodeStopStream()
-
-        // 1. WavRecorder acquires 0x58 lease first.
-        assertTrue(recorder.startRecording())
-        runCurrent()
-        assertEquals(WavRecorder.MIC_STREAM_OWNER, micStreamCoordinator.currentOwner())
-        assertEquals(1, transport.sentPackets.count { it.contentEquals(startPacket) })
-        assertEquals(0, transport.sentPackets.count { it.contentEquals(stopPacket) })
-
-        // 2. Live Translation (background L2CAP mode) is denied cleanly without sending start or stop.
-        assertFalse(coordinator.startTranslation(isForeground = false))
-        runCurrent()
-        assertFalse(coordinator.uiState.value.isActive)
-        assertTrue(
-            coordinator.uiState.value.statusMessage.orEmpty().contains("Hi-Res Recorder", ignoreCase = true)
-        )
-        assertEquals(1, transport.sentPackets.count { it.contentEquals(startPacket) })
-        assertEquals(0, transport.sentPackets.count { it.contentEquals(stopPacket) })
-
-        // 3. Non-owner release MUST NOT clear active owner or send encodeStopStream().
-        assertFalse(micStreamCoordinator.release(LiveTranslationCoordinator.LIVE_TRANSLATION_MIC_OWNER, sendStopPacket = true))
-        assertEquals(WavRecorder.MIC_STREAM_OWNER, micStreamCoordinator.currentOwner())
-        assertEquals(0, transport.sentPackets.count { it.contentEquals(stopPacket) })
-
-        // 4. Stopping WavRecorder releases lease and sends encodeStopStream() once.
-        recorder.stopRecording()
-        runCurrent()
-        assertNull(micStreamCoordinator.currentOwner())
-        assertEquals(1, transport.sentPackets.count { it.contentEquals(stopPacket) })
-
-        // 5. Now Live Translation acquires 0x58 lease; WavRecorder is denied cleanly without touching stream.
-        assertTrue(coordinator.startTranslation(isForeground = false))
-        runCurrent()
-        assertEquals(LiveTranslationCoordinator.LIVE_TRANSLATION_MIC_OWNER, micStreamCoordinator.currentOwner())
-        assertEquals(2, transport.sentPackets.count { it.contentEquals(startPacket) })
-
-        assertFalse(recorder.startRecording())
-        runCurrent()
-        assertFalse(recorder.uiState.value.isRecording)
-        assertTrue(
-            recorder.uiState.value.statusMessage.orEmpty().contains("Live Translation", ignoreCase = true)
-        )
-        assertEquals(2, transport.sentPackets.count { it.contentEquals(startPacket) })
-        assertEquals(1, transport.sentPackets.count { it.contentEquals(stopPacket) })
-
-        // Non-owner release by wav_recorder does NOT stop Live Translation's stream.
-        assertFalse(micStreamCoordinator.release(WavRecorder.MIC_STREAM_OWNER, sendStopPacket = true))
-        assertEquals(LiveTranslationCoordinator.LIVE_TRANSLATION_MIC_OWNER, micStreamCoordinator.currentOwner())
-        assertEquals(1, transport.sentPackets.count { it.contentEquals(stopPacket) })
-
-        // Stopping Live Translation releases lease cleanly and lets WavRecorder record again.
-        coordinator.stopTranslation()
-        runCurrent()
-        assertNull(micStreamCoordinator.currentOwner())
-        assertEquals(2, transport.sentPackets.count { it.contentEquals(stopPacket) })
-        assertTrue(recorder.startRecording())
-        runCurrent()
-        assertTrue(recorder.uiState.value.isRecording)
-        recorder.stopRecording()
-        runCurrent()
-    }
-
-    @Test
     fun testGeminiTranscriptDeltaPreservesBpeSubwordsAndCjkAndOfflineTtsRejectsUnsupportedLocale() = runTest {
         // 1. BPE subwords and CJK tokens append directly without synthetic space injection.
         val bpeBuilder = StringBuilder()
@@ -1382,14 +1143,8 @@ class AudioProAndTranslationTest {
     }
 
     @Test
-    fun testWavRecorderPlaybackTokenAndHeaderOverflowClampAndOfflineWavOverflowSafety() = runTest {
-        // 1. WAV header clamps dataBytes to MAX_WAV_DATA_BYTES so chunkSize never overflows negative.
-        val maxHeader = WavRecorder.buildWavHeader(dataBytes = Int.MAX_VALUE)
-        val headerBuf = ByteBuffer.wrap(maxHeader).order(ByteOrder.LITTLE_ENDIAN)
-        assertEquals(Int.MAX_VALUE, headerBuf.getInt(4))
-        assertEquals(WavRecorder.MAX_WAV_DATA_BYTES, headerBuf.getInt(40))
-
-        // 2. extractPcmFromWavBytes rejects overflow chunkSize safely without throwing.
+    fun testOfflineWavOverflowSafetyAndTtsShutdownUnblocksInit() = runTest {
+        // 1. extractPcmFromWavBytes rejects overflow chunkSize safely without throwing.
         val malformedWav = ByteArray(20)
         "RIFF".toByteArray(Charsets.US_ASCII).copyInto(malformedWav, 0)
         "WAVE".toByteArray(Charsets.US_ASCII).copyInto(malformedWav, 8)
@@ -1397,7 +1152,7 @@ class AudioProAndTranslationTest {
         ByteBuffer.wrap(malformedWav, 16, 4).order(ByteOrder.LITTLE_ENDIAN).putInt(Int.MAX_VALUE)
         assertNull(OfflineMlKitTranslationEngine.extractPcmFromWavBytes(malformedWav))
 
-        // 3. OfflineTtsSynthesizer.shutdown() immediately unblocks pending ensureInitialized().
+        // 2. OfflineTtsSynthesizer.shutdown() immediately unblocks pending ensureInitialized().
         val dispatcher = StandardTestDispatcher(testScheduler)
         val synth = OfflineMlKitTranslationEngine.OfflineTtsSynthesizer(
             context = null,
@@ -1423,70 +1178,25 @@ class AudioProAndTranslationTest {
         runCurrent()
         initJob.join()
         assertEquals(false, initResult)
+    }
 
-        // 4. WavRecorder playbackToken prevents an earlier stopped playback's finally from clearing a restarted playback.
-        val transport = FakeTranslationTransport()
-        val rec = SavedRecording(
-            id = "rec-1",
-            fileName = "apods_64khz_test.wav",
-            filePath = "/tmp/apods_64khz_test.wav",
-            sizeBytes = 1024L,
-            durationMs = 500L,
-            createdAtEpochMs = 1_700_000_000_000L
-        )
-        val firstPlayGate = CompletableDeferred<Unit>()
-        val secondPlayGate = CompletableDeferred<Unit>()
-        var playAttempt = 0
-        val player = object : WavAudioPlayer {
-            override suspend fun playWavFile(filePath: String) {
-                playAttempt++
-                if (playAttempt == 1) {
-                    firstPlayGate.await()
-                } else {
-                    secondPlayGate.await()
-                }
-            }
-
-            override fun stop() = Unit
-        }
-        val recorder = WavRecorder(
-            transport = object : RecorderTransport {
-                override val snapshot = transport.snapshot
-                override val events = transport.events
-                override suspend fun sendPacket(raw: ByteArray): Boolean = transport.sendPacket(raw)
-            },
-            storage = object : RecordingStorage {
-                override fun openSession(fileName: String, createdAtEpochMs: Long): RecordingSessionWriter =
-                    object : RecordingSessionWriter {
-                        override fun appendPcm(pcmBytes: ByteArray) = Unit
-                        override fun finish(): SavedRecording? = null
-                        override fun abort() = Unit
-                    }
-
-                override fun listRecordings(): List<SavedRecording> = listOf(rec)
-                override fun deleteRecording(recording: SavedRecording): Boolean = true
-            },
-            player = player,
-            decoderFactory = { FakeEldFrameDecoder() },
-            scope = backgroundScope,
-            ioDispatcher = dispatcher
-        )
-        runCurrent()
-
-        recorder.togglePlayback(rec) // start #1
-        runCurrent()
-        assertEquals(rec.id, recorder.uiState.value.playingFileId)
-
-        recorder.togglePlayback(rec) // stop #1
-        recorder.togglePlayback(rec) // start #2 on same recording ID
-        runCurrent()
-        firstPlayGate.complete(Unit)
-        runCurrent()
-        assertEquals(rec.id, recorder.uiState.value.playingFileId)
-
-        secondPlayGate.complete(Unit)
-        runCurrent()
-        assertNull(recorder.uiState.value.playingFileId)
+    /** Minimal 44-byte RIFF/WAVE header for mono 16-bit PCM. */
+    private fun testWavHeader(dataBytes: Int, sampleRate: Int): ByteArray {
+        val buf = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray(Charsets.US_ASCII))
+        buf.putInt(36 + dataBytes)
+        buf.put("WAVE".toByteArray(Charsets.US_ASCII))
+        buf.put("fmt ".toByteArray(Charsets.US_ASCII))
+        buf.putInt(16)
+        buf.putShort(1)
+        buf.putShort(1)
+        buf.putInt(sampleRate)
+        buf.putInt(sampleRate * 2)
+        buf.putShort(2)
+        buf.putShort(16)
+        buf.put("data".toByteArray(Charsets.US_ASCII))
+        buf.putInt(dataBytes)
+        return buf.array()
     }
 
     private fun shortsToLeBytes(samples: ShortArray): ByteArray {

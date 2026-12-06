@@ -1649,11 +1649,7 @@ class LiveTranslationCoordinator(
     }
 
     private fun formatMicBusyMessage(activeOwner: String): String {
-        val ownerLabel = when (activeOwner) {
-            "wav_recorder" -> "Hi-Res Recorder"
-            else -> activeOwner
-        }
-        return "Stop $ownerLabel before starting Live Translation"
+        return "Stop $activeOwner before starting Live Translation"
     }
 
     private data class StartPlan(

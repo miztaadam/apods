@@ -14,7 +14,6 @@ import kotlinx.coroutines.flow.update
 enum class ExtraSlotId {
     HEART_RATE,
     LIVE_TRANSLATION,
-    HI_RES_RECORDER,
     GESTURES_POSTURE,
     CAMERA_REMOTE,
     PEER_HANDOFF_STATUS,

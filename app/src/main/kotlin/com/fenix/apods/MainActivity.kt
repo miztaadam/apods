@@ -494,7 +494,6 @@ private fun ApodsRoot(
                 composable(TopTab.AUDIO.route) {
                     AudioScreen(
                         uiState = uiState,
-                        inlineSlots = inlineSlots,
                         contentPadding = listContentPadding,
                         onCustomEqEnabledChanged = viewModel::setCustomEqEnabled,
                         onApplyCustomEqPreset = viewModel::applyCustomEqPreset,

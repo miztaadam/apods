@@ -15,9 +15,7 @@ import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.ReconcilerEffect
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.extras.audiopro.GeminiApiKeyCard
-import com.fenix.apods.extras.audiopro.HiResRecorderCard
 import com.fenix.apods.extras.audiopro.LiveTranslationScreen
-import com.fenix.apods.extras.audiopro.WavRecorder
 import com.fenix.apods.extras.audiopro.translation.LiveTranslationCoordinator
 import com.fenix.apods.extras.findmy.FindMyCoordinator
 import com.fenix.apods.extras.findmy.FindMyScreen
@@ -174,11 +172,6 @@ class ApodsApplication : Application() {
     }
 
     private fun registerAudioProTools(engine: ApodsEngine) {
-        val wavRecorder = WavRecorder(
-            context = this,
-            engine = engine,
-            scope = appScope
-        )
         val coordinator = LiveTranslationCoordinator.createAndroid(
             context = this,
             engine = engine,
@@ -187,14 +180,6 @@ class ApodsApplication : Application() {
         )
         liveTranslationCoordinator = coordinator
 
-        ExtraToolRegistry.registerInline(
-            ExtraInlineSlot(
-                id = ExtraSlotId.HI_RES_RECORDER,
-                content = {
-                    HiResRecorderCard(recorder = wavRecorder)
-                }
-            )
-        )
         ExtraToolRegistry.registerTool(
             ExtraToolDestination(
                 id = ExtraSlotId.LIVE_TRANSLATION,

@@ -66,8 +66,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
-import com.fenix.apods.ui.ExtraInlineSlot
-import com.fenix.apods.ui.ExtraSlotId
 import com.fenix.apods.ui.components.ApodsCard
 import com.fenix.apods.ui.components.ApodsScreenHeader
 import com.fenix.apods.ui.components.ApodsSectionLabel
@@ -103,7 +101,6 @@ private data class SpatializerStatus(
 @Composable
 fun AudioScreen(
     uiState: ApodsUiState,
-    inlineSlots: Map<ExtraSlotId, ExtraInlineSlot>,
     contentPadding: PaddingValues,
     onCustomEqEnabledChanged: (Boolean) -> Unit,
     onApplyCustomEqPreset: (CustomEqPreset) -> Unit,
@@ -398,7 +395,7 @@ fun AudioScreen(
         }
 
         item(key = "spatializer_label", contentType = "section_label") {
-            ApodsSectionLabel(text = "Spatial & Capture")
+            ApodsSectionLabel(text = "Spatial Audio")
         }
 
         item(key = "spatializer", contentType = "spatializer") {
@@ -484,13 +481,6 @@ fun AudioScreen(
                         Text("Open Bluetooth Audio Settings")
                     }
                 }
-            }
-        }
-
-        val recorderSlot = inlineSlots[ExtraSlotId.HI_RES_RECORDER]
-        if (recorderSlot != null) {
-            item(key = "hi_res_recorder_slot", contentType = "extra_slot") {
-                recorderSlot.content()
             }
         }
     }
