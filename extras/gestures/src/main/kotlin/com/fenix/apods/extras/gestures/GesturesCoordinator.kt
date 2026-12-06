@@ -1,0 +1,558 @@
+package com.fenix.apods.extras.gestures
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import com.fenix.apods.engine.ApodsEngine
+import com.fenix.apods.engine.store.ApodsSnapshot
+import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.aacp.AacpPacketCodec
+import com.fenix.apods.protocol.model.StemPressType
+import com.fenix.apods.protocol.rtbuddy.RtBuddyCodec
+import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
+import com.fenix.apods.protocol.rtbuddy.proto.SensorServiceType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** Transport abstraction decoupling [GesturesCoordinator] tests from Android [ApodsEngine]. */
+interface GesturesTransport {
+    val snapshot: StateFlow<ApodsSnapshot>
+    val events: SharedFlow<AacpEvent>
+    suspend fun sendPacket(raw: ByteArray): Boolean
+}
+
+class EngineGesturesTransport(
+    private val engine: ApodsEngine
+) : GesturesTransport {
+    override val snapshot: StateFlow<ApodsSnapshot> = engine.snapshot
+    override val events: SharedFlow<AacpEvent> = engine.events
+    override suspend fun sendPacket(raw: ByteArray): Boolean = engine.sendFireAndForget(raw)
+}
+
+/** Notification alert hook invoked when [PostureMonitor] detects sustained neck slouching. */
+interface PostureAlertBridge {
+    fun notifySlouch(state: PostureState)
+}
+
+/** Android notification alert implementation guarded by `POST_NOTIFICATIONS` permission checks. */
+class AndroidPostureAlertBridge(context: Context) : PostureAlertBridge {
+    private val appContext = context.applicationContext
+
+    override fun notifySlouch(state: PostureState) {
+        if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val manager = appContext.getSystemService(NotificationManager::class.java) ?: return
+        ensureChannel(manager)
+
+        val launchIntent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)?.apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_OPEN_ROUTE, ROUTE_GESTURES_POSTURE)
+        }
+        val contentPendingIntent = if (launchIntent != null) {
+            PendingIntent.getActivity(
+                appContext,
+                REQ_POSTURE_OPEN,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            null
+        }
+
+        val durationSeconds = (state.slouchElapsedMs / 1_000L).coerceAtLeast(1L)
+        val notification = Notification.Builder(appContext, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_gestures_posture_alert)
+            .setContentTitle("Neck Posture Check")
+            .setContentText("Head tilted away from upright baseline for ${durationSeconds}s. Straighten up or recalibrate.")
+            .setAutoCancel(true)
+            .apply {
+                if (contentPendingIntent != null) {
+                    setContentIntent(contentPendingIntent)
+                }
+            }
+            .build()
+
+        try {
+            manager.notify(NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            // Notification permission revoked dynamically.
+        }
+    }
+
+    private fun ensureChannel(manager: NotificationManager) {
+        if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                CHANNEL_NAME,
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Sustained neck-slouch reminders from 6-DOF AirPods posture tracking"
+            }
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    companion object {
+        const val CHANNEL_ID = "apods_posture_alerts"
+        const val CHANNEL_NAME = "Neck Posture Reminders"
+        const val NOTIFICATION_ID = 4201
+        const val EXTRA_OPEN_ROUTE = "com.fenix.apods.extra.OPEN_ROUTE"
+        const val ROUTE_GESTURES_POSTURE = "gestures_posture"
+        private const val REQ_POSTURE_OPEN = 5201
+    }
+}
+
+data class GesturesUiState(
+    val connectionPhase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
+    val isAirPodsReady: Boolean = false,
+    val isMotionStreaming: Boolean = false,
+    val callGesturesEnabled: Boolean = false,
+    val notificationGesturesEnabled: Boolean = false,
+    val postureConfig: PostureConfig = PostureConfig(),
+    val postureState: PostureState = PostureState(),
+    val latestReading: RtBuddyEvent.MotionReading? = null,
+    val lastDetectedGesture: HeadGesture? = null,
+    val lastGestureElapsedMs: Long? = null,
+    val cameraStemTrigger: CameraStemTrigger = CameraStemTrigger.OFF,
+    val calibratedPoints: Map<String, CalibratedPoint> = emptyMap(),
+    val statusMessage: String? = null
+)
+
+/**
+ * Coordinates the 6-DOF `RTBuddy` motion stream (`20_000L` us / 50 Hz), routes recognized head
+ * gestures to calls & actionable notifications, evaluates neck posture alerts, and dispatches
+ * `StemPress` camera shutter triggers over `RAW_GESTURES_CONFIG` (`0x39`).
+ */
+class GesturesCoordinator(
+    private val transport: GesturesTransport,
+    private val settingsStore: GesturesSettingsStore,
+    private val callGestureCoordinator: CallGestureCoordinator,
+    private val notificationBridge: NotificationGestureBridge,
+    private val postureAlertBridge: PostureAlertBridge,
+    private val cameraShutterBridge: CameraShutterBridge,
+    private val scope: CoroutineScope,
+    private val detector: HeadGestureDetector = HeadGestureDetector(),
+    private val postureMonitor: PostureMonitor = PostureMonitor(settingsStore.calibratedBaselinePitch)
+) {
+    private val stateMutex = Mutex()
+    private var nextSeq: Int = 1
+    private var motionStreamActive: Boolean = false
+    private var activeMotionService: SensorServiceType? = null
+    private var needsCameraConfigSync: Boolean = settingsStore.cameraStemTrigger != CameraStemTrigger.OFF
+
+    private val _uiState = MutableStateFlow(
+        GesturesUiState(
+            connectionPhase = transport.snapshot.value.connectionPhase,
+            isAirPodsReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY,
+            callGesturesEnabled = settingsStore.callGesturesEnabled,
+            notificationGesturesEnabled = settingsStore.notificationGesturesEnabled,
+            postureConfig = settingsStore.postureConfig,
+            postureState = postureMonitor.state.value,
+            cameraStemTrigger = settingsStore.cameraStemTrigger,
+            calibratedPoints = settingsStore.loadCalibratedPoints()
+        )
+    )
+    val uiState: StateFlow<GesturesUiState> = _uiState.asStateFlow()
+
+    init {
+        observeSnapshot()
+        observeEvents()
+    }
+
+    fun setCallGesturesEnabled(enabled: Boolean) {
+        runCatching { settingsStore.callGesturesEnabled = enabled }
+        _uiState.update { it.copy(callGesturesEnabled = enabled) }
+        if (!enabled && !_uiState.value.notificationGesturesEnabled) {
+            detector.reset()
+        }
+        requestSync()
+    }
+
+    fun setNotificationGesturesEnabled(enabled: Boolean) {
+        runCatching { settingsStore.notificationGesturesEnabled = enabled }
+        _uiState.update { it.copy(notificationGesturesEnabled = enabled) }
+        if (!enabled && !_uiState.value.callGesturesEnabled) {
+            detector.reset()
+        }
+        requestSync()
+    }
+
+    fun setPostureEnabled(enabled: Boolean) {
+        updatePostureConfig { it.copy(enabled = enabled) }
+    }
+
+    fun updatePostureConfig(transform: (PostureConfig) -> PostureConfig) {
+        val updated = transform(_uiState.value.postureConfig)
+        runCatching { settingsStore.postureConfig = updated }
+        if (!updated.enabled) {
+            postureMonitor.resetTimer()
+        }
+        _uiState.update {
+            it.copy(
+                postureConfig = updated,
+                postureState = postureMonitor.state.value
+            )
+        }
+        requestSync()
+    }
+
+    fun calibratePosture() {
+        val currentPitch = _uiState.value.latestReading?.orientation1?.toInt() ?: 0
+        postureMonitor.calibrate(currentPitch)
+        runCatching { settingsStore.calibratedBaselinePitch = currentPitch }
+        _uiState.update {
+            it.copy(
+                postureState = postureMonitor.state.value,
+                statusMessage = "Calibrated upright pitch baseline ($currentPitch)"
+            )
+        }
+    }
+
+    fun setCameraStemTrigger(trigger: CameraStemTrigger) {
+        runCatching { settingsStore.cameraStemTrigger = trigger }
+        _uiState.update { it.copy(cameraStemTrigger = trigger) }
+        scope.launch {
+            stateMutex.withLock {
+                needsCameraConfigSync = true
+                syncDevicesLocked(transport.snapshot.value)
+            }
+        }
+    }
+
+    fun saveCalibratedPoint(point: CalibratedPoint) {
+        val pkg = point.packageName.trim()
+        if (pkg.isEmpty()) return
+        val normalized = CalibratedPoint(
+            packageName = pkg,
+            normalizedX = point.normalizedX.coerceIn(0f, 1f),
+            normalizedY = point.normalizedY.coerceIn(0f, 1f)
+        )
+        runCatching { settingsStore.saveCalibratedPoint(normalized) }
+        _uiState.update { current ->
+            val next = LinkedHashMap(current.calibratedPoints).apply { put(pkg, normalized) }
+            current.copy(
+                calibratedPoints = next,
+                statusMessage = "Saved crosshair target for $pkg"
+            )
+        }
+    }
+
+    fun removeCalibratedPoint(packageName: String) {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return
+        runCatching { settingsStore.removeCalibratedPoint(pkg) }
+        _uiState.update { current ->
+            val next = LinkedHashMap(current.calibratedPoints).apply { remove(pkg) }
+            current.copy(calibratedPoints = next)
+        }
+    }
+
+    fun simulateHeadGesture(gesture: HeadGesture) {
+        scope.launch {
+            val timestamp = _uiState.value.latestReading?.receivedAtElapsedMs ?: 0L
+            _uiState.update {
+                it.copy(lastDetectedGesture = gesture, lastGestureElapsedMs = timestamp)
+            }
+            dispatchHeadGestureSafely(gesture, bypassEnabledGuard = false)
+        }
+    }
+
+    fun triggerTestCameraShutter(): Boolean {
+        return try {
+            if (!cameraShutterBridge.isAccessibilityActive()) {
+                _uiState.update {
+                    it.copy(statusMessage = "Enable Apods Camera Accessibility Service to trigger shutter")
+                }
+                return false
+            }
+            val triggered = cameraShutterBridge.triggerShutter(_uiState.value.calibratedPoints)
+            if (!triggered) {
+                _uiState.update {
+                    it.copy(statusMessage = "No active camera shutter detected (open camera or set crosshair)")
+                }
+            }
+            triggered
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _uiState.update {
+                it.copy(statusMessage = "Camera shutter action failed: ${t.message ?: "accessibility error"}")
+            }
+            false
+        }
+    }
+
+    fun clearStatusMessage() {
+        _uiState.update { it.copy(statusMessage = null) }
+    }
+
+    private fun requestSync() {
+        scope.launch {
+            stateMutex.withLock {
+                syncDevicesLocked(transport.snapshot.value)
+            }
+        }
+    }
+
+    private fun observeSnapshot() {
+        scope.launch {
+            transport.snapshot
+                .map { it.connectionPhase to it.metadata?.version3 }
+                .distinctUntilChanged()
+                .collect {
+                    stateMutex.withLock {
+                        syncDevicesLocked(transport.snapshot.value)
+                    }
+                }
+        }
+    }
+
+    private fun observeEvents() {
+        scope.launch {
+            transport.events.collect { event ->
+                handleEventSafely(event)
+            }
+        }
+    }
+
+    private suspend fun syncDevicesLocked(snap: ApodsSnapshot) {
+        val phase = snap.connectionPhase
+        val isReady = phase == ConnectionPhase.READY
+        val wantsMotion = wantsMotionStream(_uiState.value)
+
+        when {
+            isReady -> {
+                val version3 = snap.metadata?.version3.orEmpty()
+                val preferredService = RtBuddyCodec.selectMotionService(version3)
+                if (wantsMotion && !motionStreamActive) {
+                    val startPacket = RtBuddyCodec.encodeSetReportInterval(
+                        service = preferredService,
+                        intervalMicros = MOTION_INTERVAL_MICROS,
+                        seq = nextSeq++
+                    )
+                    if (sendSafely(startPacket, "Failed to start 6-DOF motion stream")) {
+                        motionStreamActive = true
+                        activeMotionService = preferredService
+                    }
+                } else if (!wantsMotion && motionStreamActive) {
+                    val stopService = activeMotionService ?: preferredService
+                    val stopPacket = RtBuddyCodec.encodeSetReportInterval(
+                        service = stopService,
+                        intervalMicros = 0L,
+                        seq = nextSeq++
+                    )
+                    sendSafely(stopPacket, "Failed to stop 6-DOF motion stream")
+                    motionStreamActive = false
+                    activeMotionService = null
+                    detector.reset()
+                    postureMonitor.resetTimer()
+                }
+
+                if (needsCameraConfigSync) {
+                    val trigger = _uiState.value.cameraStemTrigger
+                    val configPacket = AacpPacketCodec.encodeRawGesturesConfig(
+                        single = trigger == CameraStemTrigger.SINGLE,
+                        double = trigger == CameraStemTrigger.DOUBLE,
+                        triple = false,
+                        long = false
+                    )
+                    if (sendSafely(configPacket, "Failed to configure stem camera trigger")) {
+                        needsCameraConfigSync = false
+                    }
+                }
+            }
+
+            phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.BLE_NEARBY -> {
+                motionStreamActive = false
+                activeMotionService = null
+                needsCameraConfigSync = _uiState.value.cameraStemTrigger != CameraStemTrigger.OFF
+                detector.reset()
+                postureMonitor.resetTimer()
+                _uiState.update { it.copy(latestReading = null) }
+            }
+
+            else -> {
+                // Transient RECONNECTING / HANDSHAKING / CONNECTING_* states pause streaming cleanly.
+                motionStreamActive = false
+                needsCameraConfigSync = _uiState.value.cameraStemTrigger != CameraStemTrigger.OFF
+            }
+        }
+
+        _uiState.update { current ->
+            current.copy(
+                connectionPhase = phase,
+                isAirPodsReady = isReady,
+                isMotionStreaming = motionStreamActive,
+                postureState = postureMonitor.state.value
+            )
+        }
+    }
+
+    private suspend fun sendSafely(packet: ByteArray, errorPrefix: String): Boolean {
+        return try {
+            val ok = transport.sendPacket(packet)
+            if (!ok) {
+                _uiState.update { it.copy(statusMessage = "$errorPrefix: AirPods rejected packet") }
+            }
+            ok
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _uiState.update { it.copy(statusMessage = "$errorPrefix: ${t.message ?: "transport error"}") }
+            false
+        }
+    }
+
+    private fun handleEventSafely(event: AacpEvent) {
+        try {
+            when (event) {
+                is AacpEvent.RtBuddyReceived -> {
+                    val buddyEvent = event.event
+                    if (buddyEvent is RtBuddyEvent.MotionReading) {
+                        handleMotionReading(buddyEvent)
+                    }
+                }
+
+                is AacpEvent.StemPress -> handleStemPress(event.event.type)
+
+                else -> Unit
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _uiState.update {
+                it.copy(statusMessage = "Gesture subsystem isolated error: ${t.message ?: "unknown error"}")
+            }
+        }
+    }
+
+    private fun handleMotionReading(reading: RtBuddyEvent.MotionReading) {
+        val current = _uiState.value
+        val gestureFeatureOn = current.callGesturesEnabled || current.notificationGesturesEnabled
+        val detectedGesture = if (gestureFeatureOn) {
+            runCatching { detector.feed(reading) }.getOrNull()
+        } else {
+            null
+        }
+
+        val postureTriggered = if (current.postureConfig.enabled) {
+            runCatching { postureMonitor.feed(reading, current.postureConfig) }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        _uiState.update {
+            it.copy(
+                latestReading = reading,
+                postureState = postureMonitor.state.value,
+                lastDetectedGesture = detectedGesture ?: it.lastDetectedGesture,
+                lastGestureElapsedMs = if (detectedGesture != null) {
+                    reading.receivedAtElapsedMs
+                } else {
+                    it.lastGestureElapsedMs
+                }
+            )
+        }
+
+        if (detectedGesture != null) {
+            dispatchHeadGestureSafely(detectedGesture, bypassEnabledGuard = false)
+        }
+
+        if (postureTriggered) {
+            try {
+                postureAlertBridge.notifySlouch(postureMonitor.state.value)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(statusMessage = "Posture alert failed: ${t.message ?: "notification error"}")
+                }
+            }
+        }
+    }
+
+    private fun dispatchHeadGestureSafely(gesture: HeadGesture, bypassEnabledGuard: Boolean) {
+        val current = _uiState.value
+        val callEnabled = bypassEnabledGuard || current.callGesturesEnabled
+        val notifEnabled = bypassEnabledGuard || current.notificationGesturesEnabled
+
+        var handledByCall = false
+        if (callEnabled) {
+            handledByCall = try {
+                callGestureCoordinator.onHeadGesture(gesture, enabled = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(statusMessage = "Call gesture failed: ${t.message ?: "telecom error"}")
+                }
+                false
+            }
+        }
+
+        if (!handledByCall && notifEnabled) {
+            try {
+                notificationBridge.onHeadGesture(gesture)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(statusMessage = "Notification gesture failed: ${t.message ?: "listener error"}")
+                }
+            }
+        }
+    }
+
+    private fun handleStemPress(pressType: StemPressType) {
+        val current = _uiState.value
+        val matches = when (current.cameraStemTrigger) {
+            CameraStemTrigger.OFF -> false
+            CameraStemTrigger.SINGLE -> pressType == StemPressType.SINGLE
+            CameraStemTrigger.DOUBLE -> pressType == StemPressType.DOUBLE
+        }
+        if (!matches) return
+
+        try {
+            if (!cameraShutterBridge.isAccessibilityActive()) {
+                _uiState.update {
+                    it.copy(statusMessage = "Camera Accessibility Service is off — enable it to fire shutter")
+                }
+                return
+            }
+            cameraShutterBridge.triggerShutter(current.calibratedPoints)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            _uiState.update {
+                it.copy(statusMessage = "Camera remote error: ${t.message ?: "accessibility error"}")
+            }
+        }
+    }
+
+    private fun wantsMotionStream(state: GesturesUiState): Boolean =
+        state.callGesturesEnabled || state.notificationGesturesEnabled || state.postureConfig.enabled
+
+    companion object {
+        const val MOTION_INTERVAL_MICROS: Long = 20_000L
+    }
+}

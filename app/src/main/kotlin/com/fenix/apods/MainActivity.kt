@@ -27,6 +27,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -43,6 +44,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.service.ApodsForegroundService
+import com.fenix.apods.extras.gestures.AndroidPostureAlertBridge
 import com.fenix.apods.ui.ExtraToolRegistry
 import com.fenix.apods.ui.screens.AudioScreen
 import com.fenix.apods.ui.screens.DiagnosticsScreen
@@ -80,6 +82,7 @@ class MainActivity : ComponentActivity() {
     private var showHealthConnectRationale by mutableStateOf(false)
     private var showPermanentDenialDialog by mutableStateOf<String?>(null)
     private var setupComplete by mutableStateOf(false)
+    private var pendingExtraRoute by mutableStateOf<String?>(null)
 
     private val bluetoothPermissionsLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
@@ -112,6 +115,7 @@ class MainActivity : ComponentActivity() {
 
         val initialChecklist = readSetupChecklistStatus(this)
         setupComplete = initialChecklist.coreComplete
+        pendingExtraRoute = extractOpenRoute(intent)
         if (isHealthConnectRationaleIntent(intent)) {
             showHealthConnectRationale = true
         } else if (!initialChecklist.bluetoothGranted || !initialChecklist.notificationsGranted) {
@@ -123,6 +127,8 @@ class MainActivity : ComponentActivity() {
                 ApodsRoot(
                     viewModel = viewModel,
                     setupComplete = setupComplete,
+                    pendingExtraRoute = pendingExtraRoute,
+                    onConsumedExtraRoute = { pendingExtraRoute = null },
                     onOpenOnboarding = { showOnboarding = true }
                 )
 
@@ -242,6 +248,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        extractOpenRoute(intent)?.let { pendingExtraRoute = it }
         if (isHealthConnectRationaleIntent(intent)) {
             showHealthConnectRationale = true
         }
@@ -311,6 +318,9 @@ class MainActivity : ComponentActivity() {
             action == Intent.ACTION_VIEW_PERMISSION_USAGE
     }
 
+    private fun extractOpenRoute(intent: Intent?): String? =
+        intent?.getStringExtra(AndroidPostureAlertBridge.EXTRA_OPEN_ROUTE)?.takeIf { it.isNotBlank() }
+
     private companion object {
         val BLUETOOTH_PERMISSIONS = arrayOf(
             Manifest.permission.BLUETOOTH_CONNECT,
@@ -323,6 +333,8 @@ class MainActivity : ComponentActivity() {
 private fun ApodsRoot(
     viewModel: ApodsViewModel,
     setupComplete: Boolean,
+    pendingExtraRoute: String?,
+    onConsumedExtraRoute: () -> Unit,
     onOpenOnboarding: () -> Unit
 ) {
     val navController = rememberNavController()
@@ -330,6 +342,16 @@ private fun ApodsRoot(
     val packets by viewModel.diagnostics.collectAsStateWithLifecycle()
     val registeredTools by ExtraToolRegistry.toolDestinations.collectAsStateWithLifecycle()
     val inlineSlots by ExtraToolRegistry.inlineSlots.collectAsStateWithLifecycle()
+
+    LaunchedEffect(pendingExtraRoute, registeredTools) {
+        val targetRoute = pendingExtraRoute ?: return@LaunchedEffect
+        if (registeredTools.values.any { it.route == targetRoute }) {
+            navController.navigate(targetRoute) {
+                launchSingleTop = true
+            }
+            onConsumedExtraRoute()
+        }
+    }
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination

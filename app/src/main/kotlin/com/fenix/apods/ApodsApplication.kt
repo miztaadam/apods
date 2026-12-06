@@ -2,12 +2,24 @@ package com.fenix.apods
 
 import android.app.Application
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.MonitorHeart
+import androidx.compose.material.icons.rounded.Sensors
 import androidx.glance.appwidget.updateAll
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.ReconcilerEffect
 import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.extras.gestures.AndroidCallActionBridge
+import com.fenix.apods.extras.gestures.AndroidCameraShutterBridge
+import com.fenix.apods.extras.gestures.AndroidGesturesSettingsStore
+import com.fenix.apods.extras.gestures.AndroidPostureAlertBridge
+import com.fenix.apods.extras.gestures.ApodsNotificationListener
+import com.fenix.apods.extras.gestures.CallGestureCoordinator
+import com.fenix.apods.extras.gestures.CameraRemoteScreen
+import com.fenix.apods.extras.gestures.EngineGesturesTransport
+import com.fenix.apods.extras.gestures.GesturesCoordinator
+import com.fenix.apods.extras.gestures.GesturesScreen
 import com.fenix.apods.extras.heartrate.AndroidHealthConnectSync
 import com.fenix.apods.extras.heartrate.EngineHeartRateTransport
 import com.fenix.apods.extras.heartrate.HeartRateController
@@ -40,8 +52,10 @@ class ApodsApplication : Application() {
 
         val engine = ApodsEngine.getInstance(this)
         engine.notificationBridge = ApodsNotificationManager
+        ApodsNotificationListener.registerMediaInspectorSafely(this)
 
         registerHeartRateTool(engine)
+        registerGesturesTools(engine)
         observeEffects(engine)
         observeWidgetAndTileSync(engine)
     }
@@ -64,6 +78,48 @@ class ApodsApplication : Application() {
                 content = { onBack ->
                     HeartRateScreen(
                         controller = controller,
+                        onBack = onBack
+                    )
+                }
+            )
+        )
+    }
+
+    private fun registerGesturesTools(engine: ApodsEngine) {
+        val coordinator = GesturesCoordinator(
+            transport = EngineGesturesTransport(engine),
+            settingsStore = AndroidGesturesSettingsStore(this),
+            callGestureCoordinator = CallGestureCoordinator(AndroidCallActionBridge(this)),
+            notificationBridge = ApodsNotificationListener.createGestureBridge(),
+            postureAlertBridge = AndroidPostureAlertBridge(this),
+            cameraShutterBridge = AndroidCameraShutterBridge(this),
+            scope = appScope
+        )
+        ExtraToolRegistry.registerTool(
+            ExtraToolDestination(
+                id = ExtraSlotId.GESTURES_POSTURE,
+                title = "Head Gestures & Posture",
+                subtitle = "6-DOF nod/shake calls, alerts & neck slouch monitor",
+                icon = Icons.Rounded.Sensors,
+                route = AndroidPostureAlertBridge.ROUTE_GESTURES_POSTURE,
+                content = { onBack ->
+                    GesturesScreen(
+                        coordinator = coordinator,
+                        onBack = onBack
+                    )
+                }
+            )
+        )
+        ExtraToolRegistry.registerTool(
+            ExtraToolDestination(
+                id = ExtraSlotId.CAMERA_REMOTE,
+                title = "Camera Shutter Remote",
+                subtitle = "Stem press shutter with ColorOS & crosshair hybrid",
+                icon = Icons.Rounded.CameraAlt,
+                route = "camera_remote",
+                content = { onBack ->
+                    CameraRemoteScreen(
+                        coordinator = coordinator,
                         onBack = onBack
                     )
                 }

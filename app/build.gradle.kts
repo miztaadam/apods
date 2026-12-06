@@ -56,6 +56,7 @@ dependencies {
     implementation(project(":hiddenapi"))
     implementation(project(":engine"))
     implementation(project(":extras:heartrate"))
+    implementation(project(":extras:gestures"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

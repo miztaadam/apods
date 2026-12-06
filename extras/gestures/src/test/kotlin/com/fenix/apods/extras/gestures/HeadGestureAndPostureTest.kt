@@ -1,0 +1,636 @@
+package com.fenix.apods.extras.gestures
+
+import com.fenix.apods.engine.store.ApodsSnapshot
+import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.aacp.AacpPacketCodec
+import com.fenix.apods.protocol.model.DeviceMetadata
+import com.fenix.apods.protocol.model.PodSide
+import com.fenix.apods.protocol.model.StemPressEvent
+import com.fenix.apods.protocol.model.StemPressType
+import com.fenix.apods.protocol.rtbuddy.RtBuddyCodec
+import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
+import com.fenix.apods.protocol.rtbuddy.proto.SensorDataWX
+import com.fenix.apods.protocol.rtbuddy.proto.SensorServiceType
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class HeadGestureAndPostureTest {
+
+    private fun testMetadata(version3: String = "9A123"): DeviceMetadata = DeviceMetadata(
+        name = "AirPods Pro 3",
+        modelNumber = "A3063",
+        manufacturer = "Apple",
+        serialNumber = "SERIAL001",
+        firmwareVersion1 = version3,
+        firmwareVersion2 = version3,
+        hardwareRevision = "1.0",
+        updaterId = "0",
+        leftSerialNumber = "LEFT001",
+        rightSerialNumber = "RIGHT001",
+        version3 = version3
+    )
+
+    private fun motion(
+        pitch: Int = 0,
+        roll: Int = 0,
+        yaw: Int = 0,
+        horizAccel: Int = 0,
+        vertAccel: Int = 0,
+        tMs: Long = 0L
+    ): RtBuddyEvent.MotionReading = RtBuddyEvent.MotionReading(
+        orientation1 = pitch.toShort(),
+        orientation2 = roll.toShort(),
+        orientation3 = yaw.toShort(),
+        horizAccel = horizAccel.toShort(),
+        vertAccel = vertAccel.toShort(),
+        receivedAtElapsedMs = tMs
+    )
+
+    private class FakeCallActionBridge(
+        var permissionsGranted: Boolean = true,
+        var ringing: Boolean = false
+    ) : CallActionBridge {
+        var acceptCalls = 0
+        var endCalls = 0
+        val cues = mutableListOf<Boolean>()
+        var throwOnAction: Throwable? = null
+
+        override fun hasPhonePermissions(): Boolean = permissionsGranted
+
+        override fun isRinging(): Boolean {
+            throwOnAction?.let { throw it }
+            return ringing
+        }
+
+        override fun acceptRingingCall(): Boolean {
+            throwOnAction?.let { throw it }
+            acceptCalls++
+            return true
+        }
+
+        override fun endCall(): Boolean {
+            throwOnAction?.let { throw it }
+            endCalls++
+            return true
+        }
+
+        override fun playConfirmationCue(accepted: Boolean) {
+            cues += accepted
+        }
+    }
+
+    private class FakeNotificationGestureBridge : NotificationGestureBridge {
+        val handledGestures = mutableListOf<HeadGesture>()
+        var returnValue = true
+        var throwOnGesture: Throwable? = null
+
+        override fun onHeadGesture(gesture: HeadGesture): Boolean {
+            throwOnGesture?.let { throw it }
+            handledGestures += gesture
+            return returnValue
+        }
+    }
+
+    private class FakePostureAlertBridge : PostureAlertBridge {
+        val alerts = mutableListOf<PostureState>()
+        var throwOnAlert: Throwable? = null
+
+        override fun notifySlouch(state: PostureState) {
+            throwOnAlert?.let { throw it }
+            alerts += state
+        }
+    }
+
+    private class FakeCameraShutterBridge(
+        var active: Boolean = true
+    ) : CameraShutterBridge {
+        val triggeredWith = mutableListOf<Map<String, CalibratedPoint>>()
+        var returnValue = true
+        var throwOnTrigger: Throwable? = null
+
+        override fun isAccessibilityActive(): Boolean = active
+
+        override fun triggerShutter(calibratedPoints: Map<String, CalibratedPoint>): Boolean {
+            throwOnTrigger?.let { throw it }
+            triggeredWith += calibratedPoints.toMap()
+            return returnValue
+        }
+    }
+
+    private class FakeGesturesTransport(
+        initialSnapshot: ApodsSnapshot = ApodsSnapshot(
+            connectionPhase = ConnectionPhase.READY,
+            metadata = DeviceMetadata(
+                name = "AirPods Pro 3",
+                modelNumber = "A3063",
+                manufacturer = "Apple",
+                serialNumber = "SERIAL001",
+                firmwareVersion1 = "9A123",
+                firmwareVersion2 = "9A123",
+                hardwareRevision = "1.0",
+                updaterId = "0",
+                leftSerialNumber = "LEFT001",
+                rightSerialNumber = "RIGHT001",
+                version3 = "9A123"
+            )
+        )
+    ) : GesturesTransport {
+        private val _snapshot = MutableStateFlow(initialSnapshot)
+        override val snapshot: StateFlow<ApodsSnapshot> = _snapshot.asStateFlow()
+
+        private val _events = MutableSharedFlow<AacpEvent>(extraBufferCapacity = 64)
+        override val events: SharedFlow<AacpEvent> = _events.asSharedFlow()
+
+        val sentPackets = mutableListOf<ByteArray>()
+        var throwOnSend: Throwable? = null
+        var sendReturnValue: Boolean = true
+
+        fun updateSnapshot(transform: (ApodsSnapshot) -> ApodsSnapshot) {
+            _snapshot.value = transform(_snapshot.value)
+        }
+
+        suspend fun emitEvent(event: AacpEvent) {
+            _events.emit(event)
+        }
+
+        override suspend fun sendPacket(raw: ByteArray): Boolean {
+            throwOnSend?.let { throw it }
+            sentPackets += raw.copyOf()
+            return sendReturnValue
+        }
+    }
+
+    private class InMemoryGesturesSettingsStore : GesturesSettingsStore {
+        override var callGesturesEnabled: Boolean = false
+        override var notificationGesturesEnabled: Boolean = false
+        override var postureConfig: PostureConfig = PostureConfig()
+        override var calibratedBaselinePitch: Int = 0
+        override var cameraStemTrigger: CameraStemTrigger = CameraStemTrigger.OFF
+        private val points = LinkedHashMap<String, CalibratedPoint>()
+
+        override fun loadCalibratedPoints(): Map<String, CalibratedPoint> = points.toMap()
+
+        override fun saveCalibratedPoint(point: CalibratedPoint) {
+            points[point.packageName] = point
+        }
+
+        override fun removeCalibratedPoint(packageName: String) {
+            points.remove(packageName)
+        }
+    }
+
+    @Test
+    fun testNodSequenceEmitsAcceptAndShakeSequenceEmitsDeclineAndSingleTurnDoesNotFalseTrigger() {
+        val detector = HeadGestureDetector()
+
+        // 1) Single head turn (glance right & hold, then return once) must NEVER trigger
+        val singleTurn = listOf(
+            motion(yaw = 0, horizAccel = 0, tMs = 100L),
+            motion(yaw = 2500, horizAccel = 600, tMs = 200L),
+            motion(yaw = 5000, horizAccel = 0, tMs = 350L),
+            motion(yaw = 2500, horizAccel = -600, tMs = 500L),
+            motion(yaw = 0, horizAccel = 0, tMs = 650L)
+        )
+        for (sample in singleTurn) {
+            assertNull("Single head turn must not trigger", detector.feed(sample))
+        }
+
+        detector.reset()
+
+        // 2) Equal orthogonal energy (ambiguous diagonal jitter) must NOT trigger
+        val ambiguous = listOf(
+            motion(pitch = 0, yaw = 0, vertAccel = 0, horizAccel = 0, tMs = 1000L),
+            motion(pitch = 2200, yaw = 2200, vertAccel = 700, horizAccel = 700, tMs = 1150L),
+            motion(pitch = -2200, yaw = -2200, vertAccel = -700, horizAccel = -700, tMs = 1300L),
+            motion(pitch = 2200, yaw = 2200, vertAccel = 700, horizAccel = 700, tMs = 1450L)
+        )
+        for (sample in ambiguous) {
+            assertNull("Equal orthogonal axes must not trigger", detector.feed(sample))
+        }
+
+        detector.reset()
+
+        // 3) Deliberate repeated vertical nod emits NOD_YES once and obeys 1500ms cooldown
+        val nodSequence = listOf(
+            motion(pitch = 200, vertAccel = 0, tMs = 2_000L),
+            motion(pitch = 2400, vertAccel = 650, tMs = 2_200L),
+            motion(pitch = -1800, vertAccel = -650, tMs = 2_400L),
+            motion(pitch = 2400, vertAccel = 650, tMs = 2_600L)
+        )
+        val nodResults = nodSequence.mapNotNull { detector.feed(it) }
+        assertEquals(listOf(HeadGesture.NOD_YES), nodResults)
+
+        // Trailing oscillations inside 1500ms cooldown must NOT double-trigger
+        val trailingDuringCooldown = listOf(
+            motion(pitch = -2000, vertAccel = -700, tMs = 2_900L),
+            motion(pitch = 2400, vertAccel = 700, tMs = 3_200L),
+            motion(pitch = -2000, vertAccel = -700, tMs = 3_500L),
+            motion(pitch = 2400, vertAccel = 700, tMs = 3_900L)
+        )
+        for (sample in trailingDuringCooldown) {
+            assertNull("Cooldown must suppress repeat firing", detector.feed(sample))
+        }
+
+        // 4) After cooldown (> 2600 + 1500 = 4100ms), deliberate horizontal shake emits SHAKE_NO
+        val shakeSequence = listOf(
+            motion(yaw = 0, horizAccel = 0, tMs = 4_200L),
+            motion(yaw = 2600, horizAccel = 750, tMs = 4_400L),
+            motion(yaw = -2600, horizAccel = -750, tMs = 4_600L),
+            motion(yaw = 2600, horizAccel = 750, tMs = 4_800L)
+        )
+        val shakeResults = shakeSequence.mapNotNull { detector.feed(it) }
+        assertEquals(listOf(HeadGesture.SHAKE_NO), shakeResults)
+
+        // 5) CallGestureCoordinator routes NOD_YES -> accept and SHAKE_NO -> decline only when ringing & permitted
+        val bridge = FakeCallActionBridge(permissionsGranted = true, ringing = true)
+        val callCoordinator = CallGestureCoordinator(bridge)
+
+        assertTrue(callCoordinator.onHeadGesture(HeadGesture.NOD_YES, enabled = true))
+        assertEquals(1, bridge.acceptCalls)
+        assertEquals(0, bridge.endCalls)
+        assertEquals(listOf(true), bridge.cues)
+
+        assertTrue(callCoordinator.onHeadGesture(HeadGesture.SHAKE_NO, enabled = true))
+        assertEquals(1, bridge.acceptCalls)
+        assertEquals(1, bridge.endCalls)
+        assertEquals(listOf(true, false), bridge.cues)
+
+        // Missing permissions or not ringing -> no-op
+        bridge.permissionsGranted = false
+        assertFalse(callCoordinator.onHeadGesture(HeadGesture.NOD_YES, enabled = true))
+        bridge.permissionsGranted = true
+        bridge.ringing = false
+        assertFalse(callCoordinator.onHeadGesture(HeadGesture.SHAKE_NO, enabled = true))
+        assertEquals(1, bridge.acceptCalls)
+        assertEquals(1, bridge.endCalls)
+    }
+
+    @Test
+    fun testPostureMonitorAlertsOnlyAfterSustainedThresholdDurationAndRespectsCooldown() {
+        val monitor = PostureMonitor()
+        val config = PostureConfig(
+            enabled = true,
+            tiltThresholdUnits = 2500,
+            sustainedDurationMs = 30_000L,
+            alertCooldownMs = 300_000L
+        )
+        monitor.calibrate(currentPitch = 500)
+        assertEquals(500, monitor.state.value.calibratedBaselinePitch)
+
+        // Below threshold -> not slouching
+        assertFalse(monitor.feed(motion(pitch = 2999, tMs = 1_000L), config))
+        assertFalse(monitor.state.value.isSlouching)
+        assertEquals(0L, monitor.state.value.slouchElapsedMs)
+
+        // Slouch starts at t = 10_000 (|3000 - 500| = 2500 >= threshold)
+        assertFalse(monitor.feed(motion(pitch = 3000, tMs = 10_000L), config))
+        assertTrue(monitor.state.value.isSlouching)
+        assertFalse(monitor.feed(motion(pitch = 3200, tMs = 24_999L), config))
+        assertEquals(14_999L, monitor.state.value.slouchElapsedMs)
+
+        // User straightens up at t = 25_000 -> slouch timer MUST reset immediately!
+        assertFalse(monitor.feed(motion(pitch = 700, tMs = 25_000L), config))
+        assertFalse(monitor.state.value.isSlouching)
+        assertEquals(0L, monitor.state.value.slouchElapsedMs)
+
+        // Slouch starts again at t = 26_000 -> must wait full 30_000ms from 26_000 (until 56_000)
+        assertFalse(monitor.feed(motion(pitch = -2100, tMs = 26_000L), config))
+        assertFalse(monitor.feed(motion(pitch = -2200, tMs = 55_999L), config))
+        assertTrue(monitor.feed(motion(pitch = -2200, tMs = 56_000L), config))
+        assertEquals(56_000L, monitor.state.value.lastAlertElapsedMs)
+
+        // Within 300_000ms cooldown -> never fires again even after sustained slouch
+        assertFalse(monitor.feed(motion(pitch = -2200, tMs = 57_000L), config))
+        assertFalse(monitor.feed(motion(pitch = 600, tMs = 200_000L), config))
+        assertFalse(monitor.feed(motion(pitch = 3500, tMs = 300_000L), config))
+        assertFalse(monitor.feed(motion(pitch = 3500, tMs = 355_999L), config))
+
+        // At t = 356_000ms (cooldown = 300_000ms elapsed AND sustained 56_000ms >= 30_000ms) -> fires!
+        assertTrue(monitor.feed(motion(pitch = 3500, tMs = 356_000L), config))
+        assertEquals(356_000L, monitor.state.value.lastAlertElapsedMs)
+
+        // Disabled config never alerts and resets timer
+        assertFalse(monitor.feed(motion(pitch = 5000, tMs = 700_000L), config.copy(enabled = false)))
+        assertFalse(monitor.state.value.isSlouching)
+        assertEquals(0L, monitor.state.value.slouchElapsedMs)
+    }
+
+    @Test
+    fun testCameraShutterMatcherPrefersColorOsIdThenGenericDescriptionThenCalibratedPoint() {
+        val calibrated = mapOf(
+            "com.oplus.camera" to CalibratedPoint("com.oplus.camera", 0.5f, 0.85f),
+            "com.google.android.GoogleCamera" to CalibratedPoint("com.google.android.GoogleCamera", 0.5f, 0.85f),
+            "com.instagram.android" to CalibratedPoint("com.instagram.android", 0.5f, 0.85f)
+        )
+
+        // Priority 1: ColorOS / Oplus / OnePlus / Oppo exact shutter resource ID beats generic nodes and crosshair
+        val colorOsNodes = listOf(
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.oplus.camera:id/mode_button",
+                contentDescription = "Capture mode",
+                text = "Photo",
+                className = "android.widget.Button",
+                clickable = true,
+                boundsCenterX = 200f,
+                boundsCenterY = 1800f
+            ),
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.oplus.camera:id/shutter_button",
+                contentDescription = "Shutter",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 540f,
+                boundsCenterY = 2050f
+            )
+        )
+        assertEquals(
+            ShutterTarget.NodeIndex(1),
+            CameraShutterMatcher.findTarget(
+                packageName = "com.oplus.camera",
+                nodes = colorOsNodes,
+                calibratedPoints = calibrated,
+                screenWidthPx = 1080,
+                screenHeightPx = 2400
+            )
+        )
+
+        // Priority 2: Generic third-party camera skips excluded/non-clickable buttons and picks clickable shutter
+        val gcamNodes = listOf(
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.google.android.GoogleCamera:id/camera_switch_button",
+                contentDescription = "Switch camera",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 820f,
+                boundsCenterY = 2050f
+            ),
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.google.android.GoogleCamera:id/flash_button",
+                contentDescription = "Flash",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 120f,
+                boundsCenterY = 200f
+            ),
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.google.android.GoogleCamera:id/settings_button",
+                contentDescription = "Camera settings",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 960f,
+                boundsCenterY = 200f
+            ),
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.google.android.GoogleCamera:id/shutter_label",
+                contentDescription = "Take photo",
+                text = null,
+                className = "android.view.View",
+                clickable = false,
+                boundsCenterX = 540f,
+                boundsCenterY = 2050f
+            ),
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.google.android.GoogleCamera:id/shutter_button",
+                contentDescription = "Take photo",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 540f,
+                boundsCenterY = 2050f
+            )
+        )
+        assertEquals(
+            ShutterTarget.NodeIndex(4),
+            CameraShutterMatcher.findTarget(
+                packageName = "com.google.android.GoogleCamera",
+                nodes = gcamNodes,
+                calibratedPoints = calibrated,
+                screenWidthPx = 1080,
+                screenHeightPx = 2400
+            )
+        )
+
+        // Priority 3: Calibrated 1-tap crosshair coordinates used when neither ID nor generic heuristics match
+        val opaqueCustomNodes = listOf(
+            ShutterNodeCandidate(
+                viewIdResourceName = null,
+                contentDescription = null,
+                text = null,
+                className = "android.view.SurfaceView",
+                clickable = true,
+                boundsCenterX = 540f,
+                boundsCenterY = 1200f
+            )
+        )
+        assertEquals(
+            ShutterTarget.TapPoint(540f, 2040f),
+            CameraShutterMatcher.findTarget(
+                packageName = "com.instagram.android",
+                nodes = opaqueCustomNodes,
+                calibratedPoints = calibrated,
+                screenWidthPx = 1080,
+                screenHeightPx = 2400
+            )
+        )
+
+        // Fallback None when no match and no calibration exists
+        assertEquals(
+            ShutterTarget.None,
+            CameraShutterMatcher.findTarget(
+                packageName = "com.unknown.camera",
+                nodes = opaqueCustomNodes,
+                calibratedPoints = calibrated,
+                screenWidthPx = 1080,
+                screenHeightPx = 2400
+            )
+        )
+    }
+
+    @Test
+    fun testGesturesCoordinatorHandlesTransientReconnectAndIsolatesCallbackErrors() =
+        runTest(StandardTestDispatcher()) {
+            val transport = FakeGesturesTransport(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    metadata = testMetadata(version3 = "9A123")
+                )
+            )
+            val store = InMemoryGesturesSettingsStore()
+            val callBridge = FakeCallActionBridge(permissionsGranted = true, ringing = true)
+            val notificationBridge = FakeNotificationGestureBridge()
+            val postureAlertBridge = FakePostureAlertBridge()
+            val cameraBridge = FakeCameraShutterBridge(active = true)
+
+            val coordinator = GesturesCoordinator(
+                transport = transport,
+                settingsStore = store,
+                callGestureCoordinator = CallGestureCoordinator(callBridge),
+                notificationBridge = notificationBridge,
+                postureAlertBridge = postureAlertBridge,
+                cameraShutterBridge = cameraBridge,
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            // Enable Call head gestures and Camera Remote single press while READY
+            coordinator.setCallGesturesEnabled(true)
+            coordinator.setCameraStemTrigger(CameraStemTrigger.SINGLE)
+            runCurrent()
+
+            assertTrue(coordinator.uiState.value.isMotionStreaming)
+            assertTrue(
+                transport.sentPackets.any {
+                    it.contentEquals(
+                        RtBuddyCodec.encodeSetReportInterval(SensorServiceType.DEVMOTION6, 20_000L, seq = 1)
+                    )
+                }
+            )
+            assertTrue(
+                transport.sentPackets.any {
+                    it.contentEquals(
+                        AacpPacketCodec.encodeRawGesturesConfig(
+                            single = true,
+                            double = false,
+                            triple = false,
+                            long = false
+                        )
+                    )
+                }
+            )
+
+            val packetCountBeforeReconnect = transport.sentPackets.size
+
+            // Transient drop: READY -> RECONNECTING -> HANDSHAKING -> READY
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.RECONNECTING) }
+            runCurrent()
+            assertFalse(coordinator.uiState.value.isMotionStreaming)
+
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.HANDSHAKING) }
+            runCurrent()
+            assertEquals(packetCountBeforeReconnect, transport.sentPackets.size)
+
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.READY) }
+            runCurrent()
+            assertTrue(coordinator.uiState.value.isMotionStreaming)
+            assertTrue(transport.sentPackets.size >= packetCountBeforeReconnect + 2)
+
+            // Inject errors in all downstream callbacks: none may crash coordinator or break event loop
+            callBridge.throwOnAction = SecurityException("Phone state revoked")
+            notificationBridge.throwOnGesture = IllegalStateException("Listener unbound")
+            postureAlertBridge.throwOnAlert = RuntimeException("Notification shaded error")
+            cameraBridge.throwOnTrigger = IllegalStateException("Accessibility bridge dead")
+
+            coordinator.setNotificationGesturesEnabled(true)
+            coordinator.setPostureEnabled(true)
+            coordinator.updatePostureConfig {
+                it.copy(tiltThresholdUnits = 1000, sustainedDurationMs = 1_000L, alertCooldownMs = 1_000L)
+            }
+            runCurrent()
+
+            // Emit nod sequence + sustained slouch + stem press while callbacks throw
+            val tBase = 10_000L
+            for ((idx, reading) in listOf(
+                motion(pitch = 0, vertAccel = 0, tMs = tBase),
+                motion(pitch = 2600, vertAccel = 700, tMs = tBase + 200L),
+                motion(pitch = -2600, vertAccel = -700, tMs = tBase + 400L),
+                motion(pitch = 2600, vertAccel = 700, tMs = tBase + 600L),
+                motion(pitch = 2600, vertAccel = 0, tMs = tBase + 1_500L)
+            ).withIndex()) {
+                transport.emitEvent(AacpEvent.RtBuddyReceived(reading))
+                if (idx == 3) {
+                    transport.emitEvent(AacpEvent.StemPress(StemPressEvent(StemPressType.SINGLE, PodSide.RIGHT)))
+                }
+                runCurrent()
+            }
+
+            assertNotNull(coordinator.uiState.value.statusMessage)
+
+            // Recover callbacks -> subsequent stem press and gesture still execute cleanly
+            callBridge.throwOnAction = null
+            notificationBridge.throwOnGesture = null
+            postureAlertBridge.throwOnAlert = null
+            cameraBridge.throwOnTrigger = null
+            coordinator.clearStatusMessage()
+
+            transport.emitEvent(AacpEvent.StemPress(StemPressEvent(StemPressType.SINGLE, PodSide.LEFT)))
+            runCurrent()
+            assertEquals(1, cameraBridge.triggeredWith.size)
+
+            // Disconnecting stops motion stream cleanly
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            assertFalse(coordinator.uiState.value.isMotionStreaming)
+            assertEquals(ConnectionPhase.DISCONNECTED, coordinator.uiState.value.connectionPhase)
+
+            // Reconnect to READY, then verify transport send exception is isolated cleanly
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.READY) }
+            runCurrent()
+            transport.throwOnSend = IOException("L2CAP write broken")
+            coordinator.setCameraStemTrigger(CameraStemTrigger.DOUBLE)
+            runCurrent()
+            assertNotNull(coordinator.uiState.value.statusMessage)
+            transport.throwOnSend = null
+            coordinator.clearStatusMessage()
+
+            // Disable all motion features -> sends 0L stop interval
+            val countBeforeDisable = transport.sentPackets.size
+            coordinator.setCallGesturesEnabled(false)
+            coordinator.setNotificationGesturesEnabled(false)
+            coordinator.setPostureEnabled(false)
+            runCurrent()
+
+            val stopPackets = transport.sentPackets.drop(countBeforeDisable)
+            assertTrue(
+                "Disabling motion features while READY must send 0L stop interval",
+                stopPackets.any { packet ->
+                    if (packet.size <= 12) return@any false
+                    val proto = SensorDataWX.parseFrom(packet.copyOfRange(12, packet.size))
+                    val cfg = proto.serviceSettings.configuration.toByteArray()
+                    proto.hasServiceSettings() &&
+                        proto.serviceSettings.service == SensorServiceType.DEVMOTION6 &&
+                        cfg.contentEquals(byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x00))
+                }
+            )
+            assertFalse(coordinator.uiState.value.isMotionStreaming)
+
+            // Older firmware (< 8) falls back to SensorServiceType.ACTIVITY for 50 Hz motion
+            val countBeforeFw7 = transport.sentPackets.size
+            transport.updateSnapshot { it.copy(metadata = testMetadata(version3 = "7.2.1")) }
+            coordinator.setPostureEnabled(true)
+            runCurrent()
+            val fw7Packets = transport.sentPackets.drop(countBeforeFw7)
+            assertTrue(
+                "Firmware < 8 must use ACTIVITY sensor service",
+                fw7Packets.any { packet ->
+                    if (packet.size <= 12) return@any false
+                    val proto = SensorDataWX.parseFrom(packet.copyOfRange(12, packet.size))
+                    val cfg = proto.serviceSettings.configuration.toByteArray()
+                    proto.hasServiceSettings() &&
+                        proto.serviceSettings.service == SensorServiceType.ACTIVITY &&
+                        cfg.contentEquals(byteArrayOf(0x01, 0x20, 0x4E, 0x00, 0x00))
+                }
+            )
+        }
+}

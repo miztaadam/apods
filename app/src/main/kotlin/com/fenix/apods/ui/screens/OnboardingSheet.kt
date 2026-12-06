@@ -50,6 +50,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.fenix.apods.engine.ApodsEngine
+import com.fenix.apods.extras.gestures.ApodsNotificationListener
+import com.fenix.apods.extras.gestures.CameraRemoteAccessibilityService
 import com.fenix.apods.ui.theme.ApodsColors
 import rikka.shizuku.Shizuku
 
@@ -61,7 +63,9 @@ data class SetupChecklistStatus(
     val overlayGranted: Boolean,
     val batteryUnrestricted: Boolean,
     val shizukuRunning: Boolean,
-    val shizukuAuthorized: Boolean
+    val shizukuAuthorized: Boolean,
+    val notificationListenerGranted: Boolean,
+    val cameraAccessibilityEnabled: Boolean
 ) {
     val coreComplete: Boolean
         get() = bluetoothGranted && notificationsGranted && cdmAssociated
@@ -91,7 +95,9 @@ fun readSetupChecklistStatus(context: Context): SetupChecklistStatus {
         overlayGranted = overlay,
         batteryUnrestricted = batteryOk,
         shizukuRunning = shizukuRunning,
-        shizukuAuthorized = shizukuAuthorized
+        shizukuAuthorized = shizukuAuthorized,
+        notificationListenerGranted = ApodsNotificationListener.isPermissionGranted(context),
+        cameraAccessibilityEnabled = CameraRemoteAccessibilityService.isAccessibilityEnabled(context)
     )
 }
 
@@ -205,6 +211,32 @@ fun OnboardingSheet(
                         runCatching { Shizuku.requestPermission(SHIZUKU_REQ_CODE) }
                     } else {
                         openAppDetails(context)
+                    }
+                }
+            )
+            ChecklistRow(
+                title = "Notification & Media Listener (Optional)",
+                subtitle = "For notification head gestures & active media tracking (ColorOS: allow restricted settings in App Info ⋮)",
+                done = status.notificationListenerGranted,
+                actionLabel = "Settings",
+                onAction = {
+                    runCatching {
+                        context.startActivity(
+                            ApodsNotificationListener.createNotificationListenerSettingsIntent(context)
+                        )
+                    }
+                }
+            )
+            ChecklistRow(
+                title = "Camera Remote Accessibility (Optional)",
+                subtitle = "For AirPods stem-press camera shutter trigger (ColorOS: allow restricted settings in App Info ⋮)",
+                done = status.cameraAccessibilityEnabled,
+                actionLabel = "Settings",
+                onAction = {
+                    runCatching {
+                        context.startActivity(
+                            CameraRemoteAccessibilityService.createAccessibilitySettingsIntent(context)
+                        )
                     }
                 }
             )

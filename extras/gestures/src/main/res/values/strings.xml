@@ -1,0 +1,5 @@
+<resources>
+    <string name="notification_listener_label">Apods Notifications &amp; Media</string>
+    <string name="camera_accessibility_label">Apods Camera Shutter Remote</string>
+    <string name="camera_accessibility_description">Allows AirPods stem presses to trigger the shutter button inside your active camera app without storing or transmitting screen content.</string>
+</resources>
