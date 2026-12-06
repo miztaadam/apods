@@ -135,6 +135,16 @@ class ApodsStateReconciler(
         }
     }
 
+    fun clearManualDisconnectSuppression() {
+        synchronized(lock) {
+            manualDisconnectUntilElapsedMs = 0L
+        }
+    }
+
+    fun isManualDisconnectSuppressed(): Boolean = synchronized(lock) {
+        clock.elapsedRealtimeMs() < manualDisconnectUntilElapsedMs
+    }
+
     fun onAacpEvent(event: AacpEvent) {
         val effectsToEmit = mutableListOf<ReconcilerEffect>()
         synchronized(lock) {

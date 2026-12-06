@@ -20,6 +20,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.fenix.apods.engine.audio.AndroidMediaPlaybackBridge
 import com.fenix.apods.engine.audio.AndroidProfileConnectionDriver
@@ -216,7 +217,10 @@ class ApodsEngine private constructor(
         bleScanner.setPriority(desired)
     }
 
-    suspend fun connect(): ProfileResult = connectInternal(preferredMac = reconciler.snapshot.value.targetMac)
+    suspend fun connect(): ProfileResult {
+        reconciler.clearManualDisconnectSuppression()
+        return connectInternal(preferredMac = reconciler.snapshot.value.targetMac)
+    }
 
     suspend fun disconnect(): ProfileResult = connectMutex.withLock {
         reconciler.suppressAutoConnectFor(MANUAL_DISCONNECT_SUPPRESS_MS)
@@ -545,8 +549,20 @@ class ApodsEngine private constructor(
     internal fun onBluetoothAclConnected(device: BluetoothDevice?) {
         if (device == null || !isTargetOrAirPodsDevice(device)) return
         setTargetFromDevice(device)
-        if (reconciler.snapshot.value.isHandoffSuppressed) return
+        if (reconciler.snapshot.value.isHandoffSuppressed) {
+            logAutoConnect("ACL connected ignored (handoff suppressed): ${device.address}")
+            return
+        }
         startAacpSessionIfIdle(device)
+        // AirPods Pro 3 frequently initiate a bare Classic ACL on lid open without bringing up
+        // A2DP/HFP on their own (waiting ~10s before dropping with 0x13). Always ensure audio
+        // profiles are attached unless the user explicitly disconnected or disabled auto-connect.
+        if (autoConnectEnabled && !reconciler.isManualDisconnectSuppressed()) {
+            logAutoConnect("ACL connected -> ensuring audio profiles for ${device.address}")
+            launchAutoConnectWithRetry(device.address, reason = REASON_ACL_CONNECTED)
+        } else {
+            logAutoConnect("ACL connected -> audio auto-connect skipped (enabled=$autoConnectEnabled, manualSuppressed=${reconciler.isManualDisconnectSuppressed()})")
+        }
     }
 
     internal fun onBluetoothAclDisconnected(device: BluetoothDevice?) {
@@ -681,6 +697,17 @@ class ApodsEngine private constructor(
                             right = effect.right,
                             policy = earDetectionPolicy
                         )
+                        val worn = effect.left == com.fenix.apods.protocol.model.EarPlacement.IN_EAR ||
+                            effect.right == com.fenix.apods.protocol.model.EarPlacement.IN_EAR
+                        val mac = reconciler.snapshot.value.targetMac
+                        if (worn &&
+                            !mac.isNullOrEmpty() &&
+                            autoConnectEnabled &&
+                            !reconciler.snapshot.value.isHandoffSuppressed &&
+                            !reconciler.isManualDisconnectSuppressed()
+                        ) {
+                            launchAutoConnectWithRetry(mac, reason = "aacp_in_ear")
+                        }
                     }
 
                     is ReconcilerEffect.ConversationLevelChanged -> {
@@ -697,6 +724,7 @@ class ApodsEngine private constructor(
 
                     is ReconcilerEffect.TriggerAutoConnect -> {
                         if (autoConnectEnabled && !reconciler.snapshot.value.isHandoffSuppressed) {
+                            logAutoConnect("BLE/Reconciler trigger (${effect.reason}) -> ${effect.mac}")
                             launchAutoConnectWithRetry(effect.mac, effect.reason)
                         }
                     }
@@ -716,21 +744,16 @@ class ApodsEngine private constructor(
             ?: return@withLock ProfileResult.Failed("No paired AirPods Pro 3 device found")
 
         setTargetFromDevice(device)
-        val currentPhase = stateMachine.connectionPhase.value
-        if (currentPhase == ConnectionPhase.READY ||
-            currentPhase == ConnectionPhase.HANDSHAKING ||
-            currentPhase == ConnectionPhase.CONNECTING_AACP
-        ) {
-            return@withLock ProfileResult.Connected(profileDriver.currentTier())
-        }
-
-        return@withLock runAudioConnectAttempt(
+        val result = runConnectOrAttachAudio(
             stateMachine = stateMachine,
             reconciler = reconciler,
+            isAudioConnected = { profileDriver.isAudioConnected(device) },
             connectAudio = { profileDriver.connectAudio(device) },
             currentTier = { profileDriver.currentTier() },
             transportFactory = { L2capAacpTransport(adapter, device) }
         )
+        logAutoConnect("connectInternal(${device.address}) phase=${stateMachine.connectionPhase.value} -> $result")
+        return@withLock result
     }
 
     private fun startAacpSessionIfIdle(device: BluetoothDevice) {
@@ -988,12 +1011,21 @@ class ApodsEngine private constructor(
                         // waking up; retry once after a short settle delay if still open/in-ear.
                         delay(AUTO_CONNECT_WAKEUP_RETRY_MS)
                         val snap = reconciler.snapshot.value
+                        val phaseEligible = snap.connectionPhase == ConnectionPhase.DISCONNECTED ||
+                            snap.connectionPhase == ConnectionPhase.BLE_NEARBY ||
+                            snap.connectionPhase == ConnectionPhase.CONNECTING_AACP ||
+                            snap.connectionPhase == ConnectionPhase.HANDSHAKING ||
+                            snap.connectionPhase == ConnectionPhase.READY
                         val stillEligible = autoConnectEnabled &&
                             !snap.isHandoffSuppressed &&
-                            (snap.connectionPhase == ConnectionPhase.DISCONNECTED ||
-                                snap.connectionPhase == ConnectionPhase.BLE_NEARBY) &&
-                            (snap.lidOpen || reason == "ear_detected")
+                            !reconciler.isManualDisconnectSuppressed() &&
+                            phaseEligible &&
+                            (snap.lidOpen ||
+                                reason == "ear_detected" ||
+                                reason == "aacp_in_ear" ||
+                                reason == REASON_ACL_CONNECTED)
                         if (stillEligible) {
+                            logAutoConnect("Retrying audio connect ($reason) for $mac")
                             connectInternal(preferredMac = mac)
                         }
                     }
@@ -1010,8 +1042,14 @@ class ApodsEngine private constructor(
         }
     }
 
+    private fun logAutoConnect(message: String) {
+        runCatching { Log.i(AUTO_CONNECT_TAG, message) }
+    }
+
     companion object {
         const val CDM_ASSOCIATION_REQUEST_CODE: Int = 9401
+        private const val AUTO_CONNECT_TAG: String = "ApodsAutoConnect"
+        private const val REASON_ACL_CONNECTED: String = "acl_connected"
         private const val HANDOFF_SUPPRESSION_COOLDOWN_MS: Long = 15_000L
         private const val MANUAL_DISCONNECT_SUPPRESS_MS: Long = 10_000L
         private const val CDM_PRESENCE_BOOST_MS: Long = 8_000L
@@ -1148,6 +1186,44 @@ class MicStreamLeaseCoordinator(
             true
         }
     }
+}
+
+internal suspend fun runConnectOrAttachAudio(
+    stateMachine: ConnectionStateMachine,
+    reconciler: ApodsStateReconciler,
+    isAudioConnected: suspend () -> Boolean,
+    connectAudio: suspend () -> ProfileResult,
+    currentTier: () -> ProfileDriverTier,
+    transportFactory: () -> AacpTransport
+): ProfileResult {
+    val currentPhase = stateMachine.connectionPhase.value
+    if (currentPhase == ConnectionPhase.READY ||
+        currentPhase == ConnectionPhase.HANDSHAKING ||
+        currentPhase == ConnectionPhase.CONNECTING_AACP
+    ) {
+        if (isAudioConnected()) {
+            return ProfileResult.Connected(currentTier())
+        }
+        val audioResult = connectAudio()
+        reconciler.setProfileDriverTier(currentTier())
+        when (audioResult) {
+            is ProfileResult.Connected -> reconciler.setErrorBanner(null)
+            ProfileResult.NeedsUserPrompt -> {
+                reconciler.setErrorBanner("Enable Companion Device pairing or Shizuku to auto-connect audio")
+            }
+            is ProfileResult.Failed -> reconciler.setErrorBanner(audioResult.reason)
+            is ProfileResult.Disconnected -> Unit
+        }
+        return audioResult
+    }
+
+    return runAudioConnectAttempt(
+        stateMachine = stateMachine,
+        reconciler = reconciler,
+        connectAudio = connectAudio,
+        currentTier = currentTier,
+        transportFactory = transportFactory
+    )
 }
 
 internal suspend fun runAudioConnectAttempt(

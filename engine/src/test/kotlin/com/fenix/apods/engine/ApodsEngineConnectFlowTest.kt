@@ -112,4 +112,67 @@ class ApodsEngineConnectFlowTest {
         runCurrent()
         observeJob.cancel()
     }
+
+    @Test
+    fun testBareIncomingAclStartingAacpStillAttachesAudioProfilesWithoutDroppingAacp() = runTest {
+        val clock = MonotonicClock { testScheduler.currentTime }
+        val reconciler = ApodsStateReconciler(clock = clock)
+        val stateMachine = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val observeJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            stateMachine.connectionPhase.collect { phase ->
+                reconciler.onConnectionPhaseChanged(phase)
+            }
+        }
+
+        // Simulate AirPods initiating a bare Classic ACL -> startSession puts AACP in HANDSHAKING
+        // while A2DP/HFP is still disconnected.
+        val activeTransport = FakeTransport()
+        stateMachine.startSession { activeTransport }
+        runCurrent()
+        assertEquals(ConnectionPhase.HANDSHAKING, stateMachine.connectionPhase.value)
+
+        var connectAudioCalls = 0
+        var a2dpConnected = false
+        val attachResult = runConnectOrAttachAudio(
+            stateMachine = stateMachine,
+            reconciler = reconciler,
+            isAudioConnected = { a2dpConnected },
+            connectAudio = {
+                connectAudioCalls++
+                a2dpConnected = true
+                ProfileResult.Connected(ProfileDriverTier.DIRECT_CDM)
+            },
+            currentTier = { ProfileDriverTier.DIRECT_CDM },
+            transportFactory = { FakeTransport() }
+        )
+        runCurrent()
+
+        assertEquals(1, connectAudioCalls)
+        assertEquals(ProfileResult.Connected(ProfileDriverTier.DIRECT_CDM), attachResult)
+        // Active AACP transport must stay alive (not torn down) while audio attaches.
+        assertEquals(true, activeTransport.isConnected)
+        assertEquals(ConnectionPhase.HANDSHAKING, stateMachine.connectionPhase.value)
+
+        // Second call when A2DP is already connected is a clean no-op.
+        val secondResult = runConnectOrAttachAudio(
+            stateMachine = stateMachine,
+            reconciler = reconciler,
+            isAudioConnected = { a2dpConnected },
+            connectAudio = {
+                connectAudioCalls++
+                ProfileResult.Connected(ProfileDriverTier.DIRECT_CDM)
+            },
+            currentTier = { ProfileDriverTier.DIRECT_CDM },
+            transportFactory = { FakeTransport() }
+        )
+        assertEquals(1, connectAudioCalls)
+        assertEquals(ProfileResult.Connected(ProfileDriverTier.DIRECT_CDM), secondResult)
+
+        stateMachine.disconnect()
+        runCurrent()
+        observeJob.cancel()
+    }
 }

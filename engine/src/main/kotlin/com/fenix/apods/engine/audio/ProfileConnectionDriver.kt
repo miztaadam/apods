@@ -50,6 +50,7 @@ sealed interface ProfileResult {
 interface ProfileConnectionDriver {
     suspend fun connectAudio(device: BluetoothDevice): ProfileResult
     suspend fun disconnectAudio(device: BluetoothDevice): ProfileResult
+    suspend fun isAudioConnected(device: BluetoothDevice): Boolean = false
     fun currentTier(): ProfileDriverTier
 }
 
@@ -89,6 +90,20 @@ class AndroidProfileConnectionDriver(
 
     override suspend fun disconnectAudio(device: BluetoothDevice): ProfileResult =
         executeProfileAction(device = device, connect = false)
+
+    @SuppressLint("MissingPermission")
+    override suspend fun isAudioConnected(device: BluetoothDevice): Boolean = withContext(ioDispatcher) {
+        if (!hasBluetoothConnectPermission()) return@withContext false
+        val a2dpProxy = getProfileProxy(BluetoothProfile.A2DP) as? BluetoothA2dp ?: return@withContext false
+        try {
+            val state = a2dpProxy.getConnectionState(device)
+            state == BluetoothProfile.STATE_CONNECTED || state == BluetoothProfile.STATE_CONNECTING
+        } catch (_: SecurityException) {
+            false
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     fun close() {
         closed = true
