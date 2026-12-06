@@ -145,7 +145,7 @@ fun PodsScreen(
             item(key = "setup_callout", contentType = "callout") {
                 ApodsCard(
                     onClick = onOpenOnboarding,
-                    shape = RoundedCornerShape(20.dp),
+                    shape = MaterialTheme.shapes.large,
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                     borderBrush = Brush.verticalGradient(
@@ -299,7 +299,7 @@ private fun UnifiedHeroStageCard(
     val bleRssiDbm = snapshot.bleRssiDbm
     val statusColor = when (phase) {
         ConnectionPhase.READY -> semanticGreen
-        ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
+        ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.primary
         ConnectionPhase.CONNECTING_AUDIO,
         ConnectionPhase.CONNECTING_AACP,
         ConnectionPhase.HANDSHAKING,
@@ -317,7 +317,7 @@ private fun UnifiedHeroStageCard(
     }
     val dividerColor = MaterialTheme.colorScheme.outlineVariant
 
-    ApodsCard(shape = RoundedCornerShape(26.dp)) {
+    ApodsCard(shape = MaterialTheme.shapes.extraLarge) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -354,7 +354,7 @@ private fun UnifiedHeroStageCard(
                                 modifier = if (canSwitchDevice) {
                                     Modifier
                                         .heightIn(min = 48.dp)
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(MaterialTheme.shapes.small)
                                         .clickable { menuExpanded = true }
                                         .padding(end = 4.dp)
                                 } else {

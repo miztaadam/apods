@@ -214,7 +214,7 @@ fun <T> ApodsSegmentedControl(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = MaterialTheme.shapes.medium,
         color = trackColor,
         border = BorderStroke(1.dp, rememberSpecularBorderBrush())
     ) {
@@ -284,7 +284,7 @@ fun <T> ApodsSegmentedControl(
                             scaleX = s
                             scaleY = s
                         }
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .clickable(
                             interactionSource = interactionSource,
                             indication = null,

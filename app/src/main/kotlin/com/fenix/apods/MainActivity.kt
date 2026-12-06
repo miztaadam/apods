@@ -103,6 +103,7 @@ import com.fenix.apods.ui.theme.LocalApodsDarkTheme
 import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.rememberSpecularBorderBrush
 import com.fenix.apods.viewmodel.ApodsViewModel
+import kotlinx.coroutines.flow.first
 
 private enum class TopTab(
     val route: String,
@@ -398,12 +399,13 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun ApodsRoot(
+internal fun ApodsRoot(
     viewModel: ApodsViewModel,
     setupComplete: Boolean,
     pendingExtraRoute: String?,
     onConsumedExtraRoute: () -> Unit,
-    onOpenOnboarding: () -> Unit
+    onOpenOnboarding: () -> Unit,
+    startTabRoute: String = TopTab.PODS.route
 ) {
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -418,6 +420,8 @@ private fun ApodsRoot(
             TopTab.entries.any { it.route == targetRoute } ||
             registeredTools.values.any { it.route == targetRoute }
         if (isKnownRoute) {
+            // The NavHost sets its graph during the first composition; navigating before that throws.
+            navController.currentBackStackEntryFlow.first()
             navController.navigate(targetRoute) {
                 launchSingleTop = true
             }
@@ -453,7 +457,8 @@ private fun ApodsRoot(
 
             NavHost(
                 navController = navController,
-                startDestination = TopTab.PODS.route,
+                startDestination = startTabRoute.takeIf { route -> TopTab.entries.any { it.route == route } }
+                    ?: TopTab.PODS.route,
                 enterTransition = {
                     fadeIn(tween(durationMillis = if (reducedMotion) 0 else 180))
                 },
@@ -623,7 +628,7 @@ private fun FloatingPillDock(
 
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(30.dp),
+        shape = MaterialTheme.shapes.extraLarge,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
         border = BorderStroke(1.dp, rememberSpecularBorderBrush()),
         shadowElevation = 14.dp
@@ -691,7 +696,7 @@ private fun FloatingPillDock(
                             scaleX = s
                             scaleY = s
                         }
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(MaterialTheme.shapes.extraLarge)
                         .clickable(
                             interactionSource = interactionSource,
                             indication = null,

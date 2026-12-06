@@ -155,7 +155,7 @@ fun BatteryRingGauge(
     }
     val ringHighlight = when {
         level == null -> MaterialTheme.colorScheme.outline
-        isCharging -> ApodsColors.AccentCyan
+        isCharging -> MaterialTheme.colorScheme.secondary
         level <= 10 -> Color(0xFFFF7870)
         level <= 25 -> Color(0xFFFFCA5A)
         else -> Color(0xFF6EF090)

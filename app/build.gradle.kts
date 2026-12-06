@@ -13,6 +13,9 @@ val keystoreProps = Properties().apply {
     }
 }
 
+// ./gradlew :app:testDebugUnitTest -PapodsThemeScreenshots writes every theme to build/outputs/theme-screenshots.
+val writeThemeScreenshots = providers.gradleProperty("apodsThemeScreenshots").isPresent
+
 android {
     namespace = "com.fenix.apods"
     compileSdk {
@@ -62,6 +65,16 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // The theme screenshot test draws real Compose UI under Robolectric.
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all { test ->
+            if (writeThemeScreenshots) {
+                test.systemProperty("apods.themeScreenshots", "true")
+                test.jvmArgs("--add-opens=java.base/jdk.internal.access=ALL-UNNAMED")
+            } else {
+                test.exclude("**/ThemeScreenshotTest*")
+            }
+        }
     }
 }
 
@@ -105,4 +118,5 @@ dependencies {
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
 }

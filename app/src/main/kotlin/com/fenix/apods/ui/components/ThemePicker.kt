@@ -1,0 +1,185 @@
+package com.fenix.apods.ui.components
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.fenix.apods.ui.theme.ApodsThemeStore
+import com.fenix.apods.ui.theme.ApodsThemeStyle
+import com.fenix.apods.ui.theme.LocalApodsDarkTheme
+import com.fenix.apods.ui.theme.LocalApodsThemeStyle
+import com.fenix.apods.ui.theme.preview
+
+/** Settings card that lets the user pick one of the app's themes. The choice applies at once. */
+@Composable
+fun ThemePickerCard(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val current = LocalApodsThemeStyle.current
+    ApodsCard(modifier = modifier) {
+        Column(modifier = Modifier.padding(vertical = 16.dp)) {
+            Text(
+                text = "Theme",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+            Text(
+                text = current.tagline,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ApodsThemeStyle.entries.forEach { style ->
+                    ThemeTile(
+                        style = style,
+                        selected = style == current,
+                        onSelect = { ApodsThemeStore.setStyle(context, style) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemeTile(
+    style: ApodsThemeStyle,
+    selected: Boolean,
+    onSelect: () -> Unit
+) {
+    val context = LocalContext.current
+    val dark = LocalApodsDarkTheme.current
+    val preview = remember(style, dark, context) { style.preview(context, dark) }
+    val haptic = LocalHapticFeedback.current
+    val ringColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        label = "themeTileRing"
+    )
+    val tileShape = RoundedCornerShape(16.dp)
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .width(60.dp)
+            .clip(tileShape)
+            .selectable(
+                selected = selected,
+                role = Role.RadioButton,
+                onClick = {
+                    if (!selected) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect()
+                }
+            )
+            .padding(vertical = 4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(width = 56.dp, height = 76.dp)
+                .border(BorderStroke(if (selected) 2.dp else 1.dp, ringColor), tileShape)
+                .padding(4.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(preview.background)
+        ) {
+            // A tiny card with an accent dot and bar, drawn in the theme's own colours.
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(6.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(preview.surface)
+                    .padding(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(preview.primary)
+                )
+                Spacer(modifier = Modifier.height(5.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(preview.secondary)
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(0.6f)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(preview.primary.copy(alpha = 0.45f))
+                )
+            }
+            if (selected) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(5.dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(preview.primary)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = preview.background,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = style.displayName,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            maxLines = 1
+        )
+    }
+}

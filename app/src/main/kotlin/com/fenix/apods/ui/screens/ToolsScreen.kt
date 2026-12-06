@@ -34,6 +34,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -178,7 +179,7 @@ fun ToolsScreen(
                 ) {
                     SquircleIconBadge(
                         icon = Icons.Rounded.BugReport,
-                        accent = ApodsColors.AccentBlue,
+                        accent = MaterialTheme.colorScheme.primary,
                         size = 42.dp
                     )
                     Spacer(modifier = Modifier.width(14.dp))
@@ -223,7 +224,7 @@ fun ToolsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         SquircleIconBadge(
                             icon = Icons.Rounded.DriveFileRenameOutline,
-                            accent = ApodsColors.AccentCyan,
+                            accent = MaterialTheme.colorScheme.secondary,
                             size = 36.dp
                         )
                         Spacer(modifier = Modifier.width(10.dp))
@@ -241,7 +242,7 @@ fun ToolsScreen(
                         onValueChange = { renameText = it },
                         singleLine = true,
                         label = { Text("Device Name") },
-                        shape = RoundedCornerShape(16.dp),
+                        shape = MaterialTheme.shapes.medium,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(10.dp))
@@ -412,7 +413,7 @@ private fun SquircleIconBadge(
     accent: Color,
     size: androidx.compose.ui.unit.Dp
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = MaterialTheme.shapes.medium
     Box(
         modifier = Modifier
             .size(size)
@@ -522,11 +523,13 @@ private fun MetadataRow(label: String, value: String) {
     }
 }
 
+@Composable
+@ReadOnlyComposable
 private fun extraToolAccent(id: ExtraSlotId): Color = when (id) {
     ExtraSlotId.HEART_RATE -> ApodsColors.HeartCrimson
     ExtraSlotId.LIVE_TRANSLATION -> ApodsColors.TranslateIndigo
     ExtraSlotId.FIND_MY -> ApodsColors.ReadyGreen
     ExtraSlotId.GESTURES_POSTURE -> ApodsColors.WarningAmber
     ExtraSlotId.CAMERA_REMOTE -> ApodsColors.CameraViolet
-    else -> ApodsColors.AccentBlue
+    else -> MaterialTheme.colorScheme.primary
 }

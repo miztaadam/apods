@@ -149,19 +149,19 @@ fun AirPodsVectorArt(
         ConnectionPhase.CONNECTING_AACP,
         ConnectionPhase.HANDSHAKING,
         ConnectionPhase.RECONNECTING -> ApodsColors.WarningAmber
-        ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
+        ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.primary
         ConnectionPhase.DISCONNECTED -> Color(0xFF64748B)
     }
     val ledColor = when {
         caseChargeStatus == ChargeStatus.CHARGING -> ApodsColors.WarningAmber
         connectionPhase == ConnectionPhase.READY -> ApodsColors.ReadyGreen
-        connectionPhase == ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
+        connectionPhase == ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
     }
     val inEarRingColor = if (connectionPhase == ConnectionPhase.READY) {
         ApodsColors.ReadyGreen
     } else {
-        ApodsColors.AccentBlue
+        MaterialTheme.colorScheme.primary
     }
     val budOutlineColor = if (isDark) {
         MaterialTheme.colorScheme.outline.copy(alpha = 0.30f)

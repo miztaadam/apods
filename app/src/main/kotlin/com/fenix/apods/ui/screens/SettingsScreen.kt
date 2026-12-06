@@ -39,6 +39,7 @@ import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.ui.ExtraInlineSlot
 import com.fenix.apods.ui.ExtraSlotId
+import com.fenix.apods.ui.components.ThemePickerCard
 import com.fenix.apods.ui.components.ApodsCard
 import com.fenix.apods.ui.components.ApodsScreenHeader
 import com.fenix.apods.ui.components.ApodsSectionLabel
@@ -130,6 +131,14 @@ fun SettingsScreen(
                     onDismiss = onDismissNotice
                 )
             }
+        }
+
+        item(key = "appearance_section_label", contentType = "section_label") {
+            ApodsSectionLabel(text = "Appearance")
+        }
+
+        item(key = "theme_picker", contentType = "settings_card") {
+            ThemePickerCard()
         }
 
         item(key = "stem_section_label", contentType = "section_label") {

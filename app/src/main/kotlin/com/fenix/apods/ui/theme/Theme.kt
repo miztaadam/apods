@@ -2,84 +2,27 @@ package com.fenix.apods.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 
 val LocalApodsDarkTheme = staticCompositionLocalOf { true }
 
-private val ApodsDarkColorScheme = darkColorScheme(
-    primary = ApodsColors.AccentBlue,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFF0D2E57),
-    onPrimaryContainer = Color(0xFFD6E9FF),
-    secondary = ApodsColors.AccentCyan,
-    onSecondary = Color(0xFF00202C),
-    secondaryContainer = Color(0xFF122C3B),
-    onSecondaryContainer = Color(0xFFC5EEFF),
-    tertiary = ApodsColors.ReadyGreen,
-    onTertiary = Color(0xFF00290C),
-    tertiaryContainer = Color(0xFF0F351B),
-    onTertiaryContainer = Color(0xFFC4FAD0),
-    background = ApodsColors.DarkBackground,
-    onBackground = ApodsColors.DarkOnSurface,
-    surface = ApodsColors.DarkSurface,
-    onSurface = ApodsColors.DarkOnSurface,
-    surfaceVariant = ApodsColors.DarkSurfaceElevated,
-    onSurfaceVariant = ApodsColors.DarkOnSurfaceMuted,
-    surfaceContainerLowest = ApodsColors.DarkBackground,
-    surfaceContainerLow = ApodsColors.DarkSurface,
-    surfaceContainer = ApodsColors.DarkSurfaceElevated,
-    surfaceContainerHigh = ApodsColors.DarkSurfaceContainerHigh,
-    surfaceContainerHighest = ApodsColors.DarkSurfaceContainerHighest,
-    outline = ApodsColors.DarkOutline,
-    outlineVariant = Color(0xFF1E2534),
-    error = ApodsColors.ErrorRed,
-    onError = Color.White,
-    errorContainer = ApodsColors.ErrorContainerDark,
-    onErrorContainer = Color(0xFFFFDAD6)
-)
+/** The theme the UI is drawn in. */
+val LocalApodsThemeStyle = staticCompositionLocalOf { ApodsThemeStyle.DEFAULT }
 
-private val ApodsLightColorScheme = lightColorScheme(
-    primary = ApodsColors.AccentBlueLight,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFDCEBFF),
-    onPrimaryContainer = Color(0xFF00295C),
-    secondary = ApodsColors.AccentCyanLight,
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFD3F1FF),
-    onSecondaryContainer = Color(0xFF002C3C),
-    tertiary = ApodsColors.ReadyGreenLight,
-    onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFD7F7DF),
-    onTertiaryContainer = Color(0xFF083915),
-    background = ApodsColors.LightBackground,
-    onBackground = ApodsColors.LightOnSurface,
-    surface = ApodsColors.LightSurface,
-    onSurface = ApodsColors.LightOnSurface,
-    surfaceVariant = ApodsColors.LightSurfaceElevated,
-    onSurfaceVariant = ApodsColors.LightOnSurfaceMuted,
-    surfaceContainerLowest = Color.White,
-    surfaceContainerLow = ApodsColors.LightBackground,
-    surfaceContainer = ApodsColors.LightSurface,
-    surfaceContainerHigh = ApodsColors.LightSurfaceElevated,
-    surfaceContainerHighest = ApodsColors.LightSurfaceContainerHigh,
-    outline = ApodsColors.LightOutline,
-    outlineVariant = Color(0xFFDCE3EE),
-    error = Color(0xFFD92D20),
-    onError = Color.White,
-    errorContainer = ApodsColors.ErrorContainerLight,
-    onErrorContainer = Color(0xFF7A120E)
-)
+/** The edge brush for cards in the current theme. */
+val LocalApodsCardBorder = staticCompositionLocalOf<Brush> { specularBorderBrush(true) }
 
 /**
  * Vertical specular border brush mimicking machined anodized aluminum in dark mode and
- * crisp cool porcelain edge definition in light mode.
+ * crisp cool porcelain edge definition in light mode. This is the Obsidian card edge.
  */
 fun specularBorderBrush(isDark: Boolean): Brush = if (isDark) {
     Brush.verticalGradient(
@@ -97,11 +40,9 @@ fun specularBorderBrush(isDark: Boolean): Brush = if (isDark) {
     )
 }
 
+/** The card edge for the current theme. */
 @Composable
-fun rememberSpecularBorderBrush(): Brush {
-    val isDark = LocalApodsDarkTheme.current
-    return remember(isDark) { specularBorderBrush(isDark) }
-}
+fun rememberSpecularBorderBrush(): Brush = LocalApodsCardBorder.current
 
 @Composable
 fun apodsSemanticGreen(): Color =
@@ -111,21 +52,40 @@ fun apodsSemanticGreen(): Color =
 fun apodsSemanticAmber(): Color =
     if (LocalApodsDarkTheme.current) ApodsColors.WarningAmber else ApodsColors.WarningAmberLight
 
+/** The theme's second accent, used for charging and other "in progress" states. */
 @Composable
-fun apodsSemanticCyan(): Color =
-    if (LocalApodsDarkTheme.current) ApodsColors.AccentCyan else ApodsColors.AccentCyanLight
+fun apodsSemanticCyan(): Color = MaterialTheme.colorScheme.secondary
+
+/** The theme picked in Settings, kept in step with the saved choice. */
+@Composable
+fun rememberApodsThemeStyle(): ApodsThemeStyle {
+    val context = LocalContext.current
+    val flow = remember(context) { ApodsThemeStore.style(context) }
+    val style by flow.collectAsState()
+    return style
+}
 
 @Composable
 fun ApodsTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
+    style: ApodsThemeStyle = rememberApodsThemeStyle(),
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) ApodsDarkColorScheme else ApodsLightColorScheme
-    CompositionLocalProvider(LocalApodsDarkTheme provides darkTheme) {
+    val context = LocalContext.current
+    val colorScheme = remember(style, darkTheme, context) { style.colorScheme(context, darkTheme) }
+    val cardBorder = remember(style, darkTheme, colorScheme) { style.cardBorderBrush(darkTheme, colorScheme) }
+    val shapes = remember(style) { style.shapes() }
+    val typography = remember(style) { style.typography() }
+    CompositionLocalProvider(
+        LocalApodsDarkTheme provides darkTheme,
+        LocalApodsThemeStyle provides style,
+        LocalApodsCardBorder provides cardBorder
+    ) {
         ProvideApodsMotion {
             MaterialTheme(
                 colorScheme = colorScheme,
-                typography = ApodsTypography,
+                shapes = shapes,
+                typography = typography,
                 content = content
             )
         }

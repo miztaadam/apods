@@ -1,5 +1,7 @@
 package com.fenix.apods.extras.heartrate
 
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.runtime.ReadOnlyComposable
 import android.content.Context
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -116,7 +118,8 @@ import kotlin.math.roundToInt
 private val HeartRed = Color(0xFFFF375F)
 private val ReadyGreen = Color(0xFF30D158)
 private val WarningAmber = Color(0xFFFF9F0A)
-private val CardCornerShape = RoundedCornerShape(24.dp)
+private val CardCornerShape: Shape
+    @Composable @ReadOnlyComposable get() = MaterialTheme.shapes.extraLarge
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -470,7 +473,7 @@ private fun HeartRateStatusBanner(
     ) {
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
+            shape = MaterialTheme.shapes.medium,
             color = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(
@@ -699,7 +702,7 @@ private fun LiveHeartRateHeroCard(
                 onClick = onToggleMonitoring,
                 enabled = buttonEnabled,
                 interactionSource = buttonInteraction,
-                shape = RoundedCornerShape(16.dp),
+                shape = MaterialTheme.shapes.medium,
                 colors = if (isMonitoring) {
                     ButtonDefaults.buttonColors(
                         containerColor = heartAccent,
@@ -839,7 +842,7 @@ private fun HeartRateSparkline(
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f) }
 
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             1.dp,
@@ -1007,7 +1010,7 @@ private fun SessionMetricPill(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(14.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(
             1.dp,
@@ -1157,7 +1160,7 @@ private fun HealthConnectCard(
             FilledTonalButton(
                 onClick = onGrantOrSync,
                 enabled = !isBusy && (!available || !granted || unsyncedCount > 0),
-                shape = RoundedCornerShape(14.dp),
+                shape = MaterialTheme.shapes.medium,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 46.dp)

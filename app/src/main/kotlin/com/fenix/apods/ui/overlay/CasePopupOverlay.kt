@@ -327,7 +327,7 @@ private fun CasePopupCard(
         snapshot.connectionPhase == ConnectionPhase.RECONNECTING
     val glowAccent = when (snapshot.connectionPhase) {
         ConnectionPhase.READY -> ApodsColors.ReadyGreen
-        ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
+        ConnectionPhase.BLE_NEARBY -> MaterialTheme.colorScheme.primary
         ConnectionPhase.CONNECTING_AUDIO,
         ConnectionPhase.CONNECTING_AACP,
         ConnectionPhase.HANDSHAKING,
@@ -398,7 +398,7 @@ private fun CasePopupCard(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
                 ) { /* consume clicks inside card */ },
-            shape = RoundedCornerShape(30.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, rememberSpecularBorderBrush()),
             shadowElevation = 18.dp

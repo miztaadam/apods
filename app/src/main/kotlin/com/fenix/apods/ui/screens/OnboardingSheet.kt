@@ -352,7 +352,7 @@ private fun ChecklistRow(
     }
 
     ApodsCard(
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         borderBrush = borderBrush
     ) {

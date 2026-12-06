@@ -125,7 +125,7 @@ fun DiagnosticsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item(key = "diag_summary", contentType = "summary") {
-                ApodsCard(shape = RoundedCornerShape(20.dp)) {
+                ApodsCard(shape = MaterialTheme.shapes.large) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(
                             text = "Phase: ${snapshot.connectionPhase.name} · Driver: ${snapshot.profileDriverTier.name}",
@@ -152,7 +152,7 @@ fun DiagnosticsScreen(
 
             if (filteredPackets.isEmpty()) {
                 item(key = "diag_empty", contentType = "empty") {
-                    ApodsCard(shape = RoundedCornerShape(20.dp)) {
+                    ApodsCard(shape = MaterialTheme.shapes.large) {
                         Text(
                             text = "No AACP packets captured yet. Connect AirPods to inspect live TX/RX traffic.",
                             style = MaterialTheme.typography.bodyMedium,
@@ -181,8 +181,8 @@ fun DiagnosticsScreen(
 private fun PacketRow(entry: PacketLogEntry) {
     val isTx = entry.direction == PacketDirection.TX
     val rxGreen = apodsSemanticGreen()
-    val badgeColor = if (isTx) ApodsColors.AccentBlue else rxGreen
-    ApodsCard(shape = RoundedCornerShape(16.dp)) {
+    val badgeColor = if (isTx) MaterialTheme.colorScheme.primary else rxGreen
+    ApodsCard(shape = MaterialTheme.shapes.medium) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
