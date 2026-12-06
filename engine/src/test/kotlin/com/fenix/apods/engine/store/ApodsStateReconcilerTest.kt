@@ -70,6 +70,86 @@ class ApodsStateReconcilerTest {
     }
 
     @Test
+    fun budsAdvertCaseLevelIsLastKnownWhileBudsAreOutAndLidClosed() {
+        val reconciler = ApodsStateReconciler(clock = FakeMonotonicClock())
+        reconciler.setTargetDevice("AA:BB:CC:DD:EE:FF", "Alex's Pro 3")
+
+        // Both buds in ears, lid closed: the buds still advertise the case level they last saw.
+        val budsAd = BleAdResult(
+            batteries = listOf(
+                BatteryReading(PodComponent.LEFT, 77, ChargeStatus.DISCHARGING, DataSource.BLE_BUDS, 1_000L),
+                BatteryReading(PodComponent.RIGHT, 77, ChargeStatus.DISCHARGING, DataSource.BLE_BUDS, 1_000L),
+                BatteryReading(PodComponent.CASE, 85, ChargeStatus.DISCHARGING, DataSource.BLE_BUDS, 1_000L)
+            ),
+            leftInEar = true,
+            rightInEar = true,
+            lidOpen = false,
+            primaryIsLeft = true,
+            modelId = 0x2720,
+            source = DataSource.BLE_BUDS
+        )
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", budsAd, smoothedRssiDbm = -50)
+        assertEquals(85, reconciler.snapshot.value.caseBattery?.level)
+        assertTrue(reconciler.snapshot.value.caseBatteryIsLastKnown)
+
+        // The case's own advert with the lid open is a live reading.
+        val caseAd = BleAdResult(
+            batteries = listOf(
+                BatteryReading(PodComponent.CASE, 84, ChargeStatus.DISCHARGING, DataSource.BLE_CASE, 1_000L)
+            ),
+            leftInEar = null,
+            rightInEar = null,
+            lidOpen = true,
+            primaryIsLeft = null,
+            modelId = null,
+            source = DataSource.BLE_CASE
+        )
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", caseAd, smoothedRssiDbm = -50)
+        assertEquals(84, reconciler.snapshot.value.caseBattery?.level)
+        assertFalse(reconciler.snapshot.value.caseBatteryIsLastKnown)
+    }
+
+    @Test
+    fun caseAdvertReadingBecomesLastKnownWhenCaseGoesQuietButBudsStayNearby() {
+        val clock = FakeMonotonicClock(elapsedMs = 1_000L)
+        val reconciler = ApodsStateReconciler(clock = clock, bleStaleTimeoutMs = 5_000L)
+        reconciler.setTargetDevice("AA:BB:CC:DD:EE:FF", "Alex's Pro 3")
+
+        val caseAd = BleAdResult(
+            batteries = listOf(
+                BatteryReading(PodComponent.CASE, 85, ChargeStatus.DISCHARGING, DataSource.BLE_CASE, 1_000L)
+            ),
+            leftInEar = null,
+            rightInEar = null,
+            lidOpen = false,
+            primaryIsLeft = null,
+            modelId = null,
+            source = DataSource.BLE_CASE
+        )
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", caseAd, smoothedRssiDbm = -50)
+        assertFalse(reconciler.snapshot.value.caseBatteryIsLastKnown)
+
+        // The case leaves range; the buds keep advertising without a case level.
+        clock.elapsedMs = 7_000L
+        val budsAd = BleAdResult(
+            batteries = listOf(
+                BatteryReading(PodComponent.LEFT, 76, ChargeStatus.DISCHARGING, DataSource.BLE_BUDS, 7_000L)
+            ),
+            leftInEar = true,
+            rightInEar = true,
+            lidOpen = false,
+            primaryIsLeft = true,
+            modelId = 0x2720,
+            source = DataSource.BLE_BUDS
+        )
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", budsAd, smoothedRssiDbm = -50)
+        reconciler.onBleTick()
+
+        assertEquals(85, reconciler.snapshot.value.caseBattery?.level)
+        assertTrue(reconciler.snapshot.value.caseBatteryIsLastKnown)
+    }
+
+    @Test
     fun seededCaseReadingIsLastKnownUntilLiveReadingArrives() {
         val reconciler = ApodsStateReconciler(clock = FakeMonotonicClock())
         reconciler.seedLastKnownCaseBattery(caseReading(85, ChargeStatus.DISCHARGING))

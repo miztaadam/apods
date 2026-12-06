@@ -284,6 +284,13 @@ class ApodsStateReconciler(
                 current.rightPlacement
             }
 
+            // The buds' own advert repeats the case level they last saw. With both buds out of the case
+            // and the lid closed that is a remembered value, not a live case reading.
+            val caseFromBudsMemory = bleCase != null && bleCase.source == DataSource.BLE_BUDS &&
+                !nextLidOpen &&
+                nextLeftPlacement != EarPlacement.IN_CASE &&
+                nextRightPlacement != EarPlacement.IN_CASE
+
             val nextPhase = if (current.connectionPhase == ConnectionPhase.DISCONNECTED) {
                 ConnectionPhase.BLE_NEARBY
             } else {
@@ -296,7 +303,11 @@ class ApodsStateReconciler(
                 leftBattery = nextLeftBattery,
                 rightBattery = nextRightBattery,
                 caseBattery = nextCaseBattery,
-                caseBatteryIsLastKnown = if (nextCaseBattery !== current.caseBattery) false else current.caseBatteryIsLastKnown,
+                caseBatteryIsLastKnown = if (nextCaseBattery !== current.caseBattery) {
+                    caseFromBudsMemory
+                } else {
+                    current.caseBatteryIsLastKnown
+                },
                 lidOpen = nextLidOpen,
                 leftPlacement = nextLeftPlacement,
                 rightPlacement = nextRightPlacement,
@@ -378,6 +389,14 @@ class ApodsStateReconciler(
     fun onBleTick() {
         synchronized(lock) {
             val current = _snapshot.value
+            val case = current.caseBattery
+            if (case != null && !current.caseBatteryIsLastKnown && case.source == DataSource.BLE_CASE &&
+                (clock.elapsedRealtimeMs() - case.timestampElapsedMs) > bleStaleTimeoutMs
+            ) {
+                // The case stopped advertising (out of range) while the buds keep the BLE link fresh.
+                _snapshot.value = current.copy(caseBatteryIsLastKnown = true)
+                return
+            }
             val lastSeen = current.bleLastSeenElapsedMs ?: return
             if ((clock.elapsedRealtimeMs() - lastSeen) > bleStaleTimeoutMs) {
                 val nextPhase = if (current.connectionPhase == ConnectionPhase.BLE_NEARBY) {
