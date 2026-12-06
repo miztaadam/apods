@@ -73,6 +73,19 @@ fun rememberApodsThemeStyle(): ApodsThemeStyle {
     return style
 }
 
+/** The System / Light / Dark choice from Settings, kept in step with the saved value. */
+@Composable
+fun rememberApodsAppearance(): ApodsAppearance {
+    val context = LocalContext.current
+    val flow = remember(context) { ApodsThemeStore.appearance(context) }
+    val appearance by flow.collectAsState()
+    return appearance
+}
+
+/** Whether the app should draw dark: the Settings choice, or the phone's setting for System. */
+@Composable
+fun rememberApodsDarkTheme(): Boolean = rememberApodsAppearance().isDark(isSystemInDarkTheme())
+
 /**
  * Keeps the status and navigation bar icons readable. They follow the system setting by default,
  * which is wrong when a theme stays dark while the phone is in light mode.
@@ -135,7 +148,7 @@ private fun animateColorScheme(target: ColorScheme): ColorScheme {
 
 @Composable
 fun ApodsTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = rememberApodsDarkTheme(),
     style: ApodsThemeStyle = rememberApodsThemeStyle(),
     content: @Composable () -> Unit
 ) {

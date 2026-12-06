@@ -44,18 +44,29 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.fenix.apods.ui.theme.ApodsAppearance
 import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.ApodsThemeStore
 import com.fenix.apods.ui.theme.ApodsThemeStyle
+import com.fenix.apods.ui.theme.LocalApodsDarkTheme
 import com.fenix.apods.ui.theme.LocalApodsThemeStyle
 import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.preview
+import com.fenix.apods.ui.theme.rememberApodsAppearance
 
 /** Settings card that lets the user pick one of the app's themes. The choice applies at once. */
 @Composable
 fun ThemePickerCard(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val current = LocalApodsThemeStyle.current
+    val appearance = rememberApodsAppearance()
+    // Preview each theme in the mode it would open in. Midnight forces dark on the screen, so while
+    // it is selected work the mode out from the choice and the phone instead.
+    val previewDark = if (current.alwaysDark) {
+        appearance.isDark(isSystemInDarkTheme())
+    } else {
+        LocalApodsDarkTheme.current
+    }
     ApodsCard(modifier = modifier) {
         Column(modifier = Modifier.padding(vertical = 16.dp)) {
             Text(
@@ -82,11 +93,38 @@ fun ThemePickerCard(modifier: Modifier = Modifier) {
                     ThemeTile(
                         style = style,
                         selected = style == current,
+                        dark = previewDark || style.alwaysDark,
                         onSelect = { ApodsThemeStore.setStyle(context, style) },
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(
+                text = "Mode",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+            Text(
+                text = when {
+                    current.alwaysDark -> "${current.displayName} is always dark"
+                    appearance == ApodsAppearance.SYSTEM -> "Follows your phone’s light or dark setting"
+                    else -> "Always ${appearance.displayName.lowercase()}, whatever your phone is set to"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            ApodsSegmentedControl(
+                options = ApodsAppearance.entries,
+                selected = appearance,
+                labelFor = { it.displayName },
+                onSelect = { ApodsThemeStore.setAppearance(context, it) },
+                enabled = !current.alwaysDark,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
         }
     }
 }
@@ -95,12 +133,11 @@ fun ThemePickerCard(modifier: Modifier = Modifier) {
 private fun ThemeTile(
     style: ApodsThemeStyle,
     selected: Boolean,
+    dark: Boolean,
     onSelect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    // Show each theme as it would look on this phone, not in the current theme's mode.
-    val dark = isSystemInDarkTheme() || style.alwaysDark
     val preview = remember(style, dark, context) { style.preview(context, dark) }
     val haptic = LocalHapticFeedback.current
     val ringColor by animateColorAsState(

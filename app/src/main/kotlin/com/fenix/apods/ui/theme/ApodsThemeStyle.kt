@@ -1,5 +1,6 @@
 package com.fenix.apods.ui.theme
 
+import android.app.UiModeManager
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,13 +46,38 @@ enum class ApodsThemeStyle(
     }
 }
 
+/** Whether the app follows the phone's light or dark setting or keeps to one of them. */
+enum class ApodsAppearance(val displayName: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark");
+
+    /** Whether to draw dark, given whether the phone itself is in dark mode. */
+    fun isDark(systemDark: Boolean): Boolean = when (this) {
+        SYSTEM -> systemDark
+        LIGHT -> false
+        DARK -> true
+    }
+
+    companion object {
+        val DEFAULT = SYSTEM
+
+        fun fromKey(key: String?): ApodsAppearance =
+            entries.firstOrNull { it.name == key } ?: DEFAULT
+    }
+}
+
 /** Holds the chosen theme for the whole process, so every window that draws Apods UI follows it. */
 object ApodsThemeStore {
     private const val PREFS_NAME = "apods_ui_prefs"
     private const val KEY_APP_THEME = "app_theme"
+    private const val KEY_APPEARANCE = "app_appearance"
 
     @Volatile
     private var state: MutableStateFlow<ApodsThemeStyle>? = null
+
+    @Volatile
+    private var appearanceState: MutableStateFlow<ApodsAppearance>? = null
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -68,6 +94,40 @@ object ApodsThemeStore {
     fun setStyle(context: Context, style: ApodsThemeStyle) {
         prefs(context).edit().putString(KEY_APP_THEME, style.name).apply()
         ensure(context).value = style
+    }
+
+    private fun ensureAppearance(context: Context): MutableStateFlow<ApodsAppearance> =
+        appearanceState ?: synchronized(this) {
+            appearanceState ?: MutableStateFlow(
+                ApodsAppearance.fromKey(prefs(context).getString(KEY_APPEARANCE, null))
+            ).also { appearanceState = it }
+        }
+
+    fun appearance(context: Context): StateFlow<ApodsAppearance> = ensureAppearance(context).asStateFlow()
+
+    fun setAppearance(context: Context, appearance: ApodsAppearance) {
+        prefs(context).edit().putString(KEY_APPEARANCE, appearance.name).apply()
+        ensureAppearance(context).value = appearance
+        applyNightMode(context)
+    }
+
+    /**
+     * Tells Android which mode the app is in, so windows drawn before Compose (the launch screen,
+     * dialogs' window backgrounds) match the choice instead of the phone's setting.
+     */
+    fun applyNightMode(context: Context) {
+        // Midnight is left out on purpose: forcing night mode for it would hide the phone's real
+        // setting, which the theme picker needs to preview the other themes.
+        val mode = when (ensureAppearance(context).value) {
+            ApodsAppearance.SYSTEM -> UiModeManager.MODE_NIGHT_AUTO
+            ApodsAppearance.LIGHT -> UiModeManager.MODE_NIGHT_NO
+            ApodsAppearance.DARK -> UiModeManager.MODE_NIGHT_YES
+        }
+        try {
+            context.getSystemService(UiModeManager::class.java)?.setApplicationNightMode(mode)
+        } catch (_: RuntimeException) {
+            // Only affects the windows drawn before Compose; the app itself still follows the choice.
+        }
     }
 }
 
