@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Left earbud -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5.5,5.5C3.57,5.5 2,7.07 2,9C2,10.62 3.1,11.98 4.6,12.38L4.95,18.2C4.98,18.65 5.35,19 5.8,19H6.8C7.25,19 7.62,18.63 7.62,18.18V12.15C8.98,11.65 9.95,10.43 9.95,9C9.95,7.07 8.38,5.5 6.45,5.5H5.5Z" />
+    <!-- Right earbud -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.5,5.5C20.43,5.5 22,7.07 22,9C22,10.62 20.9,11.98 19.4,12.38L19.05,18.2C19.02,18.65 18.65,19 18.2,19H17.2C16.75,19 16.38,18.63 16.38,18.18V12.15C15.02,11.65 14.05,10.43 14.05,9C14.05,7.07 15.62,5.5 17.55,5.5H18.5Z" />
+</vector>

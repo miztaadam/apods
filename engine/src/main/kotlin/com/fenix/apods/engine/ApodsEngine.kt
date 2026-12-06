@@ -479,6 +479,34 @@ class ApodsEngine private constructor(
     }
 
     @SuppressLint("MissingPermission")
+    fun listBondedAirPodsDevices(): List<BluetoothDevice> {
+        if (!hasBluetoothConnectPermission()) return emptyList()
+        val adapter = bluetoothAdapter ?: return emptyList()
+        val bonded = try {
+            adapter.bondedDevices
+        } catch (_: SecurityException) {
+            return emptyList()
+        } ?: return emptyList()
+
+        val currentTarget = reconciler.snapshot.value.targetMac
+        return bonded.filter { device ->
+            hasAacpUuid(device) ||
+                (currentTarget != null && device.address.equals(currentTarget, ignoreCase = true))
+        }.sortedByDescending { hasAacpUuid(it) }
+    }
+
+    fun selectTargetDevice(mac: String, name: String) {
+        val normalized = mac.trim().uppercase(Locale.US)
+        if (normalized.isEmpty()) return
+        reconciler.setTargetDevice(normalized, name)
+        bleScanner.setTargetMacHint(normalized)
+    }
+
+    fun dismissErrorBanner() {
+        reconciler.setErrorBanner(null)
+    }
+
+    @SuppressLint("MissingPermission")
     fun findTargetAirPodsDevice(preferredMac: String? = null): BluetoothDevice? {
         if (!hasBluetoothConnectPermission()) return null
         val adapter = bluetoothAdapter ?: return null

@@ -1,0 +1,825 @@
+package com.fenix.apods.viewmodel
+
+import android.annotation.SuppressLint
+import android.app.Application
+import android.bluetooth.BluetoothDevice
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.fenix.apods.engine.ApodsEngine
+import com.fenix.apods.engine.audio.ProfileResult
+import com.fenix.apods.engine.store.ApodsSnapshot
+import com.fenix.apods.engine.store.EarDetectionPolicy
+import com.fenix.apods.engine.transport.CommandResult
+import com.fenix.apods.engine.transport.PacketLogEntry
+import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.model.ControlId
+import com.fenix.apods.protocol.model.CustomEq
+import com.fenix.apods.protocol.model.HeadphoneAccommodation
+import com.fenix.apods.protocol.model.ListeningMode
+import com.fenix.apods.system.ApodsPreferences
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+enum class StemPressSpeed(val label: String, val wireByte: Byte) {
+    DEFAULT("Default", 0x00),
+    SLOW("Slow", 0x01),
+    SLOWEST("Slowest", 0x02);
+
+    companion object {
+        fun fromWireByte(value: Byte): StemPressSpeed? = entries.firstOrNull { it.wireByte == value }
+    }
+}
+
+enum class StemHoldDuration(val label: String, val wireByte: Byte) {
+    DEFAULT("Default", 0x00),
+    SHORTER("Shorter", 0x01),
+    SHORTEST("Shortest", 0x02);
+
+    companion object {
+        fun fromWireByte(value: Byte): StemHoldDuration? = entries.firstOrNull { it.wireByte == value }
+    }
+}
+
+enum class MicModeOption(val label: String, val wireByte: Byte) {
+    AUTO("Automatic", 0x00),
+    ALWAYS_RIGHT("Always Right", 0x01),
+    ALWAYS_LEFT("Always Left", 0x02);
+
+    companion object {
+        fun fromWireByte(value: Byte): MicModeOption? = entries.firstOrNull { it.wireByte == value }
+    }
+}
+
+enum class CustomEqPreset(
+    val label: String,
+    val low: Int,
+    val mid: Int,
+    val high: Int
+) {
+    FLAT("Flat", 50, 50, 50),
+    BASS_BOOST("Bass Boost", 78, 52, 45),
+    VOCAL("Vocal", 42, 74, 58),
+    TREBLE("Treble", 45, 54, 80)
+}
+
+data class BondedDeviceItem(
+    val mac: String,
+    val name: String
+)
+
+data class StemAndSettingsState(
+    val listeningModeCycleMask: Int = MASK_ANC or MASK_TRANSPARENCY or MASK_ADAPTIVE,
+    val pressSpeed: StemPressSpeed = StemPressSpeed.DEFAULT,
+    val holdDuration: StemHoldDuration = StemHoldDuration.DEFAULT,
+    val swipeVolumeEnabled: Boolean = true,
+    val swipeVolumeSpeed: StemPressSpeed = StemPressSpeed.DEFAULT,
+    val callMutePressTwice: Boolean = false,
+    val callEndPressTwice: Boolean = true,
+    val micMode: MicModeOption = MicModeOption.AUTO,
+    val chimeVolume: Int = 80,
+    val inCaseToneEnabled: Boolean = true,
+    val inCaseToneVolume: Int = 80,
+    val earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL,
+    val autoConnectEnabled: Boolean = true,
+    val shizukuFallbackEnabled: Boolean = true,
+    val qsTileOpensSheet: Boolean = false
+) {
+    fun selectedCycleModes(): Set<ListeningMode> = buildSet {
+        if ((listeningModeCycleMask and MASK_OFF) != 0) add(ListeningMode.OFF)
+        if ((listeningModeCycleMask and MASK_ANC) != 0) add(ListeningMode.ANC)
+        if ((listeningModeCycleMask and MASK_TRANSPARENCY) != 0) add(ListeningMode.TRANSPARENCY)
+        if ((listeningModeCycleMask and MASK_ADAPTIVE) != 0) add(ListeningMode.ADAPTIVE)
+    }
+
+    companion object {
+        const val MASK_OFF = 0x01
+        const val MASK_ANC = 0x02
+        const val MASK_TRANSPARENCY = 0x04
+        const val MASK_ADAPTIVE = 0x08
+
+        fun maskForModes(modes: Set<ListeningMode>): Int {
+            var mask = 0
+            for (mode in modes) {
+                mask = mask or when (mode) {
+                    ListeningMode.OFF -> MASK_OFF
+                    ListeningMode.ANC -> MASK_ANC
+                    ListeningMode.TRANSPARENCY -> MASK_TRANSPARENCY
+                    ListeningMode.ADAPTIVE -> MASK_ADAPTIVE
+                }
+            }
+            return mask
+        }
+    }
+}
+
+data class ApodsUiState(
+    val snapshot: ApodsSnapshot = ApodsSnapshot(),
+    val pendingListeningMode: ListeningMode? = null,
+    val adaptiveStrengthSlider: Int = 50,
+    val customEqDraft: CustomEq = CustomEq(enabled = false, low = 50, mid = 50, high = 50),
+    val accommodationDraft: HeadphoneAccommodation = HeadphoneAccommodation(
+        eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 50f },
+        mediaEnabled = false,
+        phoneEnabled = false
+    ),
+    val stemAndSettings: StemAndSettingsState = StemAndSettingsState(),
+    val bondedDevices: List<BondedDeviceItem> = emptyList(),
+    val errorBanner: String? = null,
+    val statusNotice: String? = null,
+    val isConnectInProgress: Boolean = false
+)
+
+/**
+ * Abstract action facade enabling pure JVM testing of [ApodsViewModel] without Android Context.
+ */
+interface ApodsActions {
+    val snapshot: StateFlow<ApodsSnapshot>
+    val diagnostics: StateFlow<List<PacketLogEntry>>
+    val events: SharedFlow<AacpEvent>
+    var earDetectionPolicy: EarDetectionPolicy
+    var autoConnectEnabled: Boolean
+    var shizukuFallbackEnabled: Boolean
+    var qsTileOpensSheet: Boolean
+        get() = false
+        set(_) {}
+
+    suspend fun connect(): ProfileResult
+    suspend fun disconnect(): ProfileResult
+    suspend fun setListeningMode(mode: ListeningMode): CommandResult
+    suspend fun setAdaptiveStrength(strength: Int): CommandResult
+    suspend fun setConversationAwareness(enabled: Boolean): CommandResult
+    suspend fun setPersonalizedVolume(enabled: Boolean): CommandResult
+    suspend fun setOneBudAnc(enabled: Boolean): CommandResult
+    suspend fun setAllowOffMode(enabled: Boolean): CommandResult
+    suspend fun setSleepDetection(enabled: Boolean): CommandResult
+    suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult
+    suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult
+    suspend fun setCustomEq(eq: CustomEq): Boolean
+    suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean
+    suspend fun renameAirPods(name: String): Boolean
+    suspend fun setControl(id: ControlId, value: ByteArray): CommandResult
+    fun listBondedAirPodsDevices(): List<BondedDeviceItem> = emptyList()
+    fun selectTargetDevice(mac: String, name: String)
+    fun dismissErrorBanner()
+}
+
+class EngineApodsActions(
+    private val engine: ApodsEngine,
+    private val preferences: ApodsPreferences
+) : ApodsActions {
+    override val snapshot: StateFlow<ApodsSnapshot> = engine.snapshot
+    override val diagnostics: StateFlow<List<PacketLogEntry>> = engine.diagnostics
+    override val events: SharedFlow<AacpEvent> = engine.events
+
+    override var earDetectionPolicy: EarDetectionPolicy
+        get() = engine.earDetectionPolicy
+        set(value) {
+            engine.earDetectionPolicy = value
+        }
+
+    override var autoConnectEnabled: Boolean
+        get() = engine.autoConnectEnabled
+        set(value) {
+            engine.autoConnectEnabled = value
+        }
+
+    override var shizukuFallbackEnabled: Boolean
+        get() = engine.shizukuFallbackEnabled
+        set(value) {
+            engine.shizukuFallbackEnabled = value
+        }
+
+    override var qsTileOpensSheet: Boolean
+        get() = preferences.isQsTileOpensSheet()
+        set(value) {
+            preferences.setQsTileOpensSheet(value)
+        }
+
+    override suspend fun connect(): ProfileResult = engine.connect()
+    override suspend fun disconnect(): ProfileResult = engine.disconnect()
+    override suspend fun setListeningMode(mode: ListeningMode): CommandResult = engine.setListeningMode(mode)
+    override suspend fun setAdaptiveStrength(strength: Int): CommandResult = engine.setAdaptiveStrength(strength)
+    override suspend fun setConversationAwareness(enabled: Boolean): CommandResult = engine.setConversationAwareness(enabled)
+    override suspend fun setPersonalizedVolume(enabled: Boolean): CommandResult = engine.setPersonalizedVolume(enabled)
+    override suspend fun setOneBudAnc(enabled: Boolean): CommandResult = engine.setOneBudAnc(enabled)
+    override suspend fun setAllowOffMode(enabled: Boolean): CommandResult = engine.setAllowOffMode(enabled)
+    override suspend fun setSleepDetection(enabled: Boolean): CommandResult = engine.setSleepDetection(enabled)
+    override suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult = engine.setPpe(enabled, capLevel)
+    override suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult = engine.setDynamicEndOfCharge(enabled)
+    override suspend fun setCustomEq(eq: CustomEq): Boolean = engine.setCustomEq(eq)
+    override suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean =
+        engine.setHeadphoneAccommodation(accommodation)
+    override suspend fun renameAirPods(name: String): Boolean = engine.renameAirPods(name)
+    override suspend fun setControl(id: ControlId, value: ByteArray): CommandResult = engine.setControl(id, value)
+
+    @SuppressLint("MissingPermission")
+    override fun listBondedAirPodsDevices(): List<BondedDeviceItem> =
+        engine.listBondedAirPodsDevices().mapNotNull { device: BluetoothDevice ->
+            val mac = device.address ?: return@mapNotNull null
+            val name = runCatching { device.name }.getOrNull().orEmpty().ifBlank { "AirPods Pro 3" }
+            BondedDeviceItem(mac = mac, name = name)
+        }
+
+    override fun selectTargetDevice(mac: String, name: String) {
+        engine.selectTargetDevice(mac, name)
+    }
+
+    override fun dismissErrorBanner() {
+        engine.dismissErrorBanner()
+    }
+}
+
+class ApodsViewModel(
+    private val actions: ApodsActions
+) : ViewModel() {
+
+    val diagnostics: StateFlow<List<PacketLogEntry>> = actions.diagnostics
+
+    private val _uiState = MutableStateFlow(
+        ApodsUiState(
+            snapshot = actions.snapshot.value,
+            adaptiveStrengthSlider = actions.snapshot.value.adaptiveStrength,
+            customEqDraft = actions.snapshot.value.customEq,
+            accommodationDraft = actions.snapshot.value.headphoneAccommodation
+                ?: HeadphoneAccommodation(
+                    eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 50f },
+                    mediaEnabled = false,
+                    phoneEnabled = false
+                ),
+            stemAndSettings = StemAndSettingsState(
+                earDetectionPolicy = actions.earDetectionPolicy,
+                autoConnectEnabled = actions.autoConnectEnabled,
+                shizukuFallbackEnabled = actions.shizukuFallbackEnabled,
+                qsTileOpensSheet = actions.qsTileOpensSheet
+            ),
+            bondedDevices = actions.listBondedAirPodsDevices()
+        )
+    )
+    val uiState: StateFlow<ApodsUiState> = _uiState.asStateFlow()
+
+    private val listeningModeSeq = AtomicLong(0L)
+    private var localPendingListeningMode: ListeningMode? = null
+    private var localErrorBanner: String? = null
+    private var adaptiveDebounceJob: Job? = null
+    private var customEqDebounceJob: Job? = null
+    private var chimeVolumeDebounceJob: Job? = null
+    private var inCaseToneVolumeDebounceJob: Job? = null
+
+    init {
+        observeSnapshot()
+        observeEvents()
+    }
+
+    private fun observeSnapshot() {
+        viewModelScope.launch {
+            actions.snapshot.collect { snap ->
+                _uiState.update { current ->
+                    val resolvedPending = localPendingListeningMode ?: snap.pendingListeningMode
+                    val resolvedAdaptive = if (adaptiveDebounceJob?.isActive == true) {
+                        current.adaptiveStrengthSlider
+                    } else {
+                        snap.adaptiveStrength
+                    }
+                    val resolvedCustomEq = if (customEqDebounceJob?.isActive == true) {
+                        current.customEqDraft
+                    } else {
+                        snap.customEq
+                    }
+                    val resolvedAccommodation = snap.headphoneAccommodation ?: current.accommodationDraft
+                    current.copy(
+                        snapshot = snap,
+                        pendingListeningMode = resolvedPending,
+                        adaptiveStrengthSlider = resolvedAdaptive,
+                        customEqDraft = resolvedCustomEq,
+                        accommodationDraft = resolvedAccommodation,
+                        errorBanner = localErrorBanner ?: snap.lastErrorBanner
+                    )
+                }
+            }
+        }
+    }
+
+    private fun observeEvents() {
+        viewModelScope.launch {
+            actions.events.collect { event ->
+                if (event is AacpEvent.ControlCommandReceived) {
+                    applyHardwareControlEcho(event.command.id, event.command.value)
+                }
+            }
+        }
+    }
+
+    fun refreshBondedDevices() {
+        val bonded = actions.listBondedAirPodsDevices()
+        _uiState.update { it.copy(bondedDevices = bonded) }
+    }
+
+    fun selectTargetDevice(device: BondedDeviceItem) {
+        actions.selectTargetDevice(device.mac, device.name)
+    }
+
+    fun connect() {
+        viewModelScope.launch {
+            localErrorBanner = null
+            _uiState.update { it.copy(isConnectInProgress = true, errorBanner = null) }
+            val result = actions.connect()
+            val error = when (result) {
+                is ProfileResult.Connected -> null
+                is ProfileResult.Disconnected -> null
+                ProfileResult.NeedsUserPrompt ->
+                    "Enable Companion Device pairing or Shizuku for auto-connect"
+                is ProfileResult.Failed -> result.reason
+            }
+            if (error != null) {
+                localErrorBanner = error
+            }
+            _uiState.update { state ->
+                state.copy(
+                    isConnectInProgress = false,
+                    errorBanner = localErrorBanner ?: state.snapshot.lastErrorBanner
+                )
+            }
+        }
+    }
+
+    fun disconnect() {
+        viewModelScope.launch {
+            localErrorBanner = null
+            _uiState.update { it.copy(isConnectInProgress = true, errorBanner = null) }
+            actions.disconnect()
+            _uiState.update { state ->
+                state.copy(
+                    isConnectInProgress = false,
+                    errorBanner = state.snapshot.lastErrorBanner
+                )
+            }
+        }
+    }
+
+    fun selectListeningMode(mode: ListeningMode) {
+        val seq = listeningModeSeq.incrementAndGet()
+        localPendingListeningMode = mode
+        localErrorBanner = null
+        _uiState.update { it.copy(pendingListeningMode = mode, errorBanner = null) }
+
+        viewModelScope.launch {
+            val result = actions.setListeningMode(mode)
+            if (listeningModeSeq.get() == seq) {
+                localPendingListeningMode = null
+                localErrorBanner = when (result) {
+                    is CommandResult.Confirmed -> null
+                    CommandResult.TimedOut -> "Listening mode timed out waiting for AirPods confirmation"
+                    is CommandResult.TransportError -> result.reason
+                }
+                _uiState.update { state ->
+                    state.copy(
+                        pendingListeningMode = state.snapshot.pendingListeningMode,
+                        errorBanner = localErrorBanner ?: state.snapshot.lastErrorBanner
+                    )
+                }
+            }
+        }
+    }
+
+    fun onAdaptiveStrengthChanged(strength: Int) {
+        val clamped = strength.coerceIn(0, 100)
+        _uiState.update { it.copy(adaptiveStrengthSlider = clamped) }
+        adaptiveDebounceJob?.cancel()
+        adaptiveDebounceJob = viewModelScope.launch {
+            delay(SLIDER_DEBOUNCE_MS)
+            val result = actions.setAdaptiveStrength(clamped)
+            if (result !is CommandResult.Confirmed) {
+                localErrorBanner = formatCommandFailure("Adaptive strength", result)
+                _uiState.update { state ->
+                    state.copy(
+                        adaptiveStrengthSlider = state.snapshot.adaptiveStrength,
+                        errorBanner = localErrorBanner ?: state.snapshot.lastErrorBanner
+                    )
+                }
+            }
+        }
+    }
+
+    fun setConversationAwareness(enabled: Boolean) = launchVerifiedToggle("Conversational Awareness") {
+        actions.setConversationAwareness(enabled)
+    }
+
+    fun setPersonalizedVolume(enabled: Boolean) = launchVerifiedToggle("Personalized Volume") {
+        actions.setPersonalizedVolume(enabled)
+    }
+
+    fun setOneBudAnc(enabled: Boolean) = launchVerifiedToggle("One-Bud ANC") {
+        actions.setOneBudAnc(enabled)
+    }
+
+    fun setAllowOffMode(enabled: Boolean) = launchVerifiedToggle("Allow Off mode") {
+        actions.setAllowOffMode(enabled)
+    }
+
+    fun setSleepDetection(enabled: Boolean) = launchVerifiedToggle("Sleep Detection") {
+        actions.setSleepDetection(enabled)
+    }
+
+    fun setPpe(enabled: Boolean, capLevel: Int = uiState.value.snapshot.ppeCapLevel) =
+        launchVerifiedToggle("Hearing Protection") {
+            actions.setPpe(enabled, capLevel.coerceIn(0, 100))
+        }
+
+    fun setDynamicEndOfCharge(enabled: Boolean) = launchVerifiedToggle("Optimized Battery Charging") {
+        actions.setDynamicEndOfCharge(enabled)
+    }
+
+    fun setCustomEqEnabled(enabled: Boolean) {
+        val next = _uiState.value.customEqDraft.copy(enabled = enabled)
+        _uiState.update { it.copy(customEqDraft = next) }
+        scheduleCustomEqDispatch(next)
+    }
+
+    fun applyCustomEqPreset(preset: CustomEqPreset) {
+        val next = _uiState.value.customEqDraft.copy(
+            enabled = true,
+            low = preset.low,
+            mid = preset.mid,
+            high = preset.high
+        )
+        _uiState.update { it.copy(customEqDraft = next) }
+        customEqDebounceJob?.cancel()
+        viewModelScope.launch {
+            dispatchCustomEq(next)
+        }
+    }
+
+    fun onCustomEqBandsChanged(low: Int, mid: Int, high: Int) {
+        val next = _uiState.value.customEqDraft.copy(
+            low = low.coerceIn(0, 100),
+            mid = mid.coerceIn(0, 100),
+            high = high.coerceIn(0, 100)
+        )
+        _uiState.update { it.copy(customEqDraft = next) }
+        scheduleCustomEqDispatch(next)
+    }
+
+    private fun scheduleCustomEqDispatch(eq: CustomEq) {
+        customEqDebounceJob?.cancel()
+        customEqDebounceJob = viewModelScope.launch {
+            delay(SLIDER_DEBOUNCE_MS)
+            dispatchCustomEq(eq)
+        }
+    }
+
+    private suspend fun dispatchCustomEq(eq: CustomEq) {
+        val sent = actions.setCustomEq(eq)
+        if (!sent) {
+            setLocalError("Connect AirPods before applying Custom EQ")
+        } else {
+            clearLocalError()
+        }
+    }
+
+    fun updateAccommodationToggles(mediaEnabled: Boolean, phoneEnabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                accommodationDraft = state.accommodationDraft.copy(
+                    mediaEnabled = mediaEnabled,
+                    phoneEnabled = phoneEnabled
+                )
+            )
+        }
+    }
+
+    fun updateAccommodationBand(index: Int, value: Float) {
+        if (index !in 0 until HeadphoneAccommodation.BAND_COUNT) return
+        val clamped = value.coerceIn(0f, 100f)
+        _uiState.update { state ->
+            val copy = state.accommodationDraft.eq.copyOf()
+            copy[index] = clamped
+            state.copy(
+                accommodationDraft = state.accommodationDraft.copy(eq = copy)
+            )
+        }
+    }
+
+    fun resetAccommodationFlat() {
+        _uiState.update { state ->
+            state.copy(
+                accommodationDraft = state.accommodationDraft.copy(
+                    eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 50f }
+                )
+            )
+        }
+    }
+
+    fun applyHeadphoneAccommodation() {
+        val draft = _uiState.value.accommodationDraft
+        val clamped = FloatArray(HeadphoneAccommodation.BAND_COUNT) { i ->
+            draft.eq[i].coerceIn(0f, 100f)
+        }
+        val payload = HeadphoneAccommodation(
+            eq = clamped,
+            mediaEnabled = draft.mediaEnabled,
+            phoneEnabled = draft.phoneEnabled
+        )
+        viewModelScope.launch {
+            val sent = actions.setHeadphoneAccommodation(payload)
+            if (!sent) {
+                setLocalError("Connect AirPods before applying Headphone Accommodation")
+            } else {
+                clearLocalError()
+                _uiState.update { it.copy(statusNotice = "Headphone Accommodation sent to AirPods") }
+            }
+        }
+    }
+
+    fun setListeningModeCycle(modes: Set<ListeningMode>) {
+        if (modes.size < 2) {
+            setLocalError("Select at least 2 listening modes for stem press-and-hold cycle")
+            return
+        }
+        val mask = StemAndSettingsState.maskForModes(modes)
+        clearLocalError()
+        viewModelScope.launch {
+            val result = actions.setControl(
+                ControlId.LISTENING_MODE_CONFIGS,
+                byteArrayOf(mask.toByte())
+            )
+            if (result is CommandResult.Confirmed) {
+                _uiState.update { state ->
+                    state.copy(
+                        stemAndSettings = state.stemAndSettings.copy(listeningModeCycleMask = mask)
+                    )
+                }
+            } else {
+                setLocalError(formatCommandFailure("Listening mode cycle", result))
+            }
+        }
+    }
+
+    fun setPressSpeed(speed: StemPressSpeed) {
+        launchStemControl("Press speed", ControlId.DOUBLE_CLICK_INTERVAL, byteArrayOf(speed.wireByte)) {
+            it.copy(pressSpeed = speed)
+        }
+    }
+
+    fun setHoldDuration(duration: StemHoldDuration) {
+        launchStemControl("Hold duration", ControlId.CLICK_HOLD_INTERVAL, byteArrayOf(duration.wireByte)) {
+            it.copy(holdDuration = duration)
+        }
+    }
+
+    fun setSwipeVolumeEnabled(enabled: Boolean) {
+        val wire = byteArrayOf(if (enabled) 0x01 else 0x02)
+        launchStemControl("Swipe volume", ControlId.VOLUME_SWIPE_MODE, wire) {
+            it.copy(swipeVolumeEnabled = enabled)
+        }
+    }
+
+    fun setSwipeVolumeSpeed(speed: StemPressSpeed) {
+        launchStemControl("Swipe speed", ControlId.VOLUME_SWIPE_INTERVAL, byteArrayOf(speed.wireByte)) {
+            it.copy(swipeVolumeSpeed = speed)
+        }
+    }
+
+    fun setCallControls(mutePressTwice: Boolean, endPressTwice: Boolean) {
+        val muteByte: Byte = if (mutePressTwice) 0x03 else 0x02
+        val endByte: Byte = if (endPressTwice) 0x03 else 0x02
+        launchStemControl(
+            "Call controls",
+            ControlId.CALL_MANAGEMENT_CONFIG,
+            byteArrayOf(muteByte, endByte)
+        ) {
+            it.copy(callMutePressTwice = mutePressTwice, callEndPressTwice = endPressTwice)
+        }
+    }
+
+    fun setMicMode(mode: MicModeOption) {
+        launchStemControl("Microphone mode", ControlId.MIC_MODE, byteArrayOf(mode.wireByte)) {
+            it.copy(micMode = mode)
+        }
+    }
+
+    fun onChimeVolumeChanged(volume: Int) {
+        val clamped = volume.coerceIn(0, 100)
+        _uiState.update { state ->
+            state.copy(stemAndSettings = state.stemAndSettings.copy(chimeVolume = clamped))
+        }
+        chimeVolumeDebounceJob?.cancel()
+        chimeVolumeDebounceJob = viewModelScope.launch {
+            delay(SLIDER_DEBOUNCE_MS)
+            val result = actions.setControl(ControlId.CHIME_VOLUME, intToLe4(clamped))
+            if (result !is CommandResult.Confirmed) {
+                setLocalError(formatCommandFailure("Chime volume", result))
+            }
+        }
+    }
+
+    fun setInCaseToneEnabled(enabled: Boolean) {
+        val wire = byteArrayOf(if (enabled) 0x01 else 0x02)
+        launchStemControl("Charging case sounds", ControlId.IN_CASE_TONE_CONFIG, wire) {
+            it.copy(inCaseToneEnabled = enabled)
+        }
+    }
+
+    fun onInCaseToneVolumeChanged(volume: Int) {
+        val clamped = volume.coerceIn(0, 100)
+        _uiState.update { state ->
+            state.copy(stemAndSettings = state.stemAndSettings.copy(inCaseToneVolume = clamped))
+        }
+        inCaseToneVolumeDebounceJob?.cancel()
+        inCaseToneVolumeDebounceJob = viewModelScope.launch {
+            delay(SLIDER_DEBOUNCE_MS)
+            val result = actions.setControl(ControlId.IN_CASE_TONE_VOLUME, intToLe4(clamped))
+            if (result !is CommandResult.Confirmed) {
+                setLocalError(formatCommandFailure("Case tone volume", result))
+            }
+        }
+    }
+
+    fun setEarDetectionPolicy(policy: EarDetectionPolicy) {
+        actions.earDetectionPolicy = policy
+        _uiState.update { state ->
+            state.copy(stemAndSettings = state.stemAndSettings.copy(earDetectionPolicy = policy))
+        }
+    }
+
+    fun setAutoConnectEnabled(enabled: Boolean) {
+        actions.autoConnectEnabled = enabled
+        _uiState.update { state ->
+            state.copy(stemAndSettings = state.stemAndSettings.copy(autoConnectEnabled = enabled))
+        }
+    }
+
+    fun setShizukuFallbackEnabled(enabled: Boolean) {
+        actions.shizukuFallbackEnabled = enabled
+        _uiState.update { state ->
+            state.copy(stemAndSettings = state.stemAndSettings.copy(shizukuFallbackEnabled = enabled))
+        }
+    }
+
+    fun setQsTileOpensSheet(opensSheet: Boolean) {
+        actions.qsTileOpensSheet = opensSheet
+        _uiState.update { state ->
+            state.copy(stemAndSettings = state.stemAndSettings.copy(qsTileOpensSheet = opensSheet))
+        }
+    }
+
+    fun renameAirPods(newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) {
+            setLocalError("Device name cannot be empty")
+            return
+        }
+        viewModelScope.launch {
+            val sent = actions.renameAirPods(trimmed)
+            if (sent) {
+                clearLocalError()
+                _uiState.update {
+                    it.copy(statusNotice = "Rename sent. Toggle Bluetooth if Android keeps cached name.")
+                }
+            } else {
+                setLocalError("Connect AirPods before renaming")
+            }
+        }
+    }
+
+    fun dismissErrorBanner() {
+        localErrorBanner = null
+        actions.dismissErrorBanner()
+        _uiState.update { it.copy(errorBanner = null) }
+    }
+
+    fun dismissStatusNotice() {
+        _uiState.update { it.copy(statusNotice = null) }
+    }
+
+    private fun launchVerifiedToggle(label: String, call: suspend () -> CommandResult) {
+        viewModelScope.launch {
+            clearLocalError()
+            val result = call()
+            if (result !is CommandResult.Confirmed) {
+                setLocalError(formatCommandFailure(label, result))
+            }
+        }
+    }
+
+    private fun launchStemControl(
+        label: String,
+        id: ControlId,
+        wireValue: ByteArray,
+        onConfirmed: (StemAndSettingsState) -> StemAndSettingsState
+    ) {
+        viewModelScope.launch {
+            clearLocalError()
+            val result = actions.setControl(id, wireValue)
+            if (result is CommandResult.Confirmed) {
+                _uiState.update { state ->
+                    state.copy(stemAndSettings = onConfirmed(state.stemAndSettings))
+                }
+            } else {
+                setLocalError(formatCommandFailure(label, result))
+            }
+        }
+    }
+
+    private fun applyHardwareControlEcho(id: ControlId, value: ByteArray) {
+        if (value.isEmpty()) return
+        val first = value[0]
+        _uiState.update { state ->
+            val current = state.stemAndSettings
+            val next = when (id) {
+                ControlId.LISTENING_MODE_CONFIGS -> {
+                    val mask = first.toInt() and 0x0F
+                    if (Integer.bitCount(mask) >= 2) {
+                        current.copy(listeningModeCycleMask = mask)
+                    } else {
+                        current
+                    }
+                }
+                ControlId.DOUBLE_CLICK_INTERVAL -> {
+                    StemPressSpeed.fromWireByte(first)?.let { current.copy(pressSpeed = it) } ?: current
+                }
+                ControlId.CLICK_HOLD_INTERVAL -> {
+                    StemHoldDuration.fromWireByte(first)?.let { current.copy(holdDuration = it) } ?: current
+                }
+                ControlId.VOLUME_SWIPE_MODE -> {
+                    current.copy(swipeVolumeEnabled = first == 0x01.toByte())
+                }
+                ControlId.VOLUME_SWIPE_INTERVAL -> {
+                    StemPressSpeed.fromWireByte(first)?.let { current.copy(swipeVolumeSpeed = it) } ?: current
+                }
+                ControlId.CALL_MANAGEMENT_CONFIG -> {
+                    val muteTwice = first == 0x03.toByte()
+                    val endTwice = value.getOrElse(1) { 0x03 } == 0x03.toByte()
+                    current.copy(callMutePressTwice = muteTwice, callEndPressTwice = endTwice)
+                }
+                ControlId.MIC_MODE -> {
+                    MicModeOption.fromWireByte(first)?.let { current.copy(micMode = it) } ?: current
+                }
+                ControlId.CHIME_VOLUME -> {
+                    current.copy(chimeVolume = decodeLeInt(value).coerceIn(0, 100))
+                }
+                ControlId.IN_CASE_TONE_CONFIG -> {
+                    current.copy(inCaseToneEnabled = first == 0x01.toByte())
+                }
+                ControlId.IN_CASE_TONE_VOLUME -> {
+                    current.copy(inCaseToneVolume = decodeLeInt(value).coerceIn(0, 100))
+                }
+                else -> current
+            }
+            if (next === current) state else state.copy(stemAndSettings = next)
+        }
+    }
+
+    private fun setLocalError(message: String) {
+        localErrorBanner = message
+        _uiState.update { it.copy(errorBanner = message) }
+    }
+
+    private fun clearLocalError() {
+        localErrorBanner = null
+        actions.dismissErrorBanner()
+        _uiState.update { it.copy(errorBanner = null) }
+    }
+
+    private fun formatCommandFailure(label: String, result: CommandResult): String = when (result) {
+        CommandResult.TimedOut -> "$label timed out waiting for AirPods confirmation"
+        is CommandResult.TransportError -> "$label failed: ${result.reason}"
+        is CommandResult.Confirmed -> ""
+    }
+
+    private fun intToLe4(value: Int): ByteArray = byteArrayOf(
+        (value and 0xFF).toByte(),
+        ((value ushr 8) and 0xFF).toByte(),
+        ((value ushr 16) and 0xFF).toByte(),
+        ((value ushr 24) and 0xFF).toByte()
+    )
+
+    private fun decodeLeInt(value: ByteArray): Int {
+        var acc = 0
+        for (i in 0 until minOf(value.size, 4)) {
+            acc = acc or ((value[i].toInt() and 0xFF) shl (i * 8))
+        }
+        return acc
+    }
+
+    companion object {
+        const val SLIDER_DEBOUNCE_MS = 250L
+
+        fun factory(application: Application): ViewModelProvider.Factory =
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    val engine = ApodsEngine.getInstance(application)
+                    val prefs = ApodsPreferences(application)
+                    return ApodsViewModel(EngineApodsActions(engine, prefs)) as T
+                }
+            }
+    }
+}

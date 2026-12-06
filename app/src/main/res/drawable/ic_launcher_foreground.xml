@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist clean-room dual-bud silhouette -->
+    <path
+        android:fillColor="#FFF5F7FA"
+        android:pathData="M35,34C27.82,34 22,39.82 22,47C22,52.95 26.0,57.96 31.48,59.52L32.8,77.6C32.95,79.52 34.55,81 36.48,81H39.8C41.84,81 43.5,79.34 43.5,77.3V59.1C48.1,57.05 51.2,52.42 51.2,47C51.2,39.82 45.38,34 38.2,34H35Z" />
+    <path
+        android:fillColor="#FF0A84FF"
+        android:pathData="M31,44.5A2.5,4 0 1,1 36,44.5A2.5,4 0 1,1 31,44.5Z" />
+    <path
+        android:fillColor="#FFF5F7FA"
+        android:pathData="M73,34C80.18,34 86,39.82 86,47C86,52.95 82.0,57.96 76.52,59.52L75.2,77.6C75.05,79.52 73.45,81 71.52,81H68.2C66.16,81 64.5,79.34 64.5,77.3V59.1C59.9,57.05 56.8,52.42 56.8,47C56.8,39.82 62.62,34 69.8,34H73Z" />
+    <path
+        android:fillColor="#FF0A84FF"
+        android:pathData="M72,44.5A2.5,4 0 1,1 77,44.5A2.5,4 0 1,1 72,44.5Z" />
+</vector>

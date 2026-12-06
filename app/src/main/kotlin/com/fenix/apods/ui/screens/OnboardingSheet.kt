@@ -1,0 +1,299 @@
+package com.fenix.apods.ui.screens
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.net.toUri
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.fenix.apods.engine.ApodsEngine
+import com.fenix.apods.ui.theme.ApodsColors
+import rikka.shizuku.Shizuku
+
+data class SetupChecklistStatus(
+    val bluetoothGranted: Boolean,
+    val cdmAssociated: Boolean,
+    val notificationsGranted: Boolean,
+    val overlayGranted: Boolean,
+    val batteryUnrestricted: Boolean,
+    val shizukuRunning: Boolean,
+    val shizukuAuthorized: Boolean
+) {
+    val coreComplete: Boolean
+        get() = bluetoothGranted && notificationsGranted && cdmAssociated
+}
+
+fun readSetupChecklistStatus(context: Context): SetupChecklistStatus {
+    val btConnect = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+        PackageManager.PERMISSION_GRANTED
+    val btScan = ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+        PackageManager.PERMISSION_GRANTED
+    val notifications = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+    val overlay = Settings.canDrawOverlays(context)
+    val powerManager = context.getSystemService(PowerManager::class.java)
+    val batteryOk = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+    val engine = ApodsEngine.getInstance(context)
+    val cdmOk = engine.hasCdmAssociation()
+    val shizukuRunning = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    val shizukuAuthorized = shizukuRunning && runCatching {
+        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
+    return SetupChecklistStatus(
+        bluetoothGranted = btConnect && btScan,
+        cdmAssociated = cdmOk,
+        notificationsGranted = notifications,
+        overlayGranted = overlay,
+        batteryUnrestricted = batteryOk,
+        shizukuRunning = shizukuRunning,
+        shizukuAuthorized = shizukuAuthorized
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun OnboardingSheet(
+    targetMac: String?,
+    onRequestBluetooth: () -> Unit,
+    onRequestNotifications: () -> Unit,
+    onRequestCdmAssociation: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var refreshTick by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val status = remember(refreshTick, context) { readSetupChecklistStatus(context) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "ColorOS 17 Reliability Checklist",
+                style = MaterialTheme.typography.headlineSmall
+            )
+            Text(
+                text = "Grant these once so Apods stays alive in the background, pops up on lid open, and auto-connects cleanly.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            ChecklistRow(
+                title = "Bluetooth Scan & Connect",
+                subtitle = "Required for BLE Continuity ads and AACP L2CAP",
+                done = status.bluetoothGranted,
+                actionLabel = "Grant",
+                onAction = onRequestBluetooth
+            )
+            ChecklistRow(
+                title = "Companion Device Presence",
+                subtitle = if (targetMac.isNullOrBlank()) {
+                    "Associates your AirPods with ColorOS wake-up"
+                } else {
+                    "Binds $targetMac for OS-managed background wake"
+                },
+                done = status.cdmAssociated,
+                actionLabel = "Pair CDM",
+                onAction = {
+                    onRequestCdmAssociation()
+                    refreshTick++
+                }
+            )
+            ChecklistRow(
+                title = "Live Notification",
+                subtitle = "1-tap ANC / Transparency / Adaptive shade controls",
+                done = status.notificationsGranted,
+                actionLabel = "Allow",
+                onAction = onRequestNotifications
+            )
+            ChecklistRow(
+                title = "Case-Open Floating Popup",
+                subtitle = "SYSTEM_ALERT_WINDOW overlay (falls back to heads-up alert if off)",
+                done = status.overlayGranted,
+                actionLabel = "Enable",
+                onAction = {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        "package:${context.packageName}".toUri()
+                    )
+                    if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(intent) }
+                }
+            )
+            ChecklistRow(
+                title = "Battery Unrestricted (ColorOS)",
+                subtitle = "Also enable 'Allow background activity' in App battery management",
+                done = status.batteryUnrestricted,
+                actionLabel = "Open",
+                onAction = { openBatteryOptimizationSettings(context) }
+            )
+            ChecklistRow(
+                title = "Shizuku Privileged HFP (Optional)",
+                subtitle = when {
+                    status.shizukuAuthorized -> "Active & authorized for full A2DP+HFP control"
+                    status.shizukuRunning -> "Shizuku running — tap Authorize"
+                    else -> "Optional: Direct A2DP + CDM already work without Shizuku"
+                },
+                done = status.shizukuAuthorized,
+                actionLabel = if (status.shizukuRunning) "Authorize" else "App Info",
+                onAction = {
+                    if (status.shizukuRunning) {
+                        runCatching { Shizuku.requestPermission(SHIZUKU_REQ_CODE) }
+                    } else {
+                        openAppDetails(context)
+                    }
+                }
+            )
+
+            Spacer(modifier = Modifier.height(4.dp))
+            Button(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Done")
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun ChecklistRow(
+    title: String,
+    subtitle: String,
+    done: Boolean,
+    actionLabel: String,
+    onAction: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                modifier = Modifier.weight(1f).padding(end = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = if (done) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                    contentDescription = null,
+                    tint = if (done) ApodsColors.ReadyGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Column {
+                    Text(text = title, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (done) {
+                OutlinedButton(onClick = onAction) {
+                    Text("Review")
+                }
+            } else {
+                FilledTonalButton(onClick = onAction) {
+                    Text(actionLabel)
+                }
+            }
+        }
+    }
+}
+
+fun openBatteryOptimizationSettings(context: Context) {
+    // Open App Info directly so ColorOS 'Battery usage -> Allow background activity' & Unrestricted
+    // settings are immediately accessible without Play-flagged REQUEST_IGNORE_BATTERY_OPTIMIZATIONS.
+    val detailsIntent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        "package:${context.packageName}".toUri()
+    )
+    if (context !is Activity) detailsIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val opened = runCatching { context.startActivity(detailsIntent) }.isSuccess
+    if (!opened) {
+        val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        if (context !is Activity) listIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { context.startActivity(listIntent) }
+    }
+}
+
+fun openAppDetails(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        "package:${context.packageName}".toUri()
+    )
+    if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { context.startActivity(intent) }
+}
+
+private const val SHIZUKU_REQ_CODE = 9402

@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Apods</string>
+    <string name="qs_tile_label">Apods</string>
+    <string name="battery_widget_description" formatted="false">Live 1% battery telemetry for AirPods and charging case</string>
+    <string name="control_widget_description">Battery levels and 1-tap listening mode controls</string>
+</resources>
