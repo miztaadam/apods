@@ -1,7 +1,11 @@
 package com.fenix.apods.extras.gestures
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -288,6 +292,22 @@ fun CameraRemoteScreen(
                             context.startActivity(
                                 ApodsNotificationListener.createAppDetailsIntent(context)
                             )
+                        }
+                    },
+                    onCopyAdbCommand = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        val component = ComponentName(
+                            context,
+                            CameraRemoteAccessibilityService::class.java
+                        ).flattenToString()
+                        runCatching {
+                            context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                                ClipData.newPlainText(
+                                    "Apods adb command",
+                                    cameraRemoteAdbEnableCommand(component)
+                                )
+                            )
+                            Toast.makeText(context, "adb command copied", Toast.LENGTH_SHORT).show()
                         }
                     }
                 )
@@ -867,7 +887,7 @@ private fun ViewfinderHeroCard(
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Test Smart Shutter Now")
+                Text("Open Camera & Test Shutter")
             }
         }
     }
@@ -941,7 +961,8 @@ private fun CameraAccessibilityCard(
     accessibilityEnabled: Boolean,
     serviceConnected: Boolean,
     onOpenAccessibilitySettings: () -> Unit,
-    onOpenAppInfo: () -> Unit
+    onOpenAppInfo: () -> Unit,
+    onCopyAdbCommand: () -> Unit
 ) {
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val readyGreen = if (isDark) CameraReadyGreen else Color(0xFF157A34)
@@ -950,7 +971,7 @@ private fun CameraAccessibilityCard(
     val stepPillLabel = when {
         serviceConnected -> "Step 2/2 · ColorOS Accessibility Active"
         accessibilityEnabled -> "Step 2/2 · Enabled, Binding Service"
-        else -> "Step 1/2 · Allow Restricted & Enable Accessibility"
+        else -> "Step 1/2 · Turn On Camera Remote Service"
     }
 
     Card(
@@ -1030,29 +1051,42 @@ private fun CameraAccessibilityCard(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "ColorOS Restricted Settings Setup",
+                            text = "Turn on the Camera Remote service",
                             style = MaterialTheme.typography.labelLarge
                         )
                         AccessibilityStepRow(
                             step = "1",
-                            text = "Open App Info → tap ⋮ (top right) → Allow restricted settings"
+                            text = "Tap Enable above → Downloaded apps → Apods Camera Shutter Remote → turn it on"
                         )
                         AccessibilityStepRow(
                             step = "2",
-                            text = "Tap Enable above and toggle Apods Camera Shutter Remote on"
+                            text = "Switch greyed out? On Android 13–16: Open App Info → ⋮ → Allow restricted settings, then repeat step 1"
                         )
-                        OutlinedButton(
-                            onClick = onOpenAppInfo,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Settings,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Open App Info")
+                        AccessibilityStepRow(
+                            step = "3",
+                            text = "No ⋮ menu (ColorOS 17)? Copy the adb command below and run it from a computer with USB or wireless debugging"
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onOpenAppInfo,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Open App Info")
+                            }
+                            OutlinedButton(
+                                onClick = onCopyAdbCommand,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Copy adb command")
+                            }
                         }
                     }
                 }

@@ -21,6 +21,7 @@ import com.fenix.apods.protocol.rtbuddy.proto.SensorServiceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -189,6 +190,7 @@ class GesturesCoordinator(
     private var activeMotionService: SensorServiceType? = null
     private var needsCameraConfigSync: Boolean = settingsStore.cameraStemTrigger != CameraStemTrigger.OFF
     private var cameraSubscriptionRegistered: Boolean = false
+    private var testShutterJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         GesturesUiState(
@@ -328,28 +330,52 @@ class GesturesCoordinator(
         }
     }
 
-    fun triggerTestCameraShutter(): Boolean {
-        return try {
-            if (!cameraShutterBridge.isAccessibilityActive()) {
-                _uiState.update {
-                    it.copy(statusMessage = "Enable Apods Camera Accessibility Service to trigger shutter")
-                }
-                return false
-            }
-            val triggered = cameraShutterBridge.triggerShutter(_uiState.value.calibratedPoints)
-            if (!triggered) {
-                _uiState.update {
-                    it.copy(statusMessage = "No active camera shutter detected (open camera or set crosshair)")
-                }
-            }
-            triggered
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
+    /**
+     * Opens the default camera, waits until it is in front, then fires the shutter once.
+     * Tapping straight away would only ever hit Apods itself, which is in front when the button is pressed.
+     */
+    fun triggerTestCameraShutter() {
+        if (!cameraShutterBridge.isAccessibilityActive()) {
             _uiState.update {
-                it.copy(statusMessage = "Camera shutter action failed: ${t.message ?: "accessibility error"}")
+                it.copy(statusMessage = "Enable Apods Camera Accessibility Service to trigger shutter")
             }
-            false
+            return
+        }
+        testShutterJob?.cancel()
+        testShutterJob = scope.launch {
+            try {
+                if (!cameraShutterBridge.launchCamera()) {
+                    _uiState.update { it.copy(statusMessage = "No camera app could be opened for the test") }
+                    return@launch
+                }
+                var waitedMs = 0L
+                while (!cameraShutterBridge.isCameraInForeground() && waitedMs < TEST_SHUTTER_CAMERA_WAIT_MS) {
+                    delay(TEST_SHUTTER_POLL_MS)
+                    waitedMs += TEST_SHUTTER_POLL_MS
+                }
+                if (!cameraShutterBridge.isCameraInForeground()) {
+                    _uiState.update { it.copy(statusMessage = "Camera did not open in time, so no photo was taken") }
+                    return@launch
+                }
+                // Give the viewfinder a moment to finish starting before pressing its shutter.
+                delay(TEST_SHUTTER_SETTLE_MS)
+                val triggered = cameraShutterBridge.triggerShutter(_uiState.value.calibratedPoints)
+                _uiState.update {
+                    it.copy(
+                        statusMessage = if (triggered) {
+                            "Test shutter fired in the camera"
+                        } else {
+                            "No camera shutter detected (set a crosshair for this camera)"
+                        }
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(statusMessage = "Camera shutter action failed: ${t.message ?: "accessibility error"}")
+                }
+            }
         }
     }
 
@@ -635,6 +661,9 @@ class GesturesCoordinator(
 
     companion object {
         const val MOTION_INTERVAL_MICROS: Long = 20_000L
+        const val TEST_SHUTTER_CAMERA_WAIT_MS: Long = 5_000L
+        const val TEST_SHUTTER_POLL_MS: Long = 250L
+        const val TEST_SHUTTER_SETTLE_MS: Long = 1_000L
         const val CAMERA_REMOTE_GESTURE_OWNER: String = "camera_remote"
     }
 }

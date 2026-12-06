@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -29,6 +30,12 @@ enum class CameraStemTrigger(val label: String) {
 interface CameraShutterBridge {
     fun isAccessibilityActive(): Boolean
     fun triggerShutter(calibratedPoints: Map<String, CalibratedPoint>): Boolean
+
+    /** Opens the default camera app; false when no camera app could be started. */
+    fun launchCamera(): Boolean
+
+    /** True when the window in front belongs to an app Android lists as a camera. */
+    fun isCameraInForeground(): Boolean
 }
 
 /** Android [CameraRemoteAccessibilityService] implementation of [CameraShutterBridge]. */
@@ -41,6 +48,16 @@ class AndroidCameraShutterBridge(context: Context) : CameraShutterBridge {
 
     override fun triggerShutter(calibratedPoints: Map<String, CalibratedPoint>): Boolean =
         CameraRemoteAccessibilityService.triggerShutter(calibratedPoints)
+
+    override fun launchCamera(): Boolean = runCatching {
+        appContext.startActivity(
+            Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        true
+    }.getOrDefault(false)
+
+    override fun isCameraInForeground(): Boolean =
+        CameraRemoteAccessibilityService.isCameraInForeground(appContext)
 }
 
 /**
@@ -98,7 +115,8 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
             nodes = collected.map { it.candidate },
             calibratedPoints = calibratedPoints,
             screenWidthPx = screenWidthPx,
-            screenHeightPx = screenHeightPx
+            screenHeightPx = screenHeightPx,
+            isCameraApp = isCameraPackage(this, packageName)
         )
 
         return when (target) {
@@ -241,10 +259,32 @@ class CameraRemoteAccessibilityService : AccessibilityService() {
         @Volatile
         private var activeInstance: CameraRemoteAccessibilityService? = null
 
+        /** Intents only camera apps answer; the manifest's `<queries>` makes their handlers visible. */
+        private val CAMERA_INTENT_ACTIONS = listOf(
+            MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA,
+            MediaStore.ACTION_IMAGE_CAPTURE,
+            MediaStore.INTENT_ACTION_VIDEO_CAMERA
+        )
+
         fun triggerShutter(calibratedPoints: Map<String, CalibratedPoint>): Boolean {
             val instance = activeInstance ?: return false
             return runCatching { instance.performSmartShutter(calibratedPoints) }.getOrDefault(false)
         }
+
+        /** True when [packageName] has an activity for a standard camera intent. */
+        fun isCameraPackage(context: Context, packageName: String?): Boolean {
+            val pkg = packageName?.trim().orEmpty()
+            if (pkg.isEmpty()) return false
+            val pm = context.packageManager
+            return CAMERA_INTENT_ACTIONS.any { action ->
+                runCatching {
+                    pm.queryIntentActivities(Intent(action).setPackage(pkg), 0).isNotEmpty()
+                }.getOrDefault(false)
+            }
+        }
+
+        fun isCameraInForeground(context: Context): Boolean =
+            isCameraPackage(context, _activeWindowPackage.value)
 
         fun isAccessibilityEnabled(context: Context): Boolean {
             val manager = context.getSystemService(AccessibilityManager::class.java) ?: return false

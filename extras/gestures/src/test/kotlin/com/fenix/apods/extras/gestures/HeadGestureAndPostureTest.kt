@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
@@ -139,6 +140,9 @@ class HeadGestureAndPostureTest {
         val triggeredWith = mutableListOf<Map<String, CalibratedPoint>>()
         var returnValue = true
         var throwOnTrigger: Throwable? = null
+        var cameraLaunchSucceeds = true
+        var cameraLaunches = 0
+        var cameraInForeground = false
 
         override fun isAccessibilityActive(): Boolean = active
 
@@ -147,6 +151,13 @@ class HeadGestureAndPostureTest {
             triggeredWith += calibratedPoints.toMap()
             return returnValue
         }
+
+        override fun launchCamera(): Boolean {
+            cameraLaunches++
+            return cameraLaunchSucceeds
+        }
+
+        override fun isCameraInForeground(): Boolean = cameraInForeground
     }
 
     private class FakeGesturesTransport(
@@ -383,7 +394,8 @@ class HeadGestureAndPostureTest {
                 nodes = colorOsNodes,
                 calibratedPoints = calibrated,
                 screenWidthPx = 1080,
-                screenHeightPx = 2400
+                screenHeightPx = 2400,
+                isCameraApp = true
             )
         )
 
@@ -442,11 +454,13 @@ class HeadGestureAndPostureTest {
                 nodes = gcamNodes,
                 calibratedPoints = calibrated,
                 screenWidthPx = 1080,
-                screenHeightPx = 2400
+                screenHeightPx = 2400,
+                isCameraApp = true
             )
         )
 
-        // Priority 3: Calibrated 1-tap crosshair coordinates used when neither ID nor generic heuristics match
+        // Priority 3: Calibrated 1-tap crosshair coordinates used when neither ID nor generic heuristics match.
+        // A package the user calibrated counts as opted in even when Android does not list it as a camera app.
         val opaqueCustomNodes = listOf(
             ShutterNodeCandidate(
                 viewIdResourceName = null,
@@ -465,7 +479,8 @@ class HeadGestureAndPostureTest {
                 nodes = opaqueCustomNodes,
                 calibratedPoints = calibrated,
                 screenWidthPx = 1080,
-                screenHeightPx = 2400
+                screenHeightPx = 2400,
+                isCameraApp = false
             )
         )
 
@@ -477,7 +492,8 @@ class HeadGestureAndPostureTest {
                 nodes = opaqueCustomNodes,
                 calibratedPoints = calibrated,
                 screenWidthPx = 1080,
-                screenHeightPx = 2400
+                screenHeightPx = 2400,
+                isCameraApp = true
             )
         )
     }
@@ -890,7 +906,8 @@ class HeadGestureAndPostureTest {
                 nodes = nodes,
                 calibratedPoints = emptyMap(),
                 screenWidthPx = 1080,
-                screenHeightPx = 2400
+                screenHeightPx = 2400,
+                isCameraApp = true
             )
         )
 
@@ -904,4 +921,158 @@ class HeadGestureAndPostureTest {
         assertTrue(ApodsNotificationListener.hasPositiveActionKeyword("Mark as read"))
         assertTrue(ApodsNotificationListener.hasPositiveActionKeyword("OK"))
     }
+
+    @Test
+    fun testCameraShutterMatcherIgnoresShutterLookingButtonsOutsideCameraApps() {
+        // A chat app's "Take photo" button looks exactly like a generic camera shutter.
+        val chatNodes = listOf(
+            ShutterNodeCandidate(
+                viewIdResourceName = "com.example.chat:id/take_photo",
+                contentDescription = "Take photo",
+                text = null,
+                className = "android.widget.ImageButton",
+                clickable = true,
+                boundsCenterX = 540f,
+                boundsCenterY = 2050f
+            )
+        )
+
+        // Not a camera app and not calibrated -> a stem press must not tap anything.
+        assertEquals(
+            ShutterTarget.None,
+            CameraShutterMatcher.findTarget(
+                packageName = "com.example.chat",
+                nodes = chatNodes,
+                calibratedPoints = emptyMap(),
+                screenWidthPx = 1080,
+                screenHeightPx = 2400,
+                isCameraApp = false
+            )
+        )
+
+        // The same button inside an app Android lists as a camera is a valid shutter.
+        assertEquals(
+            ShutterTarget.NodeIndex(0),
+            CameraShutterMatcher.findTarget(
+                packageName = "com.example.chat",
+                nodes = chatNodes,
+                calibratedPoints = emptyMap(),
+                screenWidthPx = 1080,
+                screenHeightPx = 2400,
+                isCameraApp = true
+            )
+        )
+
+        // A calibrated non-camera package only gets its saved crosshair, never the generic heuristic.
+        assertEquals(
+            ShutterTarget.TapPoint(540f, 1200f),
+            CameraShutterMatcher.findTarget(
+                packageName = "com.example.chat",
+                nodes = chatNodes,
+                calibratedPoints = mapOf(
+                    "com.example.chat" to CalibratedPoint("com.example.chat", 0.5f, 0.5f)
+                ),
+                screenWidthPx = 1080,
+                screenHeightPx = 2400,
+                isCameraApp = false
+            )
+        )
+    }
+
+    @Test
+    fun testAdbEnableCommandAppendsTheServiceWithoutDoubleQuotes() {
+        val command = cameraRemoteAdbEnableCommand(
+            "com.fenix.apods/com.fenix.apods.extras.gestures.CameraRemoteAccessibilityService"
+        )
+        assertEquals(
+            "adb shell 'v=\$(settings get secure enabled_accessibility_services); " +
+                "case \$v in null) v=;; esac; " +
+                "settings put secure enabled_accessibility_services " +
+                "\${v:+\$v:}com.fenix.apods/com.fenix.apods.extras.gestures.CameraRemoteAccessibilityService; " +
+                "settings put secure accessibility_enabled 1'",
+            command
+        )
+        assertFalse(command.contains('"'))
+    }
+
+    @Test
+    fun testTestShutterOpensTheCameraAndFiresOnceItIsInFront() =
+        runTest(StandardTestDispatcher()) {
+            val cameraBridge = FakeCameraShutterBridge(active = true)
+            val coordinator = GesturesCoordinator(
+                transport = FakeGesturesTransport(),
+                settingsStore = InMemoryGesturesSettingsStore(),
+                callGestureCoordinator = CallGestureCoordinator(
+                    FakeCallActionBridge(permissionsGranted = false, ringing = false)
+                ),
+                notificationBridge = FakeNotificationGestureBridge(),
+                postureAlertBridge = FakePostureAlertBridge(),
+                cameraShutterBridge = cameraBridge,
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            coordinator.triggerTestCameraShutter()
+            runCurrent()
+
+            // The camera is opened first; nothing is tapped while Apods itself is still in front.
+            assertEquals(1, cameraBridge.cameraLaunches)
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertTrue(cameraBridge.triggeredWith.isEmpty())
+
+            // Camera comes to the front -> the shutter fires once after the settle delay.
+            cameraBridge.cameraInForeground = true
+            advanceTimeBy(
+                GesturesCoordinator.TEST_SHUTTER_POLL_MS + GesturesCoordinator.TEST_SHUTTER_SETTLE_MS + 1L
+            )
+            runCurrent()
+            assertEquals(1, cameraBridge.triggeredWith.size)
+
+            advanceTimeBy(GesturesCoordinator.TEST_SHUTTER_CAMERA_WAIT_MS)
+            runCurrent()
+            assertEquals(1, cameraBridge.triggeredWith.size)
+        }
+
+    @Test
+    fun testTestShutterNeverFiresWhenTheCameraDoesNotOpen() =
+        runTest(StandardTestDispatcher()) {
+            val cameraBridge = FakeCameraShutterBridge(active = true)
+            val coordinator = GesturesCoordinator(
+                transport = FakeGesturesTransport(),
+                settingsStore = InMemoryGesturesSettingsStore(),
+                callGestureCoordinator = CallGestureCoordinator(
+                    FakeCallActionBridge(permissionsGranted = false, ringing = false)
+                ),
+                notificationBridge = FakeNotificationGestureBridge(),
+                postureAlertBridge = FakePostureAlertBridge(),
+                cameraShutterBridge = cameraBridge,
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            // Camera starts but never reaches the front -> give up without tapping.
+            coordinator.triggerTestCameraShutter()
+            advanceTimeBy(GesturesCoordinator.TEST_SHUTTER_CAMERA_WAIT_MS + 5_000L)
+            runCurrent()
+            assertTrue(cameraBridge.triggeredWith.isEmpty())
+            assertNotNull(coordinator.uiState.value.statusMessage)
+
+            // No camera app can be started at all -> no wait, no tap, a message instead.
+            cameraBridge.cameraLaunchSucceeds = false
+            cameraBridge.cameraInForeground = true
+            coordinator.clearStatusMessage()
+            coordinator.triggerTestCameraShutter()
+            advanceTimeBy(GesturesCoordinator.TEST_SHUTTER_CAMERA_WAIT_MS + 5_000L)
+            runCurrent()
+            assertEquals(2, cameraBridge.cameraLaunches)
+            assertTrue(cameraBridge.triggeredWith.isEmpty())
+            assertNotNull(coordinator.uiState.value.statusMessage)
+
+            // Accessibility off -> the camera is not even opened.
+            cameraBridge.active = false
+            coordinator.triggerTestCameraShutter()
+            runCurrent()
+            assertEquals(2, cameraBridge.cameraLaunches)
+        }
 }

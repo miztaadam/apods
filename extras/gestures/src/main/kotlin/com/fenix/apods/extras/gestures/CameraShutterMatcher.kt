@@ -2,6 +2,18 @@ package com.fenix.apods.extras.gestures
 
 import java.util.Locale
 
+/**
+ * One-line adb command that turns the Camera Remote service on from a computer, for phones such as
+ * ColorOS 17 that block sideloaded apps from accessibility and hide "Allow restricted settings".
+ * It appends [serviceComponent] to the enabled list, so services that are already on stay on.
+ * No double quotes inside: Windows PowerShell 5.1 strips them from native command arguments.
+ */
+fun cameraRemoteAdbEnableCommand(serviceComponent: String): String =
+    "adb shell 'v=\$(settings get secure enabled_accessibility_services); " +
+        "case \$v in null) v=;; esac; " +
+        "settings put secure enabled_accessibility_services \${v:+\$v:}$serviceComponent; " +
+        "settings put secure accessibility_enabled 1'"
+
 /** Lightweight accessibility node snapshot consumed by [CameraShutterMatcher]. */
 data class ShutterNodeCandidate(
     val viewIdResourceName: String?,
@@ -32,8 +44,9 @@ sealed interface ShutterTarget {
 /**
  * Pure-Kotlin 3-tier hybrid shutter matcher:
  * 1. Exact ColorOS / Oplus / OnePlus / Oppo camera shutter resource IDs.
- * 2. Generic clickable shutter heuristics across third-party camera apps (excluding switch/flip/settings/flash).
+ * 2. Generic clickable shutter heuristics, only in apps Android lists as cameras (excluding switch/flip/settings/flash).
  * 3. Saved 1-tap crosshair [CalibratedPoint] mapped to screen pixels for `dispatchGesture`.
+ * Any other app gets [ShutterTarget.None], so a stem press never taps buttons outside a camera.
  */
 object CameraShutterMatcher {
 
@@ -84,12 +97,14 @@ object CameraShutterMatcher {
         nodes: List<ShutterNodeCandidate>,
         calibratedPoints: Map<String, CalibratedPoint>,
         screenWidthPx: Int,
-        screenHeightPx: Int
+        screenHeightPx: Int,
+        isCameraApp: Boolean
     ): ShutterTarget {
         val normalizedPackage = packageName.trim()
+        val isStockCamera = normalizedPackage.lowercase(Locale.US) in COLOROS_CAMERA_PACKAGES
 
         // Priority 1: ColorOS / Oplus / OnePlus stock camera exact shutter resource IDs
-        if (normalizedPackage.lowercase(Locale.US) in COLOROS_CAMERA_PACKAGES) {
+        if (isStockCamera) {
             val clickableMatch = nodes.indexOfFirst { node ->
                 node.visibleToUser && node.enabled && node.clickable &&
                     matchesColorOsShutterId(node.viewIdResourceName)
@@ -106,15 +121,18 @@ object CameraShutterMatcher {
             }
         }
 
-        // Priority 2: Generic clickable shutter heuristics for third-party cameras
-        val genericMatch = nodes.indexOfFirst { node ->
-            matchesGenericShutter(node)
-        }
-        if (genericMatch >= 0) {
-            return ShutterTarget.NodeIndex(genericMatch)
+        // Priority 2: Generic clickable shutter heuristics, only inside apps Android lists as cameras.
+        // Elsewhere a "Take photo" or "Capture" button belongs to a chat, scanner or banking app.
+        if (isStockCamera || isCameraApp) {
+            val genericMatch = nodes.indexOfFirst { node ->
+                matchesGenericShutter(node)
+            }
+            if (genericMatch >= 0) {
+                return ShutterTarget.NodeIndex(genericMatch)
+            }
         }
 
-        // Priority 3: Saved 1-tap crosshair coordinate fallback
+        // Priority 3: Saved 1-tap crosshair coordinate fallback (a calibrated package is an explicit opt-in)
         val calibrated = calibratedPoints[normalizedPackage]
             ?: calibratedPoints.entries.firstOrNull { it.key.equals(normalizedPackage, ignoreCase = true) }?.value
         if (calibrated != null &&
