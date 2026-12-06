@@ -8,6 +8,8 @@ import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.EarPlacement
 import com.fenix.apods.protocol.model.ListeningMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
@@ -23,6 +25,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1016,6 +1019,76 @@ class AacpCommandQueueAndFsmTest {
         override fun close() {
             closeCount++
             isConnected = false
+        }
+    }
+
+    @Test
+    fun testAacpConnectThatNeverCompletesTimesOutClosesSocketAndRetries() = runTest {
+        // 06:23 X10 trace: the stack never sent the L2CAP 0x1001 request, so connect() blocked
+        // until the AirPods dropped the ACL 34s later. Apods must give up on its own and retry.
+        val hanging = HangingConnectTransport()
+        val created = mutableListOf<AacpTransport>()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime },
+            aacpConnectTimeoutMs = 8_000L
+        )
+
+        fsm.startSession {
+            val transport: AacpTransport = if (created.isEmpty()) hanging else FakeAacpTransport()
+            created.add(transport)
+            transport
+        }
+        try {
+            runCurrent()
+            assertEquals(ConnectionPhase.CONNECTING_AACP, fsm.connectionPhase.value)
+
+            advanceTimeBy(7_999L)
+            runCurrent()
+            assertEquals(0, hanging.closeCount)
+            assertEquals(ConnectionPhase.CONNECTING_AACP, fsm.connectionPhase.value)
+
+            advanceTimeBy(1L)
+            runCurrent()
+            assertTrue(hanging.closeCount >= 1)
+            assertEquals(ConnectionPhase.RECONNECTING, fsm.connectionPhase.value)
+
+            // Normal reconnect backoff (500ms) then a fresh socket that connects.
+            advanceTimeBy(500L)
+            runCurrent()
+            assertEquals(2, created.size)
+            assertEquals(ConnectionPhase.HANDSHAKING, fsm.connectionPhase.value)
+        } finally {
+            // Releases the blocked connect() even when an assertion above fails.
+            fsm.disconnect()
+            runCurrent()
+        }
+    }
+
+    /**
+     * Mimics BluetoothSocket.connect(): blocks without honouring coroutine cancellation and only
+     * returns (with an IOException) once close() is called on the socket.
+     */
+    private class HangingConnectTransport : AacpTransport {
+        private val closed = CompletableDeferred<Unit>()
+        var closeCount: Int = 0
+            private set
+
+        override val isConnected: Boolean
+            get() = false
+
+        override suspend fun connect() {
+            withContext(NonCancellable) { closed.await() }
+            throw IOException("read failed, socket might closed")
+        }
+
+        override suspend fun read(buffer: ByteArray): Int = throw IOException("not connected")
+
+        override suspend fun write(packet: ByteArray) = throw IOException("not connected")
+
+        override fun close() {
+            closeCount++
+            closed.complete(Unit)
         }
     }
 

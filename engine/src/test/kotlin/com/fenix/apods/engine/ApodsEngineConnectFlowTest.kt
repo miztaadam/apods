@@ -7,7 +7,9 @@ import com.fenix.apods.engine.store.MonotonicClock
 import com.fenix.apods.engine.transport.AacpTransport
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.engine.transport.ConnectionStateMachine
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -174,5 +176,84 @@ class ApodsEngineConnectFlowTest {
         stateMachine.disconnect()
         runCurrent()
         observeJob.cancel()
+    }
+
+    @Test
+    fun testAudioConnectFinishingWhileAclFastPathAacpIsConnectingDoesNotRestartSession() = runTest {
+        // 06:23 X10 trace: CDM presence + ACTION_ACL_CONNECTED fired 30ms apart. The ACL fast path
+        // started AACP while A2DP/HFP was still connecting; when audio connected, the audio path
+        // started a second session that closed the first socket 6ms into its connect().
+        val clock = MonotonicClock { testScheduler.currentTime }
+        val reconciler = ApodsStateReconciler(clock = clock)
+        val stateMachine = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val audioResult = CompletableDeferred<ProfileResult>()
+        var audioPathTransportsCreated = 0
+
+        val attempt = async {
+            runAudioConnectAttempt(
+                stateMachine = stateMachine,
+                reconciler = reconciler,
+                connectAudio = { audioResult.await() },
+                currentTier = { ProfileDriverTier.DIRECT_CDM },
+                transportFactory = {
+                    audioPathTransportsCreated++
+                    FakeTransport()
+                }
+            )
+        }
+        runCurrent()
+        assertEquals(ConnectionPhase.CONNECTING_AUDIO, stateMachine.connectionPhase.value)
+
+        val fastPath = GatedConnectTransport()
+        stateMachine.startSession { fastPath }
+        runCurrent()
+        assertEquals(ConnectionPhase.CONNECTING_AACP, stateMachine.connectionPhase.value)
+
+        audioResult.complete(ProfileResult.Connected(ProfileDriverTier.DIRECT_CDM))
+        assertEquals(ProfileResult.Connected(ProfileDriverTier.DIRECT_CDM), attempt.await())
+        runCurrent()
+
+        assertEquals(0, fastPath.closeCount)
+        assertEquals(0, audioPathTransportsCreated)
+
+        fastPath.connectGate.complete(Unit)
+        runCurrent()
+        assertEquals(ConnectionPhase.HANDSHAKING, stateMachine.connectionPhase.value)
+
+        stateMachine.disconnect()
+        runCurrent()
+    }
+
+    private class GatedConnectTransport : AacpTransport {
+        val connectGate = CompletableDeferred<Unit>()
+        private val channel = Channel<ByteArray>(Channel.UNLIMITED)
+        var closeCount: Int = 0
+            private set
+        override var isConnected: Boolean = false
+            private set
+
+        override suspend fun connect() {
+            connectGate.await()
+            isConnected = true
+        }
+
+        override suspend fun read(buffer: ByteArray): Int {
+            val bytes = channel.receiveCatching().getOrNull() ?: return -1
+            val count = minOf(buffer.size, bytes.size)
+            bytes.copyInto(buffer, 0, 0, count)
+            return count
+        }
+
+        override suspend fun write(packet: ByteArray) = Unit
+
+        override fun close() {
+            closeCount++
+            isConnected = false
+            connectGate.cancel()
+            channel.close()
+        }
     }
 }

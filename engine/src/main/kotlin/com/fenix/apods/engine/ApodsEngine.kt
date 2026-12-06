@@ -1437,7 +1437,7 @@ internal suspend fun runAudioConnectAttempt(
     when (result) {
         is ProfileResult.Connected -> {
             reconciler.setErrorBanner(null)
-            stateMachine.startSession(transportFactory)
+            stateMachine.startSessionIfIdle(transportFactory)
         }
 
         ProfileResult.NeedsUserPrompt -> {

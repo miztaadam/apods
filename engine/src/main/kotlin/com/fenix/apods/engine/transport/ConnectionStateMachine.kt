@@ -19,6 +19,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -35,6 +36,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class ConnectionPhase {
     DISCONNECTED,
@@ -64,7 +66,8 @@ class ConnectionStateMachine(
     private val reconnectDelaysMs: List<Long> = DEFAULT_RECONNECT_DELAYS_MS,
     private val variableFlushDelayMs: Long = DEFAULT_VARIABLE_FLUSH_DELAY_MS,
     private val handshakePacingDelayMs: Long = 0L,
-    private val isAclConnected: () -> Boolean = { true }
+    private val isAclConnected: () -> Boolean = { true },
+    private val aacpConnectTimeoutMs: Long = DEFAULT_AACP_CONNECT_TIMEOUT_MS
 ) {
     private val stateLock = Any()
     private val diagnosticsLock = Any()
@@ -127,10 +130,27 @@ class ConnectionStateMachine(
     }
 
     fun startSession(transportFactory: () -> AacpTransport) {
+        startSessionInternal(transportFactory, onlyIfIdle = false)
+    }
+
+    /**
+     * Starts a session only when none is running. Used once audio profiles connect, so an AACP
+     * session the ACL fast path already started is never torn down mid-connect.
+     */
+    fun startSessionIfIdle(transportFactory: () -> AacpTransport): Boolean =
+        startSessionInternal(transportFactory, onlyIfIdle = true)
+
+    private fun startSessionInternal(
+        transportFactory: () -> AacpTransport,
+        onlyIfIdle: Boolean
+    ): Boolean {
         val oldJob: Job?
         val oldTransport: AacpTransport?
         val newJob: Job
         synchronized(stateLock) {
+            if (onlyIfIdle && !explicitDisconnect && sessionManagerJob?.isActive == true) {
+                return false
+            }
             explicitDisconnect = false
             oldJob = sessionManagerJob
             oldTransport = activeTransport
@@ -143,6 +163,7 @@ class ConnectionStateMachine(
         }
         oldTransport?.close()
         newJob.start()
+        return true
     }
 
     suspend fun sendVerifiedControl(
@@ -305,6 +326,34 @@ class ConnectionStateMachine(
         }
     }
 
+    /**
+     * BluetoothSocket.connect() blocks and ignores coroutine cancellation, so a stalled stack (no
+     * L2CAP request ever sent) would hang CONNECTING_AACP indefinitely. Closing the socket is the
+     * only way to unblock it; the IOException then feeds the normal reconnect backoff.
+     */
+    private suspend fun connectWithTimeout(transport: AacpTransport) = coroutineScope {
+        val timedOut = AtomicBoolean(false)
+        val watchdog = launch {
+            delay(aacpConnectTimeoutMs)
+            timedOut.set(true)
+            runCatching { Log.w(AACP_LOG_TAG, "AACP L2CAP connect timed out after ${aacpConnectTimeoutMs}ms -> closing socket") }
+            runCatching { transport.close() }
+        }
+        try {
+            transport.connect()
+        } catch (ce: CancellationException) {
+            if (timedOut.get() && currentCoroutineContext().isActive) {
+                throw IOException("AACP L2CAP connect timed out after ${aacpConnectTimeoutMs}ms")
+            }
+            throw ce
+        } finally {
+            watchdog.cancel()
+        }
+        if (timedOut.get()) {
+            throw IOException("AACP L2CAP connect timed out after ${aacpConnectTimeoutMs}ms")
+        }
+    }
+
     private suspend fun runSingleSession(
         transport: AacpTransport,
         ownerJob: Job?
@@ -329,7 +378,7 @@ class ConnectionStateMachine(
         }
 
         try {
-            transport.connect()
+            connectWithTimeout(transport)
             if (explicitDisconnect || !currentCoroutineContext().isActive) {
                 return SessionOutcome(0L)
             }
@@ -729,6 +778,7 @@ class ConnectionStateMachine(
         const val DEFAULT_MAX_COMMAND_RETRIES: Int = 2
         const val DEFAULT_VARIABLE_FLUSH_DELAY_MS: Long = 35L
         val DEFAULT_RECONNECT_DELAYS_MS: List<Long> = listOf(500L, 1_000L, 2_000L)
+        const val DEFAULT_AACP_CONNECT_TIMEOUT_MS: Long = 8_000L
 
         private const val AACP_LOG_TAG: String = "ApodsAacp"
         private const val HANDSHAKE_PRIMARY: Byte = 0x03
