@@ -3,10 +3,13 @@ package com.fenix.apods.extras.findmy
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.EarPlacement
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
@@ -25,6 +28,9 @@ class FindMyTest {
         var openCount: Int = 0
         var openReturn: Boolean = true
         var failWriteWith: Throwable? = null
+        var openGate: CompletableDeferred<Boolean>? = null
+        var writeGate: CompletableDeferred<Int>? = null
+        var writeReturnOverride: Int? = null
         val writtenChunks = mutableListOf<ShortArray>()
         var drainCalls: Int = 0
         var interruptCalls: Int = 0
@@ -34,11 +40,28 @@ class FindMyTest {
 
         override suspend fun open(sampleRateHz: Int): Boolean {
             openCount++
+            val gate = openGate
+            if (gate != null) {
+                return gate.await()
+            }
             return openReturn
         }
 
         override suspend fun writeStereoPcm(samples: ShortArray): Int {
             failWriteWith?.let { throw it }
+            val gate = writeGate
+            if (gate != null) {
+                val res = gate.await()
+                if (res > 0) {
+                    writtenChunks += samples.copyOf()
+                }
+                return res
+            }
+            val override = writeReturnOverride
+            if (override != null) {
+                if (override > 0) writtenChunks += samples.copyOf()
+                return override
+            }
             writtenChunks += samples.copyOf()
             return samples.size
         }
@@ -392,4 +415,267 @@ class FindMyTest {
             coordinator.clearDropPin()
             assertNull(coordinator.uiState.value.dropLocation)
         }
+
+    @Test
+    fun testAndroidStereoAudioSinkRapidInterruptDoesNotKillNewTrackAndCancellationReleasesTrack() =
+        runTest(StandardTestDispatcher()) {
+            val createdTracks = mutableListOf<FakeStereoTrackHandle>()
+            var onTrackCreated: ((FakeStereoTrackHandle) -> Unit)? = null
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val sink = AndroidStereoAudioSink(
+                scope = backgroundScope,
+                ioDispatcher = dispatcher,
+                trackFactory = {
+                    FakeStereoTrackHandle().also { handle ->
+                        createdTracks += handle
+                        onTrackCreated?.invoke(handle)
+                    }
+                }
+            )
+
+            // 1. Open track 1, trigger interruptAndCloseAsync() (stopGen=2), immediately open track 2 (myGen=3).
+            assertTrue(sink.open(44_100))
+            assertEquals(1, createdTracks.size)
+            val track1 = createdTracks[0]
+            assertTrue(track1.playCalls == 1)
+
+            sink.interruptAndCloseAsync()
+            assertTrue(sink.open(44_100))
+            assertEquals(2, createdTracks.size)
+            val track2 = createdTracks[1]
+            assertEquals(1, track2.playCalls)
+
+            // Let background cleanup coroutine from stopGen=2 finish: track1 MUST be released, track2 MUST remain alive!
+            runCurrent()
+            assertTrue("Old track1 must be released", track1.released)
+            assertFalse("New track2 must NOT be killed by older interruptAndCloseAsync()", track2.released)
+
+            // Subsequent interruptAndCloseAsync() (stopGen=4) MUST release track2.
+            sink.interruptAndCloseAsync()
+            runCurrent()
+            assertTrue("New track2 must be released by subsequent interrupt", track2.released)
+
+            // 2. Cancellation occurring during track creation/before play() MUST release track without calling play().
+            lateinit var openJob: kotlinx.coroutines.Job
+            onTrackCreated = {
+                openJob.cancel()
+            }
+            openJob = launch {
+                sink.open(44_100)
+            }
+            runCurrent()
+            assertEquals(3, createdTracks.size)
+            val cancelledTrack = createdTracks[2]
+            assertEquals("Cancelled track must not call play()", 0, cancelledTrack.playCalls)
+            assertTrue("Cancelled track must be released immediately without leaking", cancelledTrack.released)
+        }
+
+    @Test
+    fun testBudPingConcurrentStopAndCancelDuringOpenOrWriteNeverLeaveIsPlayingTrue() =
+        runTest(StandardTestDispatcher()) {
+            // A. stop() called while suspended inside open()
+            val openGate = CompletableDeferred<Boolean>()
+            val sinkA = FakeStereoAudioSink().apply { this.openGate = openGate }
+            val playerA = BudPingPlayer(sinkA, backgroundScope, pulseGapMs = 200L, maxPulses = 5)
+
+            val deferredPlayA = async {
+                playerA.play(PingTarget.LEFT, EarPlacement.OUT_OF_EAR, EarPlacement.OUT_OF_EAR)
+            }
+            runCurrent()
+            playerA.stop()
+            openGate.complete(true)
+            val resA = deferredPlayA.await()
+            runCurrent()
+
+            assertTrue("Play aborted mid-open should fail cleanly", resA is PingResult.Failed)
+            assertFalse(playerA.isPlaying.value)
+            assertNull(playerA.activeTarget.value)
+            assertEquals(0, sinkA.totalSamplesWritten)
+            assertTrue(sinkA.interruptCalls > 0)
+
+            // B. Cancellation during open() invokes interruptAndCloseAsync()
+            val neverOpenGate = CompletableDeferred<Boolean>()
+            val sinkB = FakeStereoAudioSink().apply { this.openGate = neverOpenGate }
+            val playerB = BudPingPlayer(sinkB, backgroundScope, pulseGapMs = 200L, maxPulses = 5)
+            val jobB = launch {
+                playerB.play(PingTarget.RIGHT, EarPlacement.OUT_OF_EAR, EarPlacement.OUT_OF_EAR)
+            }
+            runCurrent()
+            val interruptsBeforeCancel = sinkB.interruptCalls
+            jobB.cancel()
+            runCurrent()
+            assertTrue(
+                "Cancellation during open() must trigger interruptAndCloseAsync()",
+                sinkB.interruptCalls > interruptsBeforeCancel
+            )
+            assertFalse(playerB.isPlaying.value)
+
+            // C. stop() called while suspended inside writeStereoPcm(initialFrame)
+            val writeGate = CompletableDeferred<Int>()
+            val sinkC = FakeStereoAudioSink().apply { this.writeGate = writeGate }
+            val playerC = BudPingPlayer(sinkC, backgroundScope, pulseGapMs = 200L, maxPulses = 5)
+            val deferredPlayC = async {
+                playerC.play(PingTarget.BOTH, EarPlacement.OUT_OF_EAR, EarPlacement.OUT_OF_EAR)
+            }
+            runCurrent()
+            playerC.stop()
+            writeGate.complete(22_050)
+            val resC = deferredPlayC.await()
+            runCurrent()
+
+            assertTrue("Play stopped mid-write should return Failed", resC is PingResult.Failed)
+            assertFalse("isPlaying must stay false when stopped mid-write", playerC.isPlaying.value)
+            assertNull("activeTarget must stay null when stopped mid-write", playerC.activeTarget.value)
+        }
+
+    @Test
+    fun testCoordinatorMidOpenInEarInsertionStopsPingImmediately() =
+        runTest(StandardTestDispatcher()) {
+            val engine = FakeFindMyEngineBridge(
+                ApodsSnapshot(
+                    targetName = "AirPods Pro 3",
+                    connectionPhase = ConnectionPhase.READY,
+                    leftPlacement = EarPlacement.OUT_OF_EAR,
+                    rightPlacement = EarPlacement.OUT_OF_EAR
+                )
+            )
+            val openGate = CompletableDeferred<Boolean>()
+            val sink = FakeStereoAudioSink().apply { this.openGate = openGate }
+            val coordinator = FindMyCoordinator(
+                engineBridge = engine,
+                locationStore = LastLocationStore(
+                    FakeLocationProviderBridge(permissionGranted = false),
+                    InMemoryDropLocationPersistence()
+                ),
+                pingPlayer = BudPingPlayer(sink, backgroundScope, pulseGapMs = 200L, maxPulses = 5),
+                proximityEstimator = RssiProximityEstimator(),
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            val deferred = async { coordinator.playPing(PingTarget.LEFT) }
+            runCurrent()
+
+            // User places Left bud in ear WHILE AudioTrack.open() is suspended!
+            engine.updateSnapshot { it.copy(leftPlacement = EarPlacement.IN_EAR) }
+            runCurrent()
+
+            // Now open() completes: coordinator must immediately stop ping & sync UI state.
+            openGate.complete(true)
+            val result = deferred.await()
+            runCurrent()
+
+            assertTrue("Result must reflect in-ear safety stop", result is PingResult.BlockedInEar)
+            assertFalse("isPinging must be false after mid-open IN_EAR stop", coordinator.uiState.value.isPinging)
+            assertNull(coordinator.uiState.value.activePingTarget)
+            assertTrue(sink.interruptCalls > 0)
+            assertTrue(
+                coordinator.uiState.value.statusMessage.orEmpty().contains("in ear", ignoreCase = true)
+            )
+        }
+
+    @Test
+    fun testSlowLocationProviderDoesNotStallSnapshotUpdatesOrLoseRapidDisconnectSequence() =
+        runTest(StandardTestDispatcher()) {
+            val engine = FakeFindMyEngineBridge(
+                ApodsSnapshot(
+                    targetName = "AirPods Pro 3",
+                    connectionPhase = ConnectionPhase.READY
+                )
+            )
+            val fetchGates = ArrayDeque<CompletableDeferred<LocationFix?>>()
+            val slowProvider = object : LocationProviderBridge {
+                override fun hasLocationPermission(): Boolean = true
+                override suspend fun fetchCurrentOrLastLocation(): LocationFix? {
+                    val gate = CompletableDeferred<LocationFix?>()
+                    fetchGates.addLast(gate)
+                    return gate.await()
+                }
+            }
+            val persistence = InMemoryDropLocationPersistence()
+            val coordinator = FindMyCoordinator(
+                engineBridge = engine,
+                locationStore = LastLocationStore(slowProvider, persistence),
+                pingPlayer = BudPingPlayer(FakeStereoAudioSink(), backgroundScope),
+                proximityEstimator = RssiProximityEstimator(),
+                scope = backgroundScope
+            )
+            runCurrent()
+            assertTrue(coordinator.uiState.value.isAudioConnected)
+
+            // Disconnect #1 triggers async location fetch; uiState MUST update immediately while fetch suspends!
+            engine.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            assertEquals(ConnectionPhase.DISCONNECTED, coordinator.uiState.value.connectionPhase)
+            assertFalse(coordinator.uiState.value.isAudioConnected)
+            assertEquals(1, fetchGates.size)
+
+            // Fast reconnect + Disconnect #2 while fetch #1 is STILL suspended must NOT be lost!
+            engine.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.READY, targetName = "Alex's Pro 3") }
+            runCurrent()
+            assertTrue(coordinator.uiState.value.isAudioConnected)
+            engine.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            assertEquals(ConnectionPhase.DISCONNECTED, coordinator.uiState.value.connectionPhase)
+            assertEquals(2, fetchGates.size)
+
+            // Fetch #1 finishes late after Fetch #2 already succeeded -> older fetch #1 MUST NOT overwrite newer fix!
+            val gate1 = fetchGates.removeFirst()
+            val gate2 = fetchGates.removeFirst()
+            gate2.complete(LocationFix(48.8566, 2.3522, 6f, 2_000_000L))
+            runCurrent()
+            assertEquals(48.8566, coordinator.uiState.value.dropLocation!!.latitude, 0.0001)
+
+            gate1.complete(LocationFix(10.0, 20.0, 50f, 1_000_000L))
+            runCurrent()
+            assertEquals(48.8566, coordinator.uiState.value.dropLocation!!.latitude, 0.0001)
+
+            // Clearing pin while another fetch is in flight prevents stale resurrection.
+            engine.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.READY) }
+            runCurrent()
+            engine.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            assertEquals(1, fetchGates.size)
+            coordinator.clearDropPin()
+            assertNull(coordinator.uiState.value.dropLocation)
+
+            fetchGates.removeFirst().complete(LocationFix(35.6762, 139.6503, 9f, 3_000_000L))
+            runCurrent()
+            assertNull("Cleared pin must not be resurrected by stale in-flight fix", coordinator.uiState.value.dropLocation)
+        }
+
+    @Test
+    fun testPulseLoopExitsPromptlyWhenMidLoopWriteFails() =
+        runTest(StandardTestDispatcher()) {
+            val sink = FakeStereoAudioSink()
+            val player = BudPingPlayer(sink, backgroundScope, pulseGapMs = 100L, maxPulses = 10)
+            assertEquals(PingResult.Playing, player.play(PingTarget.LEFT, EarPlacement.OUT_OF_EAR, EarPlacement.OUT_OF_EAR))
+            assertEquals(1, sink.writtenChunks.size)
+
+            // Subsequent write returns 0 -> loop must break promptly instead of looping 9 more times.
+            sink.writeReturnOverride = 0
+            advanceTimeBy(1_000L)
+            runCurrent()
+            assertEquals(1, sink.writtenChunks.size)
+            assertFalse(player.isPlaying.value)
+        }
+
+    private class FakeStereoTrackHandle : StereoTrackHandle {
+        override val isInitialized: Boolean = true
+        override val playbackHeadFrames: Long = 0L
+        var playCalls: Int = 0
+        var released: Boolean = false
+
+        override fun play() {
+            playCalls++
+        }
+
+        override fun writeBlocking(samples: ShortArray, offset: Int, size: Int): Int = size
+        override fun pause() = Unit
+        override fun flush() = Unit
+        override fun stop() = Unit
+        override fun release() {
+            released = true
+        }
+    }
 }

@@ -21,6 +21,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 data class DropLocation(
@@ -116,17 +117,20 @@ class AndroidLocationProviderBridge(
         appContext.getSystemService(LocationManager::class.java)
     private val directExecutor = Executor { runnable -> runnable.run() }
 
-    override fun hasLocationPermission(): Boolean {
-        val fine = ContextCompat.checkSelfPermission(
+    override fun hasLocationPermission(): Boolean =
+        hasFineLocationPermission() || hasCoarseLocationPermission()
+
+    private fun hasFineLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-        val coarse = ContextCompat.checkSelfPermission(
+
+    private fun hasCoarseLocationPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
-        return fine || coarse
-    }
 
     @SuppressLint("MissingPermission")
     override suspend fun fetchCurrentOrLastLocation(): LocationFix? {
@@ -134,26 +138,32 @@ class AndroidLocationProviderBridge(
         val manager = locationManager ?: return null
 
         return withContext(ioDispatcher) {
-            val cached = readBestLastKnownLocation(manager)
+            val includeGps = hasFineLocationPermission()
+            val cached = readBestLastKnownLocation(manager, includeGps)
             val nowMs = wallClockEpochMs()
             if (cached != null && (nowMs - cached.time) <= FRESH_FIX_MAX_AGE_MS) {
                 return@withContext cached.toLocationFix(nowMs)
             }
 
-            val current = queryCurrentLocation(manager)
+            val current = queryCurrentLocation(manager, includeGps)
             val chosen = pickBetterLocation(current, cached)
             chosen?.toLocationFix(nowMs)
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun readBestLastKnownLocation(manager: LocationManager): Location? {
-        val candidates = listOf(
-            LocationManager.FUSED_PROVIDER,
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER,
-            LocationManager.PASSIVE_PROVIDER
-        )
+    private fun readBestLastKnownLocation(
+        manager: LocationManager,
+        includeGps: Boolean
+    ): Location? {
+        val candidates = buildList {
+            add(LocationManager.FUSED_PROVIDER)
+            if (includeGps) {
+                add(LocationManager.GPS_PROVIDER)
+            }
+            add(LocationManager.NETWORK_PROVIDER)
+            add(LocationManager.PASSIVE_PROVIDER)
+        }
         var best: Location? = null
         for (provider in candidates) {
             val loc = try {
@@ -170,38 +180,51 @@ class AndroidLocationProviderBridge(
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun queryCurrentLocation(manager: LocationManager): Location? {
-        val activeProviders = listOf(
-            LocationManager.FUSED_PROVIDER,
-            LocationManager.GPS_PROVIDER,
-            LocationManager.NETWORK_PROVIDER
-        ).filter { provider ->
+    private suspend fun queryCurrentLocation(
+        manager: LocationManager,
+        includeGps: Boolean
+    ): Location? {
+        val activeProviders = buildList {
+            add(LocationManager.FUSED_PROVIDER)
+            if (includeGps) {
+                add(LocationManager.GPS_PROVIDER)
+            }
+            add(LocationManager.NETWORK_PROVIDER)
+        }.filter { provider ->
             runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false)
         }
-        val targetProvider = activeProviders.firstOrNull() ?: return null
+        if (activeProviders.isEmpty()) return null
 
         return withTimeoutOrNull(CURRENT_FIX_TIMEOUT_MS) {
-            suspendCancellableCoroutine { continuation ->
-                val signal = CancellationSignal()
-                continuation.invokeOnCancellation {
-                    runCatching { signal.cancel() }
-                }
-                try {
-                    manager.getCurrentLocation(
-                        targetProvider,
-                        signal,
-                        directExecutor
-                    ) { location ->
-                        if (continuation.isActive) {
-                            continuation.resume(location?.takeIf(::isValidCoordinate))
+            val perProviderBudgetMs = (CURRENT_FIX_TIMEOUT_MS / activeProviders.size.toLong())
+                .coerceAtLeast(600L)
+            for (provider in activeProviders) {
+                val loc = withTimeoutOrNull(perProviderBudgetMs) {
+                    suspendCancellableCoroutine { continuation ->
+                        val signal = CancellationSignal()
+                        continuation.invokeOnCancellation {
+                            runCatching { signal.cancel() }
+                        }
+                        try {
+                            manager.getCurrentLocation(
+                                provider,
+                                signal,
+                                directExecutor
+                            ) { location ->
+                                if (continuation.isActive) {
+                                    continuation.resume(location?.takeIf(::isValidCoordinate))
+                                }
+                            }
+                        } catch (_: SecurityException) {
+                            if (continuation.isActive) continuation.resume(null)
+                        } catch (_: Throwable) {
+                            if (continuation.isActive) continuation.resume(null)
                         }
                     }
-                } catch (_: SecurityException) {
-                    if (continuation.isActive) continuation.resume(null)
-                } catch (_: Throwable) {
-                    if (continuation.isActive) continuation.resume(null)
                 }
+                if (loc != null) return@withTimeoutOrNull loc
             }
+            null
         }
     }
 
@@ -253,6 +276,8 @@ class LastLocationStore(
     private val wallClockEpochMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val phaseLock = Any()
+    private val writeLock = Any()
+    private val captureGeneration = AtomicLong(0L)
     private var previousPhase: ConnectionPhase? = null
 
     private val _lastDropLocation = MutableStateFlow(
@@ -266,17 +291,25 @@ class LastLocationStore(
     fun hasLocationPermission(): Boolean =
         runCatching { locationProvider.hasLocationPermission() }.getOrDefault(false)
 
-    suspend fun onConnectionPhaseChanged(
-        phase: ConnectionPhase,
-        deviceName: String
-    ): DropLocation? {
+    fun shouldCaptureOnPhaseTransition(phase: ConnectionPhase): Boolean {
         val isReadyToDisconnected = synchronized(phaseLock) {
             val matched = previousPhase == ConnectionPhase.READY &&
                 phase == ConnectionPhase.DISCONNECTED
             previousPhase = phase
             matched
         }
-        if (!isReadyToDisconnected) return null
+        return isReadyToDisconnected && hasLocationPermission()
+    }
+
+    suspend fun onConnectionPhaseChanged(
+        phase: ConnectionPhase,
+        deviceName: String
+    ): DropLocation? {
+        if (!shouldCaptureOnPhaseTransition(phase)) return null
+        return captureAndPersist(deviceName = deviceName, surfaceUnavailableNotice = false)
+    }
+
+    suspend fun captureOnDisconnectTransition(deviceName: String): DropLocation? {
         if (!hasLocationPermission()) return null
         return captureAndPersist(deviceName = deviceName, surfaceUnavailableNotice = false)
     }
@@ -290,9 +323,12 @@ class LastLocationStore(
     }
 
     fun clearDropLocation() {
-        runCatching { persistence.clear() }
-        _lastDropLocation.value = null
-        _lastLocationError.value = null
+        synchronized(writeLock) {
+            captureGeneration.incrementAndGet()
+            runCatching { persistence.clear() }
+            _lastDropLocation.value = null
+            _lastLocationError.value = null
+        }
     }
 
     fun clearError() {
@@ -303,17 +339,20 @@ class LastLocationStore(
         deviceName: String,
         surfaceUnavailableNotice: Boolean
     ): DropLocation? {
+        val myGen = captureGeneration.incrementAndGet()
         val fix = try {
             locationProvider.fetchCurrentOrLastLocation()
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            _lastLocationError.value = "Location unavailable: ${t.message ?: "provider error"}"
+            if (captureGeneration.get() == myGen) {
+                _lastLocationError.value = "Location unavailable: ${t.message ?: "provider error"}"
+            }
             return null
         }
 
         if (fix == null) {
-            if (surfaceUnavailableNotice) {
+            if (surfaceUnavailableNotice && captureGeneration.get() == myGen) {
                 _lastLocationError.value = "No recent GPS or network fix available yet"
             }
             return null
@@ -322,7 +361,9 @@ class LastLocationStore(
         if (!fix.latitude.isFinite() || !fix.longitude.isFinite() ||
             fix.latitude !in -90.0..90.0 || fix.longitude !in -180.0..180.0
         ) {
-            _lastLocationError.value = "Discarded invalid location fix"
+            if (captureGeneration.get() == myGen) {
+                _lastLocationError.value = "Discarded invalid location fix"
+            }
             return null
         }
 
@@ -334,11 +375,16 @@ class LastLocationStore(
             deviceName = deviceName.ifBlank { "AirPods Pro 3" }
         )
 
-        runCatching { persistence.save(drop) }.onFailure { err ->
-            _lastLocationError.value = "Could not persist location pin: ${err.message ?: "storage error"}"
+        synchronized(writeLock) {
+            if (captureGeneration.get() != myGen) {
+                return null
+            }
+            runCatching { persistence.save(drop) }.onFailure { err ->
+                _lastLocationError.value = "Could not persist location pin: ${err.message ?: "storage error"}"
+            }
+            _lastDropLocation.value = drop
+            _lastLocationError.value = null
+            return drop
         }
-        _lastDropLocation.value = drop
-        _lastLocationError.value = null
-        return drop
     }
 }

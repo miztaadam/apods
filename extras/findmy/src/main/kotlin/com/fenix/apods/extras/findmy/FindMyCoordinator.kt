@@ -134,14 +134,33 @@ class FindMyCoordinator(
                 }
             }
             PingResult.Playing -> {
+                val latestSnap = engineBridge.snapshot.value
+                val stopNotice = enforceLiveEarSafety(latestSnap)
+                val stillPlaying = pingPlayer.isPlaying.value
+                val currentTarget = pingPlayer.activeTarget.value
                 _uiState.update {
                     it.copy(
-                        isPinging = true,
-                        activePingTarget = target,
+                        isPinging = stillPlaying,
+                        activePingTarget = currentTarget,
                         blockedInEarPrompt = null,
                         pendingRequestedPingTarget = null,
-                        statusMessage = null
+                        statusMessage = when (stopNotice) {
+                            EarStopNotice.IN_EAR -> "Ping stopped — AirPod detected in ear"
+                            EarStopNotice.DISCONNECTED -> "Connect AirPods over Bluetooth to chime"
+                            EarStopNotice.NONE -> null
+                        }
                     )
+                }
+                when (stopNotice) {
+                    EarStopNotice.IN_EAR -> {
+                        return PingResult.BlockedInEar(
+                            resolveInEarTarget(target, latestSnap.leftPlacement, latestSnap.rightPlacement)
+                        )
+                    }
+                    EarStopNotice.DISCONNECTED -> {
+                        return PingResult.Failed("Connect AirPods over Bluetooth to chime")
+                    }
+                    EarStopNotice.NONE -> Unit
                 }
             }
         }
@@ -215,7 +234,7 @@ class FindMyCoordinator(
             engineBridge.snapshot.collect { snap ->
                 val proximity = updateProximityFromSnapshot(snap)
                 val targetStillPlaying = enforceLiveEarSafety(snap)
-                locationStore.onConnectionPhaseChanged(snap.connectionPhase, snap.targetName)
+                val shouldCaptureDisconnect = locationStore.shouldCaptureOnPhaseTransition(snap.connectionPhase)
 
                 _uiState.update { current ->
                     current.copy(
@@ -237,6 +256,13 @@ class FindMyCoordinator(
                             current.statusMessage
                         }
                     )
+                }
+
+                if (shouldCaptureDisconnect) {
+                    val capturedName = snap.targetName
+                    scope.launch {
+                        locationStore.captureOnDisconnectTransition(capturedName)
+                    }
                 }
             }
         }
@@ -332,6 +358,25 @@ class FindMyCoordinator(
             dropLocation = locationStore.lastDropLocation.value,
             hasLocationPermission = locationStore.hasLocationPermission()
         )
+    }
+
+    private fun resolveInEarTarget(
+        requested: PingTarget,
+        leftPlacement: EarPlacement,
+        rightPlacement: EarPlacement
+    ): PingTarget = when (requested) {
+        PingTarget.LEFT -> PingTarget.LEFT
+        PingTarget.RIGHT -> PingTarget.RIGHT
+        PingTarget.BOTH -> {
+            val leftIn = leftPlacement == EarPlacement.IN_EAR
+            val rightIn = rightPlacement == EarPlacement.IN_EAR
+            when {
+                leftIn && rightIn -> PingTarget.BOTH
+                leftIn -> PingTarget.LEFT
+                rightIn -> PingTarget.RIGHT
+                else -> PingTarget.BOTH
+            }
+        }
     }
 
     private enum class EarStopNotice {

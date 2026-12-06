@@ -122,26 +122,81 @@ interface StereoAudioSink {
     fun interruptAndCloseAsync()
 }
 
+internal interface StereoTrackHandle {
+    val isInitialized: Boolean
+    val playbackHeadFrames: Long
+    fun play()
+    fun writeBlocking(samples: ShortArray, offset: Int, size: Int): Int
+    fun pause()
+    fun flush()
+    fun stop()
+    fun release()
+}
+
+private class AndroidStereoTrackHandle(
+    private val track: AudioTrack
+) : StereoTrackHandle {
+    override val isInitialized: Boolean
+        get() = track.state == AudioTrack.STATE_INITIALIZED
+
+    override val playbackHeadFrames: Long
+        get() = track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+
+    override fun play() {
+        track.play()
+    }
+
+    override fun writeBlocking(samples: ShortArray, offset: Int, size: Int): Int =
+        track.write(samples, offset, size, AudioTrack.WRITE_BLOCKING)
+
+    override fun pause() {
+        track.pause()
+    }
+
+    override fun flush() {
+        track.flush()
+    }
+
+    override fun stop() {
+        track.stop()
+    }
+
+    override fun release() {
+        track.release()
+    }
+}
+
 /**
  * Synchronized `Dispatchers.IO` stereo `AudioTrack` sink using playback-head drain and generation
- * guards so `release()` never races blocking writes or stalls the main thread.
+ * guards so `release()` never races blocking writes, kills newer tracks, or stalls the main thread.
  */
-class AndroidStereoAudioSink(
-    context: Context,
+class AndroidStereoAudioSink internal constructor(
     private val scope: CoroutineScope,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher,
+    private val trackFactory: (sampleRateHz: Int) -> StereoTrackHandle?
 ) : StereoAudioSink {
 
-    private val appContext = context.applicationContext
-    private val audioManager: AudioManager? =
-        appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    constructor(
+        context: Context,
+        scope: CoroutineScope,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    ) : this(
+        scope = scope,
+        ioDispatcher = ioDispatcher,
+        trackFactory = { sampleRateHz ->
+            createPlatformStereoTrack(context.applicationContext, sampleRateHz)?.let(::AndroidStereoTrackHandle)
+        }
+    )
 
     private val sinkMutex = Mutex()
     private val trackLock = Any()
     private val generation = AtomicInteger(0)
 
     @Volatile
-    private var activeTrack: AudioTrack? = null
+    private var activeTrack: StereoTrackHandle? = null
+
+    @Volatile
+    private var activeTrackGeneration: Int = 0
 
     @Volatile
     private var activeSampleRateHz: Int = BudPingPlayer.DEFAULT_SAMPLE_RATE_HZ
@@ -159,15 +214,17 @@ class AndroidStereoAudioSink(
 
         sinkMutex.withLock {
             releaseTrackLocked()
-            if (interrupted || generation.get() != myGen) return@withLock false
+            if (!currentCoroutineContext().isActive || interrupted || generation.get() != myGen) {
+                return@withLock false
+            }
 
-            val track = runCatching { createStereoTrack(safeRate) }.getOrNull() ?: return@withLock false
-            if (track.state != AudioTrack.STATE_INITIALIZED) {
+            val track = runCatching { trackFactory(safeRate) }.getOrNull() ?: return@withLock false
+            if (!track.isInitialized) {
                 runCatching { track.release() }
                 return@withLock false
             }
 
-            if (interrupted || generation.get() != myGen) {
+            if (!currentCoroutineContext().isActive || interrupted || generation.get() != myGen) {
                 runCatching { track.release() }
                 return@withLock false
             }
@@ -176,10 +233,14 @@ class AndroidStereoAudioSink(
                 track.play()
                 synchronized(trackLock) {
                     activeTrack = track
+                    activeTrackGeneration = myGen
                 }
                 activeSampleRateHz = safeRate
                 totalStereoFramesWritten = 0L
                 true
+            } catch (ce: CancellationException) {
+                runCatching { track.release() }
+                throw ce
             } catch (_: Throwable) {
                 runCatching { track.release() }
                 false
@@ -189,19 +250,19 @@ class AndroidStereoAudioSink(
 
     override suspend fun writeStereoPcm(samples: ShortArray): Int = withContext(ioDispatcher) {
         if (samples.isEmpty()) return@withContext 0
-        val myGen = generation.get()
         sinkMutex.withLock {
-            if (interrupted || generation.get() != myGen) return@withLock 0
+            val activeGen = activeTrackGeneration
+            if (activeGen <= 0 || interrupted || generation.get() != activeGen) return@withLock 0
             val track = synchronized(trackLock) { activeTrack } ?: return@withLock 0
 
             var offset = 0
             while (!interrupted &&
-                generation.get() == myGen &&
+                generation.get() == activeGen &&
                 currentCoroutineContext().isActive &&
                 offset < samples.size
             ) {
                 val chunk = minOf(WRITE_CHUNK_SHORTS, samples.size - offset)
-                val written = track.write(samples, offset, chunk, AudioTrack.WRITE_BLOCKING)
+                val written = track.writeBlocking(samples, offset, chunk)
                 if (written <= 0) {
                     if (offset == 0 && written < 0) {
                         throw IllegalStateException("AudioTrack write failed ($written)")
@@ -216,26 +277,26 @@ class AndroidStereoAudioSink(
     }
 
     override suspend fun drainAndClose() {
-        val myGen = generation.get()
         withContext(ioDispatcher + NonCancellable) {
             sinkMutex.withLock {
+                val activeGen = activeTrackGeneration
                 val track = synchronized(trackLock) { activeTrack } ?: return@withLock
                 val writtenFrames = totalStereoFramesWritten
                 val rate = activeSampleRateHz.coerceAtLeast(8_000)
 
                 try {
-                    if (!interrupted && generation.get() == myGen && writtenFrames > 0L) {
+                    if (!interrupted && activeGen > 0 && generation.get() == activeGen && writtenFrames > 0L) {
                         runCatching { track.stop() }
                         val startHead = runCatching {
-                            track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                            track.playbackHeadFrames
                         }.getOrDefault(writtenFrames)
                         val remaining = (writtenFrames - startHead).coerceAtLeast(0L)
                         if (remaining > 0L) {
                             val maxWaitMs = ((remaining * 1_000L) / rate + 300L).coerceIn(100L, 2_000L)
                             var waitedMs = 0L
-                            while (!interrupted && generation.get() == myGen && waitedMs < maxWaitMs) {
+                            while (!interrupted && generation.get() == activeGen && waitedMs < maxWaitMs) {
                                 val head = runCatching {
-                                    track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
+                                    track.playbackHeadFrames
                                 }.getOrDefault(writtenFrames)
                                 if (head >= writtenFrames) break
                                 delay(DRAIN_POLL_MS)
@@ -244,7 +305,9 @@ class AndroidStereoAudioSink(
                         }
                     }
                 } finally {
-                    releaseTrackLocked()
+                    if (activeTrackGeneration == activeGen) {
+                        releaseTrackLocked()
+                    }
                 }
             }
         }
@@ -252,7 +315,7 @@ class AndroidStereoAudioSink(
 
     override fun interruptAndCloseAsync() {
         interrupted = true
-        generation.incrementAndGet()
+        val stopGen = generation.incrementAndGet()
         synchronized(trackLock) {
             val track = activeTrack ?: return@synchronized
             runCatching { track.pause() }
@@ -260,7 +323,9 @@ class AndroidStereoAudioSink(
         }
         scope.launch(ioDispatcher + NonCancellable) {
             sinkMutex.withLock {
-                releaseTrackLocked()
+                if (activeTrackGeneration in 1..stopGen) {
+                    releaseTrackLocked()
+                }
             }
         }
     }
@@ -269,6 +334,7 @@ class AndroidStereoAudioSink(
         val track = synchronized(trackLock) {
             val existing = activeTrack
             activeTrack = null
+            activeTrackGeneration = 0
             existing
         } ?: return
         totalStereoFramesWritten = 0L
@@ -278,48 +344,49 @@ class AndroidStereoAudioSink(
         runCatching { track.release() }
     }
 
-    private fun createStereoTrack(sampleRateHz: Int): AudioTrack {
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRateHz,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
-        val bufferBytes = maxOf(minBuf * 2, sampleRateHz * 4)
-
-        val preferredBtOutput = runCatching {
-            audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
-                    it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
-            }
-        }.getOrNull()
-
-        return AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(sampleRateHz)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .build()
-            )
-            .setBufferSizeInBytes(bufferBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-            .also { track ->
-                if (preferredBtOutput != null) {
-                    runCatching { track.preferredDevice = preferredBtOutput }
-                }
-            }
-    }
-
     private companion object {
         const val WRITE_CHUNK_SHORTS: Int = 2048
         const val DRAIN_POLL_MS: Long = 15L
+
+        fun createPlatformStereoTrack(appContext: Context, sampleRateHz: Int): AudioTrack? {
+            val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val minBuf = AudioTrack.getMinBufferSize(
+                sampleRateHz,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4096)
+            val bufferBytes = maxOf(minBuf * 2, sampleRateHz * 4)
+
+            val preferredBtOutput = runCatching {
+                audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+            }.getOrNull()
+
+            return AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sampleRateHz)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+                .also { track ->
+                    if (preferredBtOutput != null) {
+                        runCatching { track.preferredDevice = preferredBtOutput }
+                    }
+                }
+        }
     }
 }
 
@@ -336,6 +403,7 @@ class BudPingPlayer(
     private val maxPulses: Int = DEFAULT_MAX_PULSES
 ) {
     private val playMutex = Mutex()
+    private val stateLock = Any()
     private val sessionSeq = AtomicInteger(0)
 
     private val _isPlaying = MutableStateFlow(false)
@@ -365,11 +433,14 @@ class BudPingPlayer(
 
         return playMutex.withLock {
             stopInternalLocked()
-            val mySeq = sessionSeq.incrementAndGet()
+            val mySeq = synchronized(stateLock) {
+                sessionSeq.incrementAndGet()
+            }
 
             val opened = try {
                 audioSink.open(sampleRateHz)
             } catch (ce: CancellationException) {
+                audioSink.interruptAndCloseAsync()
                 throw ce
             } catch (t: Throwable) {
                 audioSink.interruptAndCloseAsync()
@@ -379,6 +450,11 @@ class BudPingPlayer(
             if (!opened) {
                 audioSink.interruptAndCloseAsync()
                 return@withLock PingResult.Failed("Audio output unavailable")
+            }
+
+            if (sessionSeq.get() != mySeq || !currentCoroutineContext().isActive) {
+                audioSink.interruptAndCloseAsync()
+                return@withLock PingResult.Failed("Ping stopped")
             }
 
             val initialFrame = synthesizeChimeFrame(
@@ -402,36 +478,58 @@ class BudPingPlayer(
                 return@withLock PingResult.Failed(t.message ?: "Audio write failed")
             }
 
-            isOverrideActive = allowInEarOverride
-            _activeTarget.value = target
-            _isPlaying.value = true
+            val stillActiveAfterWrite = currentCoroutineContext().isActive
+            val committed = synchronized(stateLock) {
+                if (sessionSeq.get() != mySeq || !stillActiveAfterWrite) {
+                    false
+                } else {
+                    isOverrideActive = allowInEarOverride
+                    _activeTarget.value = target
+                    _isPlaying.value = true
+                    pulseJob = launchPulseLoop(target = target, mySeq = mySeq)
+                    true
+                }
+            }
+            if (!committed) {
+                audioSink.interruptAndCloseAsync()
+                return@withLock PingResult.Failed("Ping stopped")
+            }
+            PingResult.Playing
+        }
+    }
 
-            val interrupted = AtomicBoolean(false)
-            pulseJob = scope.launch {
-                try {
-                    for (pulse in 1 until maxPulses) {
-                        delay(pulseGapMs)
-                        if (!isActive || sessionSeq.get() != mySeq) break
-                        val frame = synthesizeChimeFrame(
-                            target = target,
-                            sampleRateHz = sampleRateHz,
-                            durationMs = durationMs,
-                            rampScale = rampForPulse(pulse)
-                        )
-                        audioSink.writeStereoPcm(frame)
+    private fun launchPulseLoop(target: PingTarget, mySeq: Int): Job {
+        val interrupted = AtomicBoolean(false)
+        return scope.launch {
+            try {
+                for (pulse in 1 until maxPulses) {
+                    delay(pulseGapMs)
+                    if (!isActive || sessionSeq.get() != mySeq) break
+                    val frame = synthesizeChimeFrame(
+                        target = target,
+                        sampleRateHz = sampleRateHz,
+                        durationMs = durationMs,
+                        rampScale = rampForPulse(pulse)
+                    )
+                    val written = audioSink.writeStereoPcm(frame)
+                    if (written <= 0) {
+                        interrupted.set(true)
+                        break
                     }
-                } catch (ce: CancellationException) {
-                    interrupted.set(true)
-                    throw ce
-                } catch (_: Throwable) {
-                    interrupted.set(true)
-                } finally {
-                    withContext(NonCancellable) {
-                        if (interrupted.get() || sessionSeq.get() != mySeq) {
-                            audioSink.interruptAndCloseAsync()
-                        } else {
-                            runCatching { audioSink.drainAndClose() }
-                        }
+                }
+            } catch (ce: CancellationException) {
+                interrupted.set(true)
+                throw ce
+            } catch (_: Throwable) {
+                interrupted.set(true)
+            } finally {
+                withContext(NonCancellable) {
+                    if (interrupted.get() || sessionSeq.get() != mySeq) {
+                        audioSink.interruptAndCloseAsync()
+                    } else {
+                        runCatching { audioSink.drainAndClose() }
+                    }
+                    synchronized(stateLock) {
                         if (sessionSeq.get() == mySeq) {
                             isOverrideActive = false
                             _activeTarget.value = null
@@ -440,7 +538,6 @@ class BudPingPlayer(
                     }
                 }
             }
-            PingResult.Playing
         }
     }
 
@@ -449,14 +546,17 @@ class BudPingPlayer(
     }
 
     private fun stopInternalLocked() {
-        sessionSeq.incrementAndGet()
-        isOverrideActive = false
-        val job = pulseJob
-        pulseJob = null
-        job?.cancel()
+        val jobToCancel = synchronized(stateLock) {
+            sessionSeq.incrementAndGet()
+            isOverrideActive = false
+            val existing = pulseJob
+            pulseJob = null
+            _activeTarget.value = null
+            _isPlaying.value = false
+            existing
+        }
+        jobToCancel?.cancel()
         audioSink.interruptAndCloseAsync()
-        _activeTarget.value = null
-        _isPlaying.value = false
     }
 
     private fun detectInEarTarget(

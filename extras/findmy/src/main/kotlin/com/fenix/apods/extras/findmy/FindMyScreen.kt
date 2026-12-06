@@ -645,6 +645,7 @@ private fun RadarConcentricView(
             val innerCoreRadius = maxRadius * 0.40f
             val ringStroke = Stroke(width = 1.5.dp.toPx())
             val waveStroke = Stroke(width = 2.dp.toPx())
+            val ringFractions = floatArrayOf(0.46f, 0.72f, 0.98f)
             val glowBrush = Brush.radialGradient(
                 colors = listOf(
                     bandColor.copy(alpha = 0.24f),
@@ -662,8 +663,7 @@ private fun RadarConcentricView(
                     center = center
                 )
 
-                val fractions = floatArrayOf(0.46f, 0.72f, 0.98f)
-                for (fraction in fractions) {
+                for (fraction in ringFractions) {
                     drawCircle(
                         color = ringTrackColor,
                         radius = maxRadius * fraction,
