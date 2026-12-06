@@ -112,6 +112,7 @@ class ApodsEngine private constructor(
         scope = engineScope,
         clockElapsedMs = { monotonicClock.elapsedRealtimeMs() },
         reconnectDelaysMs = FAST_AACP_RECONNECT_DELAYS_MS,
+        handshakePacingDelayMs = HANDSHAKE_PACING_DELAY_MS,
         isAclConnected = { isTargetAclConnected() }
     )
     private val earController = EarDetectionAudioController(
@@ -807,11 +808,11 @@ class ApodsEngine private constructor(
                 ) {
                     val mode = ListeningMode.fromWireByte(event.command.value.getOrElse(0) { 0 })
                     val snap = reconciler.snapshot.value
-                    val exactlyOneInEar = (snap.leftPlacement == com.fenix.apods.protocol.model.EarPlacement.IN_EAR) xor
-                        (snap.rightPlacement == com.fenix.apods.protocol.model.EarPlacement.IN_EAR)
+                    val bothInEar = snap.leftPlacement == com.fenix.apods.protocol.model.EarPlacement.IN_EAR &&
+                        snap.rightPlacement == com.fenix.apods.protocol.model.EarPlacement.IN_EAR
                     if ((mode == ListeningMode.ANC || mode == ListeningMode.ADAPTIVE) &&
                         !snap.oneBudAnc &&
-                        exactlyOneInEar
+                        !bothInEar
                     ) {
                         // AirPods switched to ANC/Adaptive with One-Bud ANC off -> both buds are
                         // physically in ear, so request a fresh state sync in case rapid reinsert
@@ -1247,6 +1248,7 @@ class ApodsEngine private constructor(
         private const val SCREEN_ON_SCAN_BOOST_MS: Long = 15_000L
         private const val SCREEN_ON_BOOST_COOLDOWN_MS: Long = 10_000L
         private const val AUTO_CONNECT_WAKEUP_RETRY_MS: Long = 450L
+        private const val HANDSHAKE_PACING_DELAY_MS: Long = 120L
         private const val EAR_RESYNC_COOLDOWN_MS: Long = 2_000L
         private val FAST_AACP_RECONNECT_DELAYS_MS: List<Long> = listOf(250L, 600L, 1_500L)
 

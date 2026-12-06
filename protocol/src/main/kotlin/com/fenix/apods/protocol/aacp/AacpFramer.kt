@@ -135,7 +135,7 @@ class AacpFramer(
     }
 
     private fun trailingHeaderPrefixLength(): Int {
-        val maxCheck = minOf(AacpOpcodes.HEADER_SIZE - 1, len)
+        val maxCheck = minOf(CONNECT_SIGNATURE_BYTES.size - 1, len)
         for (k in maxCheck downTo 1) {
             val start = len - k
             if (matchesHeaderPrefix(start, k)) return k
@@ -144,26 +144,40 @@ class AacpFramer(
     }
 
     private fun matchesHeaderPrefix(start: Int, count: Int): Boolean {
-        val msgMatch = (0 until count).all { idx -> buf[start + idx] == MESSAGE_HEADER_BYTES[idx] }
-        if (msgMatch) return true
-        return (0 until count).all { idx -> buf[start + idx] == CONNECT_HEADER_BYTES[idx] }
+        if (count < MESSAGE_HEADER_BYTES.size &&
+            (0 until count).all { idx -> buf[start + idx] == MESSAGE_HEADER_BYTES[idx] }
+        ) {
+            return true
+        }
+        return count < CONNECT_SIGNATURE_BYTES.size &&
+            (0 until count).all { idx -> buf[start + idx] == CONNECT_SIGNATURE_BYTES[idx] }
     }
 
-    private fun isHeaderAt(offset: Int): Boolean {
+    private fun isHeaderAt(offset: Int): Boolean =
+        isMessageHeaderAt(offset) || isConnectHeaderAt(offset)
+
+    private fun isMessageHeaderAt(offset: Int): Boolean {
         if (offset < 0 || offset + AacpOpcodes.HEADER_SIZE > len) return false
-        val b0 = buf[offset]
-        return (b0 == 0x04.toByte() || b0 == 0x00.toByte()) &&
+        return buf[offset] == 0x04.toByte() &&
             buf[offset + 1] == 0x00.toByte() &&
             buf[offset + 2] == 0x04.toByte() &&
             buf[offset + 3] == 0x00.toByte()
     }
 
-    private fun isConnectAtZero(): Boolean =
-        len >= AacpOpcodes.HEADER_SIZE &&
-            buf[0] == 0x00.toByte() &&
-            buf[1] == 0x00.toByte() &&
-            buf[2] == 0x04.toByte() &&
-            buf[3] == 0x00.toByte()
+    private fun isConnectHeaderAt(offset: Int): Boolean {
+        // Require the full 6-byte connect signature `00 00 04 00 01 00` so a variable-length
+        // packet ending in `00 00` immediately before a `04 00 04 00` message header is NEVER
+        // misread as a 16-byte connect packet that swallows the next real frame.
+        if (offset < 0 || offset + CONNECT_SIGNATURE_BYTES.size > len) return false
+        return buf[offset] == 0x00.toByte() &&
+            buf[offset + 1] == 0x00.toByte() &&
+            buf[offset + 2] == 0x04.toByte() &&
+            buf[offset + 3] == 0x00.toByte() &&
+            buf[offset + 4] == 0x01.toByte() &&
+            buf[offset + 5] == 0x00.toByte()
+    }
+
+    private fun isConnectAtZero(): Boolean = isConnectHeaderAt(0)
 
     private fun determineFrameLength(): FrameLength {
         if (isConnectAtZero()) return FrameLength.Exact(CONNECT_PACKET_LENGTH)
@@ -251,6 +265,6 @@ class AacpFramer(
         private const val MAX_MAGIC_KEY_LENGTH: Int = 4096
 
         private val MESSAGE_HEADER_BYTES = byteArrayOf(0x04, 0x00, 0x04, 0x00)
-        private val CONNECT_HEADER_BYTES = byteArrayOf(0x00, 0x00, 0x04, 0x00)
+        private val CONNECT_SIGNATURE_BYTES = byteArrayOf(0x00, 0x00, 0x04, 0x00, 0x01, 0x00)
     }
 }

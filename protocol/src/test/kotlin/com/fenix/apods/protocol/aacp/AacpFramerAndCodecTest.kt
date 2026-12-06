@@ -397,6 +397,34 @@ class AacpFramerAndCodecTest {
         assertTrue(micEvent.frames.isEmpty())
     }
 
+    @Test
+    fun testFramerDoesNotMisreadZeroTailBeforeMessageHeaderAsConnectPacket() {
+        val framer = AacpFramer()
+        // Exact live AirPods Pro 3 pattern captured on CPH2913:
+        // variable packet ending in 00 00 followed immediately by 04 00 04 00 09 00 3B ...
+        // and 04 00 04 00 06 00 00 00 (EAR_DETECTION both in ear).
+        val varPacketWithZeroTail = hex("040004002B0001550056F1FB02000000")
+        val controlPacket = hex("0400040009003B01000000")
+        val earPacket = hex("0400040006000000")
+
+        val frames = framer.feed(varPacketWithZeroTail + controlPacket + earPacket)
+        assertEquals(3, frames.size)
+        assertArrayEquals(varPacketWithZeroTail, frames[0])
+        assertArrayEquals(controlPacket, frames[1])
+        assertArrayEquals(earPacket, frames[2])
+
+        val earEvent = AacpPacketCodec.decode(frames[2]) as AacpEvent.EarDetection
+        assertEquals(EarPlacement.IN_EAR, earEvent.left)
+        assertEquals(EarPlacement.IN_EAR, earEvent.right)
+
+        // Real 16-byte connect packet (00 00 04 00 01 00 ...) split at byte 4 still frames cleanly.
+        val connectPacket = hex("00000400010003000000000000000000")
+        assertTrue(framer.feed(connectPacket.copyOfRange(0, 4)).isEmpty())
+        val connectFrames = framer.feed(connectPacket.copyOfRange(4, connectPacket.size))
+        assertEquals(1, connectFrames.size)
+        assertArrayEquals(connectPacket, connectFrames[0])
+    }
+
     private fun buildInformationPacket(
         name: String,
         modelNumber: String,

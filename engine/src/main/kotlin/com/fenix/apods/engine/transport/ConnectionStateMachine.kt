@@ -63,6 +63,7 @@ class ConnectionStateMachine(
     private val maxCommandRetries: Int = DEFAULT_MAX_COMMAND_RETRIES,
     private val reconnectDelaysMs: List<Long> = DEFAULT_RECONNECT_DELAYS_MS,
     private val variableFlushDelayMs: Long = DEFAULT_VARIABLE_FLUSH_DELAY_MS,
+    private val handshakePacingDelayMs: Long = 0L,
     private val isAclConnected: () -> Boolean = { true }
 ) {
     private val stateLock = Any()
@@ -488,14 +489,19 @@ class ConnectionStateMachine(
     }
 
     private suspend fun sendHandshakeBatch(transport: AacpTransport, variant: Byte): Boolean {
-        val batch = listOf(
-            AacpPacketCodec.encodeHandshake(variant),
+        if (!writePacketInternal(transport, AacpPacketCodec.encodeHandshake(variant))) {
+            return false
+        }
+        if (handshakePacingDelayMs > 0L) {
+            delay(handshakePacingDelayMs)
+        }
+        val followUps = listOf(
             AacpPacketCodec.encodeSourceFeatureCapabilities(),
             AacpPacketCodec.encodeRequestNotifications(),
             AacpPacketCodec.encodeCountryCode(),
             AacpPacketCodec.encodeMagicKeysRequest()
         )
-        for (packet in batch) {
+        for (packet in followUps) {
             if (!writePacketInternal(transport, packet)) {
                 return false
             }
