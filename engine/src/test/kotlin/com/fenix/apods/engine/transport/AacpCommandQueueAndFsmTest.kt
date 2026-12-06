@@ -857,6 +857,87 @@ class AacpCommandQueueAndFsmTest {
         assertEquals(1, createdTransports.size)
     }
 
+    @Test
+    fun testConfigControlAppliesCleanlyWithoutImmediateEchoAndHardwareTruthStillOverrides() = runTest {
+        val transport = FakeAacpTransport()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val emitted = Collections.synchronizedList(mutableListOf<AacpEvent>())
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            fsm.events.collect { emitted.add(it) }
+        }
+
+        fsm.startSession { transport }
+        runCurrent()
+        transport.emitRead(hex("040004000400010401640201"))
+        runCurrent()
+        assertEquals(ConnectionPhase.READY, fsm.connectionPhase.value)
+        transport.writtenPackets.clear()
+        emitted.clear()
+
+        // 1. AirPods applies CONVERSATION_DETECT_CONFIG (0x28) silently without immediate echo.
+        val enableDeferred = async {
+            fsm.sendConfigControl(
+                id = ControlId.CONVERSATION_DETECT_CONFIG,
+                value = byteArrayOf(0x01),
+                preflight = { AacpPacketCodec.encodeSourceFeatureCapabilities() }
+            )
+        }
+        runCurrent()
+        assertEquals(2, transport.writtenPackets.size)
+        assertArrayEquals(AacpPacketCodec.encodeSourceFeatureCapabilities(), transport.writtenPackets[0])
+        assertArrayEquals(
+            AacpPacketCodec.encodeControlCommand(ControlId.CONVERSATION_DETECT_CONFIG, true),
+            transport.writtenPackets[1]
+        )
+
+        advanceTimeBy(250L)
+        runCurrent()
+        val enableResult = enableDeferred.await()
+        assertTrue("Config control must not falsely time out on silent apply", enableResult is CommandResult.Confirmed)
+        assertEquals(0x01.toByte(), fsm.confirmedControls.value[ControlId.CONVERSATION_DETECT_CONFIG]?.get(0))
+        assertEquals(1, emitted.size)
+        assertEquals(
+            ControlId.CONVERSATION_DETECT_CONFIG,
+            (emitted[0] as AacpEvent.ControlCommandReceived).command.id
+        )
+
+        // 2. When hardware DOES echo immediately (even with extra metadata byte in byte[1]),
+        // confirm immediately with zero duplicate event.
+        emitted.clear()
+        transport.writtenPackets.clear()
+        val disableDeferred = async {
+            fsm.sendConfigControl(
+                id = ControlId.CONVERSATION_DETECT_CONFIG,
+                value = byteArrayOf(0x02)
+            )
+        }
+        runCurrent()
+        transport.emitRead(hex("0400040009002802010000"))
+        runCurrent()
+        val disableResult = disableDeferred.await()
+        assertTrue(disableResult is CommandResult.Confirmed)
+        assertEquals(0x02.toByte(), fsm.confirmedControls.value[ControlId.CONVERSATION_DETECT_CONFIG]?.get(0))
+        assertEquals(1, emitted.size)
+
+        // 3. Unsolicited hardware echo later still overrides confirmedControls with device truth.
+        transport.emitRead(AacpPacketCodec.encodeControlCommand(ControlId.CONVERSATION_DETECT_CONFIG, true))
+        runCurrent()
+        assertEquals(0x01.toByte(), fsm.confirmedControls.value[ControlId.CONVERSATION_DETECT_CONFIG]?.get(0))
+
+        // 4. When disconnected, sendConfigControl fails with TransportError (never fakes state).
+        fsm.disconnect()
+        runCurrent()
+        val disconnectedResult = fsm.sendConfigControl(
+            id = ControlId.CONVERSATION_DETECT_CONFIG,
+            value = byteArrayOf(0x02)
+        )
+        assertTrue(disconnectedResult is CommandResult.TransportError)
+        collectJob.cancel()
+    }
+
     private class FakeL2capSocketHandle : L2capSocketHandle {
         var connectCount: Int = 0
             private set

@@ -1,10 +1,12 @@
 package com.fenix.apods.engine.transport
 
 import android.os.SystemClock
+import android.util.Log
 import com.fenix.apods.protocol.aacp.AacpEvent
 import com.fenix.apods.protocol.aacp.AacpFramer
 import com.fenix.apods.protocol.aacp.AacpOpcodes
 import com.fenix.apods.protocol.aacp.AacpPacketCodec
+import com.fenix.apods.protocol.model.ControlCommand
 import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.ListeningMode
 import kotlinx.coroutines.CancellationException
@@ -78,6 +80,8 @@ class ConnectionStateMachine(
     private val _confirmedControls = MutableStateFlow<Map<ControlId, ByteArray>>(emptyMap())
     val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = _confirmedControls.asStateFlow()
 
+    private val hardwareEchoSeqByControl = java.util.concurrent.ConcurrentHashMap<ControlId, Long>()
+
     private val commandQueue = AacpCommandQueue(
         scope = scope,
         writePacket = { packet -> writeToActiveTransport(packet) },
@@ -144,7 +148,52 @@ class ConnectionStateMachine(
         if (_connectionPhase.value != ConnectionPhase.READY || activeTransport?.isConnected != true) {
             return CommandResult.TransportError("AACP session not ready (phase=${_connectionPhase.value})")
         }
-        return commandQueue.sendVerified(id = id, value = value, preflight = preflight)
+        return commandQueue.sendVerified(
+            id = id,
+            value = value,
+            preflight = preflight,
+            requireHardwareEcho = true
+        )
+    }
+
+    /**
+     * Dispatches a configuration `CONTROL_COMMAND` (`0x09`) whose AirPods firmware applies writes
+     * silently without always echoing `0x09` back immediately (e.g., `CONVERSATION_DETECT_CONFIG`,
+     * `ADAPTIVE_VOLUME_CONFIG`, `ONE_BUD_ANC_MODE`, stem & tone preferences).
+     *
+     * Waits briefly for an immediate hardware echo; if the L2CAP link stays `READY` with no error
+     * and no immediate echo arrives, reconciles the written value cleanly while still allowing any
+     * later unsolicited hardware `0x09` packet to override with authoritative device truth.
+     */
+    suspend fun sendConfigControl(
+        id: ControlId,
+        value: ByteArray,
+        preflight: (() -> ByteArray)? = null
+    ): CommandResult {
+        if (_connectionPhase.value != ConnectionPhase.READY || activeTransport?.isConnected != true) {
+            return CommandResult.TransportError("AACP session not ready (phase=${_connectionPhase.value})")
+        }
+        val echoCountBefore = hardwareEchoSeqByControl[id] ?: 0L
+        val result = commandQueue.sendVerified(
+            id = id,
+            value = value,
+            preflight = preflight,
+            requireHardwareEcho = false
+        )
+        if (result is CommandResult.Confirmed &&
+            _connectionPhase.value == ConnectionPhase.READY &&
+            activeTransport?.isConnected == true &&
+            (hardwareEchoSeqByControl[id] ?: 0L) == echoCountBefore
+        ) {
+            val applied = result.echoedValue.copyOf()
+            _confirmedControls.update { current ->
+                LinkedHashMap(current).apply {
+                    put(id, applied)
+                }
+            }
+            _events.emit(AacpEvent.ControlCommandReceived(ControlCommand(id, applied)))
+        }
+        return result
     }
 
     suspend fun setListeningMode(mode: ListeningMode): CommandResult {
@@ -524,6 +573,7 @@ class ConnectionStateMachine(
                 primaryIsLeft = event.primaryIsLeft
             }
             is AacpEvent.ControlCommandReceived -> {
+                hardwareEchoSeqByControl.compute(event.command.id) { _, prev -> (prev ?: 0L) + 1L }
                 _confirmedControls.update { current ->
                     LinkedHashMap(current).apply {
                         put(event.command.id, event.command.value.copyOf())
@@ -594,6 +644,9 @@ class ConnectionStateMachine(
         synchronized(diagnosticsLock) {
             _diagnostics.value = packetBuffer.appendAndSnapshot(entry)
         }
+        if (packet.size >= 6 && packet[4] == AacpOpcodes.CONTROL_COMMAND) {
+            runCatching { Log.d(AACP_LOG_TAG, "${direction.name} ${entry.rawHex}") }
+        }
     }
 
     private fun appendBoundedProbe(existing: ByteArray, chunk: ByteArray): ByteArray {
@@ -633,6 +686,7 @@ class ConnectionStateMachine(
         const val DEFAULT_VARIABLE_FLUSH_DELAY_MS: Long = 35L
         val DEFAULT_RECONNECT_DELAYS_MS: List<Long> = listOf(500L, 1_000L, 2_000L)
 
+        private const val AACP_LOG_TAG: String = "ApodsAacp"
         private const val HANDSHAKE_PRIMARY: Byte = 0x03
         private const val HANDSHAKE_FALLBACK: Byte = 0x02
         private const val EVENTS_BUFFER_CAPACITY: Int = 64

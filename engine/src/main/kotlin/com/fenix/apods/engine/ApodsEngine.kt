@@ -308,42 +308,58 @@ class ApodsEngine private constructor(
     }
 
     suspend fun setAdaptiveStrength(strength: Int): CommandResult =
-        setVerifiedIntControl(
+        setConfigIntControl(
             label = "Adaptive strength",
             id = ControlId.AUTO_ANC_STRENGTH,
-            value = strength.coerceIn(0, 100)
+            value = strength.coerceIn(0, 100),
+            preflight = { AacpPacketCodec.encodeSourceFeatureCapabilities() }
         )
 
-    suspend fun setConversationAwareness(enabled: Boolean): CommandResult =
-        setVerifiedBoolControl("Conversational Awareness", ControlId.CONVERSATION_DETECT_CONFIG, enabled)
+    suspend fun setConversationAwareness(enabled: Boolean): CommandResult {
+        val result = setConfigBoolControl(
+            label = "Conversational Awareness",
+            id = ControlId.CONVERSATION_DETECT_CONFIG,
+            enabled = enabled,
+            preflight = { AacpPacketCodec.encodeSourceFeatureCapabilities() }
+        )
+        if (result is CommandResult.Confirmed && !enabled) {
+            earController.onConversationLevelChanged(9)
+        }
+        return result
+    }
 
     suspend fun setPersonalizedVolume(enabled: Boolean): CommandResult =
-        setVerifiedBoolControl("Personalized Volume", ControlId.ADAPTIVE_VOLUME_CONFIG, enabled)
+        setConfigBoolControl(
+            label = "Personalized Volume",
+            id = ControlId.ADAPTIVE_VOLUME_CONFIG,
+            enabled = enabled,
+            preflight = { AacpPacketCodec.encodeSourceFeatureCapabilities() }
+        )
 
     suspend fun setOneBudAnc(enabled: Boolean): CommandResult =
-        setVerifiedBoolControl("One-Bud ANC", ControlId.ONE_BUD_ANC_MODE, enabled)
+        setConfigBoolControl("One-Bud ANC", ControlId.ONE_BUD_ANC_MODE, enabled)
 
     suspend fun setAllowOffMode(enabled: Boolean): CommandResult =
-        setVerifiedBoolControl("Allow Off mode", ControlId.ALLOW_OFF_OPTION, enabled)
+        setConfigBoolControl("Allow Off mode", ControlId.ALLOW_OFF_OPTION, enabled)
 
     suspend fun setSleepDetection(enabled: Boolean): CommandResult =
-        setVerifiedBoolControl("Sleep Detection", ControlId.SLEEP_DETECTION_CONFIG, enabled)
+        setConfigBoolControl("Sleep Detection", ControlId.SLEEP_DETECTION_CONFIG, enabled)
 
     suspend fun setPpe(enabled: Boolean, capLevel: Int = snapshot.value.ppeCapLevel): CommandResult {
-        val toggleResult = setVerifiedBoolControl("Hearing Protection", ControlId.PPE_TOGGLE_CONFIG, enabled)
+        val toggleResult = setConfigBoolControl("Hearing Protection", ControlId.PPE_TOGGLE_CONFIG, enabled)
         if (toggleResult !is CommandResult.Confirmed || !enabled) return toggleResult
         return setPpeCapLevel(capLevel)
     }
 
     suspend fun setPpeCapLevel(capLevel: Int): CommandResult =
-        setVerifiedIntControl(
+        setConfigIntControl(
             label = "Hearing Protection limit",
             id = ControlId.PPE_CAP_LEVEL_CONFIG,
             value = capLevel.coerceIn(0, 100)
         )
 
     suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult =
-        setVerifiedBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, enabled)
+        setConfigBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, enabled)
 
     suspend fun setCustomEq(eq: CustomEq): Boolean =
         stateMachine.sendFireAndForget(AacpPacketCodec.encodeCustomEq(eq))
@@ -358,7 +374,11 @@ class ApodsEngine private constructor(
     }
 
     suspend fun setControl(id: ControlId, value: ByteArray): CommandResult {
-        val result = stateMachine.sendVerifiedControl(id, value)
+        val result = if (id == ControlId.LISTENING_MODE) {
+            stateMachine.sendVerifiedControl(id, value)
+        } else {
+            stateMachine.sendConfigControl(id, value)
+        }
         if (result is CommandResult.Confirmed) {
             reconciler.setErrorBanner(null)
         } else {
@@ -959,13 +979,14 @@ class ApodsEngine private constructor(
         ContextCompat.checkSelfPermission(application, Manifest.permission.BLUETOOTH_CONNECT) ==
             PackageManager.PERMISSION_GRANTED
 
-    private suspend fun setVerifiedBoolControl(
+    private suspend fun setConfigBoolControl(
         label: String,
         id: ControlId,
-        enabled: Boolean
+        enabled: Boolean,
+        preflight: (() -> ByteArray)? = null
     ): CommandResult {
         val wireValue = byteArrayOf(if (enabled) 0x01 else 0x02)
-        val result = stateMachine.sendVerifiedControl(id, wireValue)
+        val result = stateMachine.sendConfigControl(id, wireValue, preflight = preflight)
         if (result is CommandResult.Confirmed) {
             reconciler.setErrorBanner(null)
         } else {
@@ -974,10 +995,11 @@ class ApodsEngine private constructor(
         return result
     }
 
-    private suspend fun setVerifiedIntControl(
+    private suspend fun setConfigIntControl(
         label: String,
         id: ControlId,
-        value: Int
+        value: Int,
+        preflight: (() -> ByteArray)? = null
     ): CommandResult {
         val wireValue = byteArrayOf(
             (value and 0xFF).toByte(),
@@ -985,7 +1007,7 @@ class ApodsEngine private constructor(
             ((value ushr 16) and 0xFF).toByte(),
             ((value ushr 24) and 0xFF).toByte()
         )
-        val result = stateMachine.sendVerifiedControl(id, wireValue)
+        val result = stateMachine.sendConfigControl(id, wireValue, preflight = preflight)
         if (result is CommandResult.Confirmed) {
             reconciler.setErrorBanner(null)
         } else {

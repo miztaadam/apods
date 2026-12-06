@@ -55,6 +55,8 @@ class AacpCommandQueue(
         val id: ControlId,
         val value: ByteArray,
         val preflight: (() -> ByteArray)?,
+        val requireHardwareEcho: Boolean,
+        val silentApplyWaitMs: Long,
         val completion: CompletableDeferred<CommandResult> = CompletableDeferred()
     ) {
         @Volatile
@@ -81,7 +83,9 @@ class AacpCommandQueue(
     suspend fun sendVerified(
         id: ControlId,
         value: ByteArray,
-        preflight: (() -> ByteArray)? = null
+        preflight: (() -> ByteArray)? = null,
+        requireHardwareEcho: Boolean = true,
+        silentApplyWaitMs: Long = DEFAULT_SILENT_APPLY_WAIT_MS
     ): CommandResult {
         if (!scope.isActive) {
             return CommandResult.TransportError("Command queue scope inactive")
@@ -89,7 +93,9 @@ class AacpCommandQueue(
         val cmd = QueuedCommand(
             id = id,
             value = value.copyOf(),
-            preflight = preflight
+            preflight = preflight,
+            requireHardwareEcho = requireHardwareEcho,
+            silentApplyWaitMs = silentApplyWaitMs.coerceAtLeast(1L)
         )
         var jobToStart: Job? = null
         val launchedJob = synchronized(lock) {
@@ -189,8 +195,10 @@ class AacpCommandQueue(
 
     private suspend fun executeCommand(waiter: ActiveWaiter) {
         val cmd = waiter.command
+        val totalRetries = if (cmd.requireHardwareEcho) maxRetries else 0
+        val waitMs = if (cmd.requireHardwareEcho) ackTimeoutMs else cmd.silentApplyWaitMs
         try {
-            for (attempt in 0..maxRetries) {
+            for (attempt in 0..totalRetries) {
                 synchronized(lock) {
                     if (cmd.cancelled || cmd.completion.isCompleted) {
                         if (activeWaiter === waiter) activeWaiter = null
@@ -226,7 +234,7 @@ class AacpCommandQueue(
                     return
                 }
 
-                val timedOutcome = withTimeoutOrNull(ackTimeoutMs) {
+                val timedOutcome = withTimeoutOrNull(waitMs) {
                     attemptSignal.await()
                 }
 
@@ -243,7 +251,10 @@ class AacpCommandQueue(
                             CommandResult.TransportError(finalOutcome.reason)
                         }
                         null -> {
-                            if (attempt >= maxRetries) {
+                            if (!cmd.requireHardwareEcho) {
+                                if (activeWaiter === waiter) activeWaiter = null
+                                CommandResult.Confirmed(padControlValue(cmd.value))
+                            } else if (attempt >= totalRetries) {
                                 if (activeWaiter === waiter) activeWaiter = null
                                 CommandResult.TimedOut
                             } else {
@@ -301,7 +312,16 @@ class AacpCommandQueue(
     private fun matchesControlValue(expected: ByteArray, actual: ByteArray): Boolean {
         if (expected.contentEquals(actual)) return true
         val sentWire = expected.copyOf(minOf(expected.size, MAX_CONTROL_VALUE_BYTES))
-        return trimTrailingZeros(sentWire).contentEquals(trimTrailingZeros(actual))
+        if (trimTrailingZeros(sentWire).contentEquals(trimTrailingZeros(actual))) return true
+        // Single-byte bool/enum controls may echo extra firmware status metadata in bytes 1..3.
+        return sentWire.size == 1 && actual.isNotEmpty() && actual[0] == sentWire[0]
+    }
+
+    private fun padControlValue(value: ByteArray): ByteArray {
+        val out = ByteArray(MAX_CONTROL_VALUE_BYTES)
+        val copyLen = minOf(value.size, MAX_CONTROL_VALUE_BYTES)
+        value.copyInto(out, destinationOffset = 0, startIndex = 0, endIndex = copyLen)
+        return out
     }
 
     private fun trimTrailingZeros(bytes: ByteArray): ByteArray {
@@ -314,5 +334,6 @@ class AacpCommandQueue(
 
     private companion object {
         const val MAX_CONTROL_VALUE_BYTES: Int = 4
+        const val DEFAULT_SILENT_APPLY_WAIT_MS: Long = 250L
     }
 }
