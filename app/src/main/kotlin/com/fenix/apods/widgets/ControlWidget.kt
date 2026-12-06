@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
@@ -34,7 +33,6 @@ import androidx.glance.layout.width
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
-import androidx.glance.unit.ColorProvider
 import com.fenix.apods.MainActivity
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
@@ -46,14 +44,6 @@ import com.fenix.apods.ui.components.modeLabel
 
 private val PARAM_MODE_BYTE = ActionParameters.Key<Int>("mode_wire_byte")
 
-private val CtrlBorderColor = Color(0xFF283144)
-private val CtrlSurfaceColor = Color(0xFF0E1118)
-private val CtrlSurfaceElevated = Color(0xFF151A24)
-private val CtrlTextPrimary = Color(0xFFF5F7FA)
-private val CtrlTextMuted = Color(0xFF9BA5B6)
-private val CtrlAccentBlue = Color(0xFF0A84FF)
-private val CtrlPendingBg = Color(0xFF0D2E57)
-private val CtrlPendingFg = Color(0xFF5AC8FA)
 
 /**
  * 4x1 Glance Home Screen Control Widget displaying live L/R/Case 1% battery alongside 1-tap
@@ -64,7 +54,7 @@ class ControlWidget : GlanceAppWidget() {
         val engine = ApodsEngine.getInstance(context.applicationContext)
         provideContent {
             val snapshot by engine.snapshot.collectAsState()
-            ControlWidgetContent(snapshot)
+            ProvideWidgetPalette(context) { ControlWidgetContent(snapshot) }
         }
     }
 }
@@ -103,20 +93,21 @@ class ConnectGlanceAction : ActionCallback {
 
 @Composable
 private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
+    val palette = LocalWidgetPalette.current
     val isReady = snapshot.connectionPhase == ConnectionPhase.READY
 
     Box(
         modifier = GlanceModifier
             .fillMaxSize()
-            .background(CtrlBorderColor)
-            .cornerRadius(24.dp)
+            .background(palette.border)
+            .cornerRadius(palette.corner)
             .padding(1.dp)
     ) {
         Column(
             modifier = GlanceModifier
                 .fillMaxSize()
-                .background(CtrlSurfaceColor)
-                .cornerRadius(23.dp)
+                .background(palette.surface)
+                .cornerRadius(palette.corner - 1.dp)
                 .padding(horizontal = 12.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -129,7 +120,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                 Text(
                     text = snapshot.targetName,
                     style = TextStyle(
-                        color = ColorProvider(CtrlTextPrimary),
+                        color = palette.textPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
                     ),
@@ -161,14 +152,14 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                         val active = snapshot.listeningMode == mode
                         val pending = snapshot.pendingListeningMode == mode
                         val bg = when {
-                            active -> CtrlAccentBlue
-                            pending -> CtrlPendingBg
-                            else -> CtrlSurfaceElevated
+                            active -> palette.accent
+                            pending -> palette.pending
+                            else -> palette.surfaceElevated
                         }
                         val fg = when {
-                            active -> Color.White
-                            pending -> CtrlPendingFg
-                            else -> CtrlTextMuted
+                            active -> palette.onAccent
+                            pending -> palette.onPending
+                            else -> palette.textMuted
                         }
                         val label = if (modes.size >= 4 && mode == ListeningMode.TRANSPARENCY) {
                             "Transp."
@@ -179,7 +170,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                             modifier = GlanceModifier
                                 .defaultWeight()
                                 .background(bg)
-                                .cornerRadius(14.dp)
+                                .cornerRadius(palette.chipCorner)
                                 .clickable(
                                     actionRunCallback<SetListeningModeGlanceAction>(
                                         actionParametersOf(PARAM_MODE_BYTE to mode.wireByte.toInt())
@@ -191,7 +182,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                             Text(
                                 text = if (pending) "$label…" else label,
                                 style = TextStyle(
-                                    color = ColorProvider(fg),
+                                    color = fg,
                                     fontSize = 11.sp,
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
                                 ),
@@ -215,8 +206,8 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                     Box(
                         modifier = GlanceModifier
                             .defaultWeight()
-                            .background(if (isBusy) CtrlPendingBg else CtrlAccentBlue)
-                            .cornerRadius(14.dp)
+                            .background(if (isBusy) palette.pending else palette.accent)
+                            .cornerRadius(palette.chipCorner)
                             .clickable(actionRunCallback<ConnectGlanceAction>())
                             .padding(vertical = 4.dp),
                         contentAlignment = Alignment.Center
@@ -224,7 +215,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                         Text(
                             text = if (isBusy) "Connecting…" else "Connect AirPods",
                             style = TextStyle(
-                                color = ColorProvider(if (isBusy) CtrlPendingFg else Color.White),
+                                color = if (isBusy) palette.onPending else palette.onAccent,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -242,6 +233,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
  */
 @Composable
 private fun ControlBatteryChip(label: String, reading: BatteryReading?, isLastKnown: Boolean = false) {
+    val palette = LocalWidgetPalette.current
     val value = reading?.let {
         "${it.level}%" + if (it.status == ChargeStatus.CHARGING) "⚡" else ""
     } ?: "—"
@@ -249,7 +241,7 @@ private fun ControlBatteryChip(label: String, reading: BatteryReading?, isLastKn
         Text(
             text = label,
             style = TextStyle(
-                color = ColorProvider(CtrlTextMuted),
+                color = palette.textMuted,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium
             )
@@ -258,7 +250,7 @@ private fun ControlBatteryChip(label: String, reading: BatteryReading?, isLastKn
         Text(
             text = value,
             style = TextStyle(
-                color = ColorProvider(if (isLastKnown) CtrlTextMuted else CtrlTextPrimary),
+                color = if (isLastKnown) palette.textMuted else palette.textPrimary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold
             ),
