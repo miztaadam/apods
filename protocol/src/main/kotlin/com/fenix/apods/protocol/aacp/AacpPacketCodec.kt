@@ -21,7 +21,10 @@ import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 
 /** Structured events decoded from inbound AACP frames. */
 sealed class AacpEvent {
-    data class BatteryInfo(val readings: List<BatteryReading>) : AacpEvent()
+    data class BatteryInfo(
+        val readings: List<BatteryReading>,
+        val primaryIsLeft: Boolean? = null
+    ) : AacpEvent()
     data class ControlCommandReceived(val command: ControlCommand) : AacpEvent()
     data class EarDetection(val left: EarPlacement, val right: EarPlacement) : AacpEvent()
     data class BudRole(val primaryIsLeft: Boolean) : AacpEvent()
@@ -268,9 +271,17 @@ object AacpPacketCodec {
         if (raw.size < 7 + count * 5) return AacpEvent.Unknown(opcode, raw.copyOf())
 
         val readings = ArrayList<BatteryReading>(count)
+        var detectedPrimaryIsLeft: Boolean? = null
         for (i in 0 until count) {
             val base = 7 + i * 5
-            val component = when (raw[base]) {
+            val rawComp = raw[base]
+            if (detectedPrimaryIsLeft == null) {
+                when (rawComp) {
+                    0x04.toByte() -> detectedPrimaryIsLeft = true
+                    0x02.toByte() -> detectedPrimaryIsLeft = false
+                }
+            }
+            val component = when (rawComp) {
                 0x04.toByte() -> PodComponent.LEFT
                 0x02.toByte() -> PodComponent.RIGHT
                 0x08.toByte() -> PodComponent.CASE
@@ -291,7 +302,7 @@ object AacpPacketCodec {
                 )
             )
         }
-        return AacpEvent.BatteryInfo(readings)
+        return AacpEvent.BatteryInfo(readings = readings, primaryIsLeft = detectedPrimaryIsLeft)
     }
 
     private fun decodeControlCommand(raw: ByteArray, opcode: Byte): AacpEvent {
@@ -312,7 +323,10 @@ object AacpPacketCodec {
     }
 
     private fun decodeBudRole(raw: ByteArray, opcode: Byte): AacpEvent {
-        if (raw.size < 7) return AacpEvent.Unknown(opcode, raw.copyOf())
+        // AirPods Pro 3 sends 10-byte 0x08 status frames (04 00 04 00 08 00 01 00 01 [00|01])
+        // during primary-bud handoff where raw[6] is always 0x01 (not PodSide). Only decode the
+        // 8-byte BudRole form (01 02 / 02 01); BATTERY_INFO (0x04) entry order is authoritative.
+        if (raw.size != 8 || raw[7] == 0x00.toByte()) return AacpEvent.Unknown(opcode, raw.copyOf())
         return when (val side = PodSide.fromWireByte(raw[6])) {
             PodSide.LEFT -> AacpEvent.BudRole(primaryIsLeft = true)
             PodSide.RIGHT -> AacpEvent.BudRole(primaryIsLeft = false)

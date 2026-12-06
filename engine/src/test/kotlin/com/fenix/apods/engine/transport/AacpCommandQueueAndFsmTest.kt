@@ -938,6 +938,63 @@ class AacpCommandQueueAndFsmTest {
         collectJob.cancel()
     }
 
+    @Test
+    fun testBatteryInfoUpdatesPrimaryBudRoleAndTenByte0x08DoesNotClobberLeftRight() = runTest {
+        val transport = FakeAacpTransport()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val earEvents = Collections.synchronizedList(mutableListOf<AacpEvent.EarDetection>())
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            fsm.events.collect { event ->
+                if (event is AacpEvent.EarDetection) {
+                    earEvents.add(event)
+                }
+            }
+        }
+
+        fsm.startSession { transport }
+        runCurrent()
+
+        // 1. EAR_DETECTION arrives right as primary swaps to Right (primary=IN_EAR, secondary=OUT_OF_EAR).
+        // Initially primaryIsLeft defaults to true, so first emission maps (IN_EAR, OUT_OF_EAR).
+        transport.emitRead(hex("0400040006000001"))
+        runCurrent()
+        assertEquals(1, earEvents.size)
+
+        // 2. BATTERY_INFO lists Right (0x02) FIRST and Left (0x04) SECOND -> updates primaryIsLeft=false
+        // and immediately re-emits corrected EarDetection(left=OUT_OF_EAR, right=IN_EAR)!
+        transport.emitRead(hex("0400040004000202016002010401580201"))
+        runCurrent()
+        assertEquals(2, earEvents.size)
+        assertEquals(
+            AacpEvent.EarDetection(left = EarPlacement.OUT_OF_EAR, right = EarPlacement.IN_EAR),
+            earEvents[1]
+        )
+
+        // 3. AirPods Pro 3 10-byte 0x08 handoff status frame (raw[6]=0x01) must NOT clobber primaryIsLeft!
+        transport.emitRead(hex("04000400080001000101"))
+        advanceTimeBy(40L)
+        runCurrent()
+        transport.emitRead(hex("04000400080001000100"))
+        advanceTimeBy(40L)
+        runCurrent()
+
+        // 4. Subsequent EAR_DETECTION (00 01) still maps accurately to left=OUT_OF_EAR, right=IN_EAR!
+        transport.emitRead(hex("0400040006000001"))
+        runCurrent()
+        assertEquals(3, earEvents.size)
+        assertEquals(
+            AacpEvent.EarDetection(left = EarPlacement.OUT_OF_EAR, right = EarPlacement.IN_EAR),
+            earEvents[2]
+        )
+
+        fsm.disconnect()
+        runCurrent()
+        collectJob.cancel()
+    }
+
     private class FakeL2capSocketHandle : L2capSocketHandle {
         var connectCount: Int = 0
             private set

@@ -8,6 +8,7 @@ import com.fenix.apods.protocol.aacp.AacpOpcodes
 import com.fenix.apods.protocol.aacp.AacpPacketCodec
 import com.fenix.apods.protocol.model.ControlCommand
 import com.fenix.apods.protocol.model.ControlId
+import com.fenix.apods.protocol.model.EarPlacement
 import com.fenix.apods.protocol.model.ListeningMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -94,6 +95,9 @@ class ConnectionStateMachine(
 
     @Volatile
     private var primaryIsLeft: Boolean = true
+
+    @Volatile
+    private var lastRawEarPlacement: Pair<EarPlacement, EarPlacement>? = null
 
     @Volatile
     private var explicitDisconnect: Boolean = false
@@ -320,6 +324,7 @@ class ConnectionStateMachine(
             }
             activeTransport = transport
             primaryIsLeft = true
+            lastRawEarPlacement = null
         }
 
         try {
@@ -568,7 +573,33 @@ class ConnectionStateMachine(
             primaryIsLeft = primaryIsLeft,
             nowElapsedMs = clockElapsedMs()
         )
+        var remappedEarEvent: AacpEvent.EarDetection? = null
         when (event) {
+            is AacpEvent.BatteryInfo -> {
+                val detectedPrimary = event.primaryIsLeft
+                if (detectedPrimary != null && detectedPrimary != primaryIsLeft) {
+                    primaryIsLeft = detectedPrimary
+                    runCatching {
+                        Log.d(AACP_LOG_TAG, "Primary bud role updated from BATTERY_INFO: primaryIsLeft=$primaryIsLeft")
+                    }
+                    lastRawEarPlacement?.let { (rawPrimary, rawSecondary) ->
+                        if (rawPrimary != rawSecondary) {
+                            remappedEarEvent = if (primaryIsLeft) {
+                                AacpEvent.EarDetection(left = rawPrimary, right = rawSecondary)
+                            } else {
+                                AacpEvent.EarDetection(left = rawSecondary, right = rawPrimary)
+                            }
+                        }
+                    }
+                }
+            }
+            is AacpEvent.EarDetection -> {
+                lastRawEarPlacement = if (primaryIsLeft) {
+                    event.left to event.right
+                } else {
+                    event.right to event.left
+                }
+            }
             is AacpEvent.BudRole -> {
                 primaryIsLeft = event.primaryIsLeft
             }
@@ -592,6 +623,7 @@ class ConnectionStateMachine(
         }
 
         _events.emit(event)
+        remappedEarEvent?.let { _events.emit(it) }
     }
 
     private fun transitionSessionPhase(ownerJob: Job?, target: ConnectionPhase): Boolean =
