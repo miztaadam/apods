@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed (Material You) launcher icon: half Android robot, AirPod and sound waves in one colour. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.78"
+        android:scaleY="0.78">
+        <!-- Left half of the robot -->
+        <group
+            android:translateX="51"
+            android:translateY="43">
+            <path
+                android:fillColor="#FFFFFFFF"
+                android:fillType="evenOdd"
+                android:pathData="M-14,0 A14,14 0 0,1 0,-14 V0 Z M-7.9,-6 A1.9,1.9 0 1,0 -4.1,-6 A1.9,1.9 0 1,0 -7.9,-6 Z" />
+            <path
+                android:pathData="M-7.6,-11.6 L-11.4,-18.4"
+                android:strokeWidth="1.9"
+                android:strokeColor="#FFFFFFFF"
+                android:strokeLineCap="round" />
+            <path
+                android:fillColor="#FFFFFFFF"
+                android:pathData="M-14,2.6 H0 V28 H-10 A4,4 0 0,1 -14,24 Z" />
+            <path
+                android:fillColor="#FFFFFFFF"
+                android:pathData="M-18.5,3 A2.5,2.5 0 0,1 -16,5.5 V17.5 A2.5,2.5 0 0,1 -21,17.5 V5.5 A2.5,2.5 0 0,1 -18.5,3 Z" />
+            <path
+                android:fillColor="#FFFFFFFF"
+                android:pathData="M-10.5,29.2 A3.2,3.2 0 0,1 -4.1,29.2 V34.8 A3.2,3.2 0 0,1 -10.5,34.8 Z" />
+        </group>
+        <!-- AirPod -->
+        <group
+            android:translateX="62"
+            android:translateY="38">
+            <path
+                android:fillColor="#FFFFFFFF"
+                android:fillType="evenOdd"
+                android:pathData="M-9.5,3.28 A10,10.5 0 1,1 -2.3,10.22 V36.4 A3.6,3.6 0 0,1 -9.5,36.4 Z M3.5,-0.6 A2.6,3.8 0 1,0 8.7,-0.6 A2.6,3.8 0 1,0 3.5,-0.6 Z" />
+        </group>
+        <!-- Sound waves -->
+        <group
+            android:translateX="64"
+            android:translateY="60">
+            <path
+                android:pathData="M5.94,-5.35 A8,8 0 0,1 5.94,5.35 M10.4,-9.37 A14,14 0 0,1 10.4,9.37 M14.86,-13.38 A20,20 0 0,1 14.86,13.38"
+                android:strokeWidth="3"
+                android:strokeColor="#FFFFFFFF"
+                android:strokeLineCap="round" />
+        </group>
+    </group>
+</vector>
