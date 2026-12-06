@@ -757,6 +757,8 @@ class ConnectionStateMachine(
                 packet[4] == AacpOpcodes.EAR_DETECTION ||
                 packet[4] == AacpOpcodes.BUD_ROLE ||
                 packet[4] == AacpOpcodes.BATTERY_INFO ||
+                packet[4] == AacpOpcodes.HEADPHONE_ACCOMMODATION ||
+                packet[4] == AacpOpcodes.CUSTOM_EQ ||
                 packet[4] == AacpOpcodes.REQUEST_NOTIFICATIONS)
         ) {
             runCatching { Log.d(AACP_LOG_TAG, "${direction.name} ${entry.rawHex}") }
