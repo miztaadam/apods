@@ -19,6 +19,9 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -53,6 +56,13 @@ data class PeerPresence(
     val inVoiceCall: Boolean = false,
     val activeAddress: String? = null
 )
+
+/**
+ * True when searching the local network can help: a phone is paired and none of the paired phones
+ * is currently reachable.
+ */
+internal fun lanDiscoveryNeeded(peers: List<PairedPeer>, statuses: Map<String, PeerPresence>): Boolean =
+    peers.isNotEmpty() && peers.none { statuses[it.deviceId]?.isOnline == true }
 
 data class IncomingPeerMessage(
     val message: HandoffMessage,
@@ -127,7 +137,7 @@ class PeerNetworkTransport(
             childScope.launch { runTcpServerLoop(childScope) }
             childScope.launch { runUdpReceiverLoop(childScope) }
             childScope.launch { runHeartbeatAndSweepLoop(childScope) }
-            childScope.launch { startNsdSafely() }
+            childScope.launch { startNsdWhenNeeded() }
         }
     }
 
@@ -581,6 +591,26 @@ class PeerNetworkTransport(
         return sb.toString().trim().takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * Android 17 shows a system "choose a device on your local network" picker for every NSD
+     * discovery an app starts without local network access. Only search when it can help: at least
+     * one phone is paired and none has been reachable through its saved LAN or Tailscale address for
+     * [NSD_START_GRACE_MS]. Once started, discovery keeps running until [stop], so a peer flapping
+     * between online and offline cannot bring the picker back.
+     */
+    private suspend fun startNsdWhenNeeded() {
+        combine(pairingStore.state, _peerStatuses) { pairing, statuses ->
+            lanDiscoveryNeeded(pairing.peers, statuses)
+        }
+            .distinctUntilChanged()
+            .collectLatest { needed ->
+                if (needed) {
+                    delay(NSD_START_GRACE_MS)
+                    startNsdSafely()
+                }
+            }
+    }
+
     private fun startNsdSafely() {
         val manager = nsdManager ?: return
         if (ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_NETWORK_STATE) !=
@@ -706,6 +736,8 @@ class PeerNetworkTransport(
     private companion object {
         const val NSD_SERVICE_TYPE = "_apods-handoff._tcp."
         const val HEARTBEAT_INTERVAL_MS = 15_000L
+        // Longer than one heartbeat round so a peer reachable over a saved address shows online first.
+        const val NSD_START_GRACE_MS = 20_000L
         const val PEER_OFFLINE_THRESHOLD_MS = 45_000L
         const val MAX_PACKET_BYTES = 8192
         const val SOCKET_TIMEOUT_MS = 3_500
