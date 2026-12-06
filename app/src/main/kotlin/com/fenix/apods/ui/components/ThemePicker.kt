@@ -1,10 +1,14 @@
 package com.fenix.apods.ui.components
 
+import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,8 +18,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,7 +41,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.fenix.apods.ui.theme.ApodsThemeStore
 import com.fenix.apods.ui.theme.ApodsThemeStyle
-import com.fenix.apods.ui.theme.LocalApodsDarkTheme
 import com.fenix.apods.ui.theme.LocalApodsThemeStyle
 import com.fenix.apods.ui.theme.preview
 
@@ -63,18 +64,19 @@ fun ThemePickerCard(modifier: Modifier = Modifier) {
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
             Spacer(modifier = Modifier.height(14.dp))
+            // The tiles share the card's width, so every theme is in view on any phone.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 ApodsThemeStyle.entries.forEach { style ->
                     ThemeTile(
                         style = style,
                         selected = style == current,
-                        onSelect = { ApodsThemeStore.setStyle(context, style) }
+                        onSelect = { ApodsThemeStore.setStyle(context, style) },
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -86,10 +88,12 @@ fun ThemePickerCard(modifier: Modifier = Modifier) {
 private fun ThemeTile(
     style: ApodsThemeStyle,
     selected: Boolean,
-    onSelect: () -> Unit
+    onSelect: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val dark = LocalApodsDarkTheme.current
+    // Show each theme as it would look on this phone, not in the current theme's mode.
+    val dark = isSystemInDarkTheme() || style.alwaysDark
     val preview = remember(style, dark, context) { style.preview(context, dark) }
     val haptic = LocalHapticFeedback.current
     val ringColor by animateColorAsState(
@@ -97,10 +101,11 @@ private fun ThemeTile(
         label = "themeTileRing"
     )
     val tileShape = RoundedCornerShape(16.dp)
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurfaceVariant = MaterialTheme.colorScheme.onSurfaceVariant
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .width(60.dp)
+        modifier = modifier
             .clip(tileShape)
             .selectable(
                 selected = selected,
@@ -110,11 +115,12 @@ private fun ThemeTile(
                     onSelect()
                 }
             )
-            .padding(vertical = 4.dp)
+            .padding(vertical = 4.dp, horizontal = 1.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(width = 56.dp, height = 76.dp)
+                .fillMaxWidth()
+                .aspectRatio(0.72f)
                 .border(BorderStroke(if (selected) 2.dp else 1.dp, ringColor), tileShape)
                 .padding(4.dp)
                 .clip(RoundedCornerShape(12.dp))
@@ -173,13 +179,17 @@ private fun ThemeTile(
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
-        Text(
+        // Names shrink to fit narrow tiles rather than being cut off.
+        BasicText(
             text = style.displayName,
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center,
-            maxLines = 1
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                textAlign = TextAlign.Center
+            ),
+            color = { if (selected) onSurface else onSurfaceVariant },
+            maxLines = 1,
+            softWrap = false,
+            autoSize = TextAutoSize.StepBased(minFontSize = 8.sp, maxFontSize = 12.sp, stepSize = 0.5.sp)
         )
     }
 }

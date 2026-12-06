@@ -21,9 +21,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** The app's selectable looks. Each has a dark and a light variant that follow the system setting. */
-enum class ApodsThemeStyle(val displayName: String, val tagline: String) {
+/**
+ * The app's selectable looks. Most have a dark and a light variant that follow the system setting;
+ * one with [alwaysDark] stays dark either way.
+ */
+enum class ApodsThemeStyle(
+    val displayName: String,
+    val tagline: String,
+    val alwaysDark: Boolean = false
+) {
     OBSIDIAN("Obsidian", "Cool blue on deep black"),
+    MIDNIGHT("Midnight", "Pure black and silver, always dark", alwaysDark = true),
     EMBER("Ember", "Warm copper and brass"),
     GLACIER("Glacier", "Teal and ice, light and airy"),
     ORCHID("Orchid", "Violet and rose with a soft glow"),
@@ -73,6 +81,7 @@ data class ApodsThemePreview(
 
 internal fun ApodsThemeStyle.colorScheme(context: Context, dark: Boolean): ColorScheme = when (this) {
     ApodsThemeStyle.OBSIDIAN -> if (dark) ObsidianDark else ObsidianLight
+    ApodsThemeStyle.MIDNIGHT -> MidnightDark
     ApodsThemeStyle.EMBER -> if (dark) EmberDark else EmberLight
     ApodsThemeStyle.GLACIER -> if (dark) GlacierDark else GlacierLight
     ApodsThemeStyle.ORCHID -> if (dark) OrchidDark else OrchidLight
@@ -106,6 +115,7 @@ internal fun ApodsThemeStyle.preview(context: Context, dark: Boolean): ApodsThem
 
 internal fun ApodsThemeStyle.shapes(): Shapes = when (this) {
     ApodsThemeStyle.OBSIDIAN -> shapesOf(6, 10, 14, 20, 24)
+    ApodsThemeStyle.MIDNIGHT -> shapesOf(6, 10, 14, 18, 22)
     ApodsThemeStyle.EMBER -> shapesOf(4, 8, 12, 16, 18)
     ApodsThemeStyle.GLACIER -> shapesOf(8, 12, 18, 24, 28)
     ApodsThemeStyle.ORCHID -> shapesOf(10, 14, 20, 26, 32)
@@ -129,6 +139,8 @@ internal fun ApodsThemeStyle.typography(): Typography = when (this) {
 /** The edge drawn round cards. Each theme finishes its cards differently. */
 internal fun ApodsThemeStyle.cardBorderBrush(dark: Boolean, scheme: ColorScheme): Brush = when (this) {
     ApodsThemeStyle.OBSIDIAN -> specularBorderBrush(dark)
+    // Midnight cards are near-black on black, so a fine even edge keeps them apart.
+    ApodsThemeStyle.MIDNIGHT -> SolidColor(Color.White.copy(alpha = 0.09f))
     // Ember cards sit on tone alone, with a faint warm light along the top edge.
     ApodsThemeStyle.EMBER -> Brush.verticalGradient(
         if (dark) {
@@ -302,6 +314,31 @@ private fun lightScheme(p: Palette) = lightColorScheme(
     onError = Color.White,
     errorContainer = ApodsColors.ErrorContainerLight,
     onErrorContainer = Color(0xFF7A120E)
+)
+
+// ---------------------------------------------------------------- Midnight
+
+/** True black for OLED screens, with white and silver in place of a colour accent. */
+internal val MidnightDark = darkScheme(
+    Palette(
+        primary = Color(0xFFF2F2F2),
+        onPrimary = Color(0xFF000000),
+        primaryContainer = Color(0xFF2A2A2A),
+        onPrimaryContainer = Color(0xFFF2F2F2),
+        secondary = Color(0xFFB4B4B4),
+        onSecondary = Color(0xFF000000),
+        secondaryContainer = Color(0xFF242424),
+        onSecondaryContainer = Color(0xFFE6E6E6),
+        background = Color(0xFF000000),
+        surface = Color(0xFF0B0B0B),
+        elevated = Color(0xFF141414),
+        high = Color(0xFF1C1C1C),
+        highest = Color(0xFF262626),
+        outline = Color(0xFF333333),
+        outlineVariant = Color(0xFF1C1C1C),
+        onSurface = Color(0xFFF2F2F2),
+        muted = Color(0xFF8F8F8F)
+    )
 )
 
 // ---------------------------------------------------------------- Ember
