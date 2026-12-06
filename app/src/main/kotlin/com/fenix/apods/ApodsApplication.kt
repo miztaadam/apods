@@ -54,6 +54,9 @@ import com.fenix.apods.widgets.ControlWidget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -81,6 +84,7 @@ class ApodsApplication : Application() {
         registerFindMyTool(engine)
         observeEffects(engine)
         observeWidgetAndTileSync(engine)
+        observeThemeForWidgets()
     }
 
     private fun trackAppForegroundState() {
@@ -275,6 +279,22 @@ class ApodsApplication : Application() {
                 runCatching { BatteryWidget().updateAll(this@ApodsApplication) }
                 runCatching { ControlWidget().updateAll(this@ApodsApplication) }
             }
+        }
+    }
+
+    /** Redraws the home screen widgets when the theme or the System / Light / Dark choice changes. */
+    private fun observeThemeForWidgets() {
+        appScope.launch(Dispatchers.IO) {
+            combine(
+                ApodsThemeStore.style(this@ApodsApplication),
+                ApodsThemeStore.appearance(this@ApodsApplication)
+            ) { style, appearance -> style to appearance }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    runCatching { BatteryWidget().updateAll(this@ApodsApplication) }
+                    runCatching { ControlWidget().updateAll(this@ApodsApplication) }
+                }
         }
     }
 
