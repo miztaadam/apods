@@ -551,6 +551,7 @@ private fun ApodsRoot(
                         onInCaseToneVolumeChanged = viewModel::onInCaseToneVolumeChanged,
                         onSetAutoConnectEnabled = viewModel::setAutoConnectEnabled,
                         onSetQsTileOpensSheet = viewModel::setQsTileOpensSheet,
+                        onSetShowStatusNotification = viewModel::setShowStatusNotification,
                         onSetShizukuFallbackEnabled = viewModel::setShizukuFallbackEnabled,
                         onOpenOnboarding = onOpenOnboarding,
                         onDismissError = viewModel::dismissErrorBanner,

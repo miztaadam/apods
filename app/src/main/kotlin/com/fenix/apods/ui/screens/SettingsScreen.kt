@@ -74,6 +74,7 @@ fun SettingsScreen(
     onInCaseToneVolumeChanged: (Int) -> Unit,
     onSetAutoConnectEnabled: (Boolean) -> Unit,
     onSetQsTileOpensSheet: (Boolean) -> Unit,
+    onSetShowStatusNotification: (Boolean) -> Unit,
     onSetShizukuFallbackEnabled: (Boolean) -> Unit,
     onOpenOnboarding: () -> Unit,
     onDismissError: () -> Unit,
@@ -406,6 +407,19 @@ fun SettingsScreen(
                         checked = settings.qsTileOpensSheet,
                         enabled = true,
                         onCheckedChange = onSetQsTileOpensSheet
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    SettingsSwitchRow(
+                        title = "Show Status Notification",
+                        subtitle = if (settings.showStatusNotification) {
+                            "Battery and listening mode on the lock screen and in the shade"
+                        } else {
+                            "Hidden from the lock screen and status bar; minimised in the shade"
+                        },
+                        checked = settings.showStatusNotification,
+                        enabled = true,
+                        onCheckedChange = onSetShowStatusNotification
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 

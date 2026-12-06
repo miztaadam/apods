@@ -37,6 +37,12 @@ import kotlinx.coroutines.launch
 interface ApodsNotificationBridge {
     val notificationId: Int
     fun buildNotification(context: Context, snapshot: ApodsSnapshot): Notification
+
+    /**
+     * False stops the service re-posting the notification on every state change, so a notification
+     * the user swiped away stays away until the service restarts.
+     */
+    fun postsLiveUpdates(context: Context): Boolean = true
 }
 
 internal object DefaultApodsNotificationBridge : ApodsNotificationBridge {
@@ -154,6 +160,7 @@ class ApodsForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         registerBluetoothReceiver()
     }
 
@@ -196,6 +203,7 @@ class ApodsForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         monitoringStarted = false
         notificationJob?.cancel()
         notificationJob = null
@@ -229,6 +237,7 @@ class ApodsForegroundService : Service() {
         }
         val manager = getSystemService(NotificationManager::class.java) ?: return
         val bridge = activeBridge()
+        if (!bridge.postsLiveUpdates(this)) return
         try {
             manager.notify(bridge.notificationId, bridge.buildNotification(this, snapshot))
         } catch (_: SecurityException) {
@@ -306,6 +315,11 @@ class ApodsForegroundService : Service() {
         private const val ACTION_STOP = "com.fenix.apods.engine.action.STOP"
         private const val ACTION_COMPANION_APPEARED = "com.fenix.apods.engine.action.COMPANION_APPEARED"
         private const val ACTION_BOOT_START = "com.fenix.apods.engine.action.BOOT_START"
+
+        /** True while the service exists, so `:app` can re-post its notification after a dismissal. */
+        @Volatile
+        var isRunning: Boolean = false
+            private set
 
         fun start(context: Context) {
             startSafely(context, Intent(context, ApodsForegroundService::class.java).setAction(ACTION_START))

@@ -25,8 +25,16 @@ class ApodsPreferences(context: Context) {
 
     fun isQsTileOpensSheet(): Boolean = prefs.getBoolean(KEY_QS_TILE_OPENS_SHEET, false)
 
+    fun setShowStatusNotification(show: Boolean) {
+        prefs.edit { putBoolean(KEY_SHOW_STATUS_NOTIFICATION, show) }
+    }
+
+    /** When false the status notification moves to a minimised channel (see [ApodsNotificationManager]). */
+    fun isShowStatusNotification(): Boolean = prefs.getBoolean(KEY_SHOW_STATUS_NOTIFICATION, true)
+
     private companion object {
         const val PREFS_NAME = "apods_ui_prefs"
         const val KEY_QS_TILE_OPENS_SHEET = "qs_tile_opens_sheet"
+        const val KEY_SHOW_STATUS_NOTIFICATION = "show_status_notification"
     }
 }

@@ -81,6 +81,7 @@ class ApodsViewModelTest {
         override var earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
         override var autoConnectEnabled: Boolean = true
         override var shizukuFallbackEnabled: Boolean = true
+        override var showStatusNotification: Boolean = true
 
         var nextListeningModeDeferred: CompletableDeferred<CommandResult>? = null
         var nextListeningModeThrow: Throwable? = null
@@ -745,5 +746,28 @@ class ApodsViewModelTest {
         assertEquals(expected, vm.uiState.value.customEqDraft)
         assertEquals("On for 2 music apps", com.fenix.apods.ui.screens.phoneEqStatus(true, 2))
         assertEquals("On. Starts when a music app plays", com.fenix.apods.ui.screens.phoneEqStatus(true, 0))
+    }
+
+    @Test
+    fun testStatusNotificationToggleIsStoredAndMovesToTheHiddenChannel() = runTest(testDispatcher) {
+        val actions = FakeApodsActions()
+        actions.showStatusNotification = false
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+        assertFalse(vm.uiState.value.stemAndSettings.showStatusNotification)
+
+        vm.setShowStatusNotification(true)
+        runCurrent()
+        assertTrue(actions.showStatusNotification)
+        assertTrue(vm.uiState.value.stemAndSettings.showStatusNotification)
+
+        vm.setShowStatusNotification(false)
+        runCurrent()
+        assertFalse(actions.showStatusNotification)
+        assertFalse(vm.uiState.value.stemAndSettings.showStatusNotification)
+
+        val manager = com.fenix.apods.system.ApodsNotificationManager
+        assertEquals("apods_engine_status", manager.statusChannelId(show = true))
+        assertEquals("apods_engine_status_hidden", manager.statusChannelId(show = false))
     }
 }

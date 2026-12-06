@@ -3,6 +3,7 @@ package com.fenix.apods.viewmodel
 import android.annotation.SuppressLint
 import android.app.Application
 import android.bluetooth.BluetoothDevice
+import android.content.Context
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -19,6 +20,7 @@ import com.fenix.apods.protocol.model.ControlId
 import com.fenix.apods.protocol.model.CustomEq
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
 import com.fenix.apods.protocol.model.ListeningMode
+import com.fenix.apods.system.ApodsNotificationManager
 import com.fenix.apods.system.ApodsPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -95,7 +97,8 @@ data class StemAndSettingsState(
     val earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL,
     val autoConnectEnabled: Boolean = true,
     val shizukuFallbackEnabled: Boolean = true,
-    val qsTileOpensSheet: Boolean = false
+    val qsTileOpensSheet: Boolean = false,
+    val showStatusNotification: Boolean = true
 ) {
     fun selectedCycleModes(): Set<ListeningMode> = buildSet {
         if ((listeningModeCycleMask and MASK_OFF) != 0) add(ListeningMode.OFF)
@@ -160,6 +163,9 @@ interface ApodsActions {
     var qsTileOpensSheet: Boolean
         get() = false
         set(_) {}
+    var showStatusNotification: Boolean
+        get() = true
+        set(_) {}
 
     suspend fun connect(): ProfileResult
     suspend fun disconnect(): ProfileResult
@@ -184,7 +190,8 @@ interface ApodsActions {
 
 class EngineApodsActions(
     private val engine: ApodsEngine,
-    private val preferences: ApodsPreferences
+    private val preferences: ApodsPreferences,
+    private val appContext: Context
 ) : ApodsActions {
     override val snapshot: StateFlow<ApodsSnapshot> = engine.snapshot
     override val diagnostics: StateFlow<List<PacketLogEntry>> = engine.diagnostics
@@ -214,6 +221,13 @@ class EngineApodsActions(
         get() = preferences.isQsTileOpensSheet()
         set(value) {
             preferences.setQsTileOpensSheet(value)
+        }
+
+    override var showStatusNotification: Boolean
+        get() = preferences.isShowStatusNotification()
+        set(value) {
+            preferences.setShowStatusNotification(value)
+            ApodsNotificationManager.refresh(appContext, engine.snapshot.value)
         }
 
     override suspend fun connect(): ProfileResult = engine.connect()
@@ -265,7 +279,8 @@ class ApodsViewModel(
             earDetectionPolicy = actions.earDetectionPolicy,
             autoConnectEnabled = actions.autoConnectEnabled,
             shizukuFallbackEnabled = actions.shizukuFallbackEnabled,
-            qsTileOpensSheet = actions.qsTileOpensSheet
+            qsTileOpensSheet = actions.qsTileOpensSheet,
+            showStatusNotification = actions.showStatusNotification
         ),
         actions.confirmedControls.value
     )
@@ -809,6 +824,13 @@ class ApodsViewModel(
         }
     }
 
+    fun setShowStatusNotification(show: Boolean) {
+        actions.showStatusNotification = show
+        _uiState.update { state ->
+            state.copy(stemAndSettings = state.stemAndSettings.copy(showStatusNotification = show))
+        }
+    }
+
     fun renameAirPods(newName: String) {
         val trimmed = newName.trim()
         if (trimmed.isEmpty()) {
@@ -997,7 +1019,7 @@ class ApodsViewModel(
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     val engine = ApodsEngine.getInstance(application)
                     val prefs = ApodsPreferences(application)
-                    return ApodsViewModel(EngineApodsActions(engine, prefs)) as T
+                    return ApodsViewModel(EngineApodsActions(engine, prefs, application)) as T
                 }
             }
     }
