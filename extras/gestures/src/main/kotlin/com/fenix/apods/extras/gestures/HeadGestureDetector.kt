@@ -2,6 +2,7 @@ package com.fenix.apods.extras.gestures
 
 import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 /** Deliberate head gestures recognized from the 6-DOF `RTBuddy` IMU motion stream. */
 enum class HeadGesture {
@@ -10,21 +11,24 @@ enum class HeadGesture {
 }
 
 /**
- * Pure-Kotlin 6-DOF oscillatory head gesture classifier for AirPods `MotionReading` telemetry.
+ * Oscillatory head gesture classifier for AirPods `MotionReading` telemetry.
  *
- * Requires at least [minReversals] significant direction reversals within [windowMs] on the
- * primary gesture axis (vertical/pitch for [HeadGesture.NOD_YES], horizontal/yaw for
- * [HeadGesture.SHAKE_NO]) while dominating the orthogonal axis by [dominanceRatio], followed by a
- * [cooldownMs] lockout so a single nod or shake never fires twice and a single head turn never
- * false-triggers.
+ * Each reading carries the head orientation as a quaternion (see [HeadOrientation]). Within the
+ * last [windowMs], every reading is compared with the first one in the window and split into:
+ * - turn: rotation about the vertical, which a head shake swings back and forth;
+ * - nod: rotation about a horizontal axis, which a nod swings back and forth.
+ *
+ * A gesture needs at least [minReversals] swings of at least [angleThresholdDegrees] either side of
+ * the middle on its own axis, with that axis moving [dominanceRatio] times more than the other one.
+ * A [cooldownMs] lockout follows, so one nod or shake fires once, and a single head turn or a
+ * single look down never fires. This does not depend on how the earbud sits in the ear.
  */
 class HeadGestureDetector(
     private val windowMs: Long = DEFAULT_WINDOW_MS,
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
     private val minReversals: Int = DEFAULT_MIN_REVERSALS,
-    private val accelAmplitudeThreshold: Int = DEFAULT_ACCEL_THRESHOLD,
-    private val angleAmplitudeThreshold: Int = DEFAULT_ANGLE_THRESHOLD,
-    private val dominanceRatio: Float = DEFAULT_DOMINANCE_RATIO
+    private val angleThresholdDegrees: Double = DEFAULT_ANGLE_THRESHOLD_DEGREES,
+    private val dominanceRatio: Double = DEFAULT_DOMINANCE_RATIO
 ) {
     private val window = ArrayDeque<RtBuddyEvent.MotionReading>()
     private var cooldownUntilElapsedMs: Long = Long.MIN_VALUE
@@ -65,54 +69,52 @@ class HeadGestureDetector(
     }
 
     private fun classifyWindow(): HeadGesture? {
-        val vertStats = analyzeSeries(window.map { it.vertAccel.toInt() }, accelAmplitudeThreshold)
-        val horizStats = analyzeSeries(window.map { it.horizAccel.toInt() }, accelAmplitudeThreshold)
-        val pitchStats = analyzeSeries(window.map { it.orientation1.toInt() }, angleAmplitudeThreshold)
-        val yawStats = analyzeSeries(window.map { it.orientation3.toInt() }, angleAmplitudeThreshold)
+        val start = window.first().headOrientation()
+        val up = start.upVector()
+        val turn = DoubleArray(window.size)
+        val horizontal = Array(window.size) { DoubleArray(3) }
+        var widest = DoubleArray(3)
+        var widestNorm = 0.0
+        window.forEachIndexed { i, reading ->
+            val v = rotationVectorDegrees(start, reading.headOrientation())
+            val turnDegrees = v[0] * up[0] + v[1] * up[1] + v[2] * up[2]
+            turn[i] = turnDegrees
+            val h = doubleArrayOf(
+                v[0] - turnDegrees * up[0],
+                v[1] - turnDegrees * up[1],
+                v[2] - turnDegrees * up[2]
+            )
+            horizontal[i] = h
+            val norm = sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2])
+            if (norm > widestNorm) {
+                widestNorm = norm
+                widest = h
+            }
+        }
+        // Measure the nod along the direction the head swung furthest, keeping its sign.
+        val nod = DoubleArray(window.size) { i ->
+            if (widestNorm == 0.0) {
+                0.0
+            } else {
+                val h = horizontal[i]
+                (h[0] * widest[0] + h[1] * widest[1] + h[2] * widest[2]) / widestNorm
+            }
+        }
 
-        val minAccelSpan = accelAmplitudeThreshold * 2
-        val minAngleSpan = angleAmplitudeThreshold * 2
-
-        val vertDominatesAccel = vertStats.span >= horizStats.span * dominanceRatio
-        val horizDominatesAccel = horizStats.span >= vertStats.span * dominanceRatio
-        val pitchDominatesAngle = pitchStats.span >= yawStats.span * dominanceRatio
-        val yawDominatesAngle = yawStats.span >= pitchStats.span * dominanceRatio
-
-        val vertNodReady = vertStats.reversals >= minReversals &&
-            vertStats.span >= minAccelSpan &&
-            vertDominatesAccel
-        val pitchNodReady = pitchStats.reversals >= minReversals &&
-            pitchStats.span >= minAngleSpan &&
-            pitchDominatesAngle
-
-        val horizShakeReady = horizStats.reversals >= minReversals &&
-            horizStats.span >= minAccelSpan &&
-            horizDominatesAccel
-        val yawShakeReady = yawStats.reversals >= minReversals &&
-            yawStats.span >= minAngleSpan &&
-            yawDominatesAngle
-
-        val nodTriggered = (vertNodReady || pitchNodReady) &&
-            !horizShakeReady &&
-            !yawShakeReady &&
-            (horizStats.span < minAccelSpan || vertDominatesAccel) &&
-            (yawStats.span < minAngleSpan || pitchDominatesAngle)
-
-        val shakeTriggered = (horizShakeReady || yawShakeReady) &&
-            !vertNodReady &&
-            !pitchNodReady &&
-            (vertStats.span < minAccelSpan || horizDominatesAccel) &&
-            (pitchStats.span < minAngleSpan || yawDominatesAngle)
+        val nodStats = analyzeSeries(nod, angleThresholdDegrees)
+        val turnStats = analyzeSeries(turn, angleThresholdDegrees)
+        val nodReady = nodStats.reversals >= minReversals && nodStats.span >= turnStats.span * dominanceRatio
+        val shakeReady = turnStats.reversals >= minReversals && turnStats.span >= nodStats.span * dominanceRatio
 
         return when {
-            nodTriggered && !shakeTriggered -> HeadGesture.NOD_YES
-            shakeTriggered && !nodTriggered -> HeadGesture.SHAKE_NO
+            nodReady && !shakeReady -> HeadGesture.NOD_YES
+            shakeReady && !nodReady -> HeadGesture.SHAKE_NO
             else -> null
         }
     }
 
-    private fun analyzeSeries(values: List<Int>, halfThreshold: Int): AxisStats {
-        if (values.isEmpty()) return AxisStats(span = 0, reversals = 0)
+    private fun analyzeSeries(values: DoubleArray, halfThreshold: Double): AxisStats {
+        if (values.isEmpty()) return AxisStats(span = 0.0, reversals = 0)
         var minVal = values[0]
         var maxVal = values[0]
         for (i in 1 until values.size) {
@@ -165,7 +167,7 @@ class HeadGestureDetector(
     }
 
     private data class AxisStats(
-        val span: Int,
+        val span: Double,
         val reversals: Int
     )
 
@@ -173,8 +175,7 @@ class HeadGestureDetector(
         const val DEFAULT_WINDOW_MS: Long = 1_500L
         const val DEFAULT_COOLDOWN_MS: Long = 1_500L
         const val DEFAULT_MIN_REVERSALS: Int = 2
-        const val DEFAULT_ACCEL_THRESHOLD: Int = 250
-        const val DEFAULT_ANGLE_THRESHOLD: Int = 1_000
-        const val DEFAULT_DOMINANCE_RATIO: Float = 1.5f
+        const val DEFAULT_ANGLE_THRESHOLD_DEGREES: Double = 4.0
+        const val DEFAULT_DOMINANCE_RATIO: Double = 1.5
     }
 }

@@ -3,6 +3,7 @@ package com.fenix.apods.extras.gestures
 import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import kotlin.math.PI
 import kotlin.math.acos
+import kotlin.math.atan2
 import kotlin.math.sqrt
 
 /**
@@ -15,8 +16,8 @@ import kotlin.math.sqrt
  */
 data class HeadOrientation(val x: Short, val y: Short, val z: Short) {
 
-    /** The world "up" direction seen from the earbud, as a unit vector. */
-    internal fun upVector(): DoubleArray {
+    /** The unit quaternion as (w, x, y, z). */
+    internal fun quaternion(): DoubleArray {
         var qx = x / QUATERNION_SCALE
         var qy = y / QUATERNION_SCALE
         var qz = z / QUATERNION_SCALE
@@ -32,6 +33,12 @@ data class HeadOrientation(val x: Short, val y: Short, val z: Short) {
         } else {
             qw = sqrt(1.0 - vectorNormSquared)
         }
+        return doubleArrayOf(qw, qx, qy, qz)
+    }
+
+    /** The world "up" direction seen from the earbud, as a unit vector. */
+    internal fun upVector(): DoubleArray {
+        val (qw, qx, qy, qz) = quaternion()
         return doubleArrayOf(
             2.0 * (qx * qz - qw * qy),
             2.0 * (qy * qz + qw * qx),
@@ -53,6 +60,31 @@ fun RtBuddyEvent.MotionReading.headOrientation(): HeadOrientation =
  * This is the angle between the two "up" directions, so turning the head left or right does not
  * count, while tilting it forward, back or to the side does.
  */
+/**
+ * The rotation from [from] to [to] as a rotation vector in degrees (axis times angle), in the
+ * earbud's own axes at [from].
+ */
+internal fun rotationVectorDegrees(from: HeadOrientation, to: HeadOrientation): DoubleArray {
+    val a = from.quaternion()
+    val b = to.quaternion()
+    // conj(a) * b
+    var w = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+    var x = a[0] * b[1] - a[1] * b[0] - a[2] * b[3] + a[3] * b[2]
+    var y = a[0] * b[2] + a[1] * b[3] - a[2] * b[0] - a[3] * b[1]
+    var z = a[0] * b[3] - a[1] * b[2] + a[2] * b[1] - a[3] * b[0]
+    if (w < 0.0) {
+        // q and -q are the same rotation: take the short way round.
+        w = -w
+        x = -x
+        y = -y
+        z = -z
+    }
+    val sinHalf = sqrt(x * x + y * y + z * z)
+    if (sinHalf < 1e-12) return doubleArrayOf(0.0, 0.0, 0.0)
+    val angleDegrees = 2.0 * atan2(sinHalf, w) * 180.0 / PI
+    return doubleArrayOf(x / sinHalf * angleDegrees, y / sinHalf * angleDegrees, z / sinHalf * angleDegrees)
+}
+
 fun tiltDegreesBetween(from: HeadOrientation, to: HeadOrientation): Double {
     val a = from.upVector()
     val b = to.upVector()

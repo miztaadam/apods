@@ -68,6 +68,27 @@ class HeadGestureAndPostureTest {
         receivedAtElapsedMs = tMs
     )
 
+    /**
+     * A reading whose orientation quaternion is [degrees] of rotation about the axis (ax, ay, az).
+     * Level is the identity orientation, whose "up" is the z axis: rotating about x nods the head,
+     * rotating about z turns it.
+     */
+    private fun rotated(ax: Double, ay: Double, az: Double, degrees: Double, tMs: Long): RtBuddyEvent.MotionReading {
+        val norm = kotlin.math.sqrt(ax * ax + ay * ay + az * az)
+        val s = sin(degrees * PI / 360.0) * 32767.0 / norm
+        return RtBuddyEvent.MotionReading(
+            orientation1 = (ax * s).roundToInt().toShort(),
+            orientation2 = (ay * s).roundToInt().toShort(),
+            orientation3 = (az * s).roundToInt().toShort(),
+            horizAccel = 0,
+            vertAccel = 0,
+            receivedAtElapsedMs = tMs
+        )
+    }
+
+    private fun nodAngle(degrees: Double, tMs: Long) = rotated(1.0, 0.0, 0.0, degrees, tMs)
+    private fun turnAngle(degrees: Double, tMs: Long) = rotated(0.0, 0.0, 1.0, degrees, tMs)
+
     /** A reading whose orientation quaternion is [degrees] of rotation about the x axis from level. */
     private fun tilted(degrees: Double, tMs: Long = 0L): RtBuddyEvent.MotionReading =
         motion(pitch = (sin(degrees * PI / 360.0) * 32767.0).roundToInt(), tMs = tMs)
@@ -235,11 +256,11 @@ class HeadGestureAndPostureTest {
 
         // 1) Single head turn (glance right & hold, then return once) must NEVER trigger
         val singleTurn = listOf(
-            motion(yaw = 0, horizAccel = 0, tMs = 100L),
-            motion(yaw = 2500, horizAccel = 600, tMs = 200L),
-            motion(yaw = 5000, horizAccel = 0, tMs = 350L),
-            motion(yaw = 2500, horizAccel = -600, tMs = 500L),
-            motion(yaw = 0, horizAccel = 0, tMs = 650L)
+            turnAngle(0.0, tMs = 100L),
+            turnAngle(20.0, tMs = 200L),
+            turnAngle(40.0, tMs = 350L),
+            turnAngle(20.0, tMs = 500L),
+            turnAngle(0.0, tMs = 650L)
         )
         for (sample in singleTurn) {
             assertNull("Single head turn must not trigger", detector.feed(sample))
@@ -247,12 +268,12 @@ class HeadGestureAndPostureTest {
 
         detector.reset()
 
-        // 2) Equal orthogonal energy (ambiguous diagonal jitter) must NOT trigger
+        // 2) Equal nod and turn (ambiguous diagonal jitter) must NOT trigger
         val ambiguous = listOf(
-            motion(pitch = 0, yaw = 0, vertAccel = 0, horizAccel = 0, tMs = 1000L),
-            motion(pitch = 2200, yaw = 2200, vertAccel = 700, horizAccel = 700, tMs = 1150L),
-            motion(pitch = -2200, yaw = -2200, vertAccel = -700, horizAccel = -700, tMs = 1300L),
-            motion(pitch = 2200, yaw = 2200, vertAccel = 700, horizAccel = 700, tMs = 1450L)
+            rotated(1.0, 0.0, 1.0, 0.0, tMs = 1000L),
+            rotated(1.0, 0.0, 1.0, 14.0, tMs = 1150L),
+            rotated(1.0, 0.0, 1.0, -14.0, tMs = 1300L),
+            rotated(1.0, 0.0, 1.0, 14.0, tMs = 1450L)
         )
         for (sample in ambiguous) {
             assertNull("Equal orthogonal axes must not trigger", detector.feed(sample))
@@ -260,36 +281,62 @@ class HeadGestureAndPostureTest {
 
         detector.reset()
 
-        // 3) Deliberate repeated vertical nod emits NOD_YES once and obeys 1500ms cooldown
+        // 3) Deliberate repeated nod emits NOD_YES once and obeys 1500ms cooldown
         val nodSequence = listOf(
-            motion(pitch = 200, vertAccel = 0, tMs = 2_000L),
-            motion(pitch = 2400, vertAccel = 650, tMs = 2_200L),
-            motion(pitch = -1800, vertAccel = -650, tMs = 2_400L),
-            motion(pitch = 2400, vertAccel = 650, tMs = 2_600L)
+            nodAngle(2.0, tMs = 2_000L),
+            nodAngle(12.0, tMs = 2_200L),
+            nodAngle(-10.0, tMs = 2_400L),
+            nodAngle(12.0, tMs = 2_600L)
         )
         val nodResults = nodSequence.mapNotNull { detector.feed(it) }
         assertEquals(listOf(HeadGesture.NOD_YES), nodResults)
 
         // Trailing oscillations inside 1500ms cooldown must NOT double-trigger
         val trailingDuringCooldown = listOf(
-            motion(pitch = -2000, vertAccel = -700, tMs = 2_900L),
-            motion(pitch = 2400, vertAccel = 700, tMs = 3_200L),
-            motion(pitch = -2000, vertAccel = -700, tMs = 3_500L),
-            motion(pitch = 2400, vertAccel = 700, tMs = 3_900L)
+            nodAngle(-10.0, tMs = 2_900L),
+            nodAngle(12.0, tMs = 3_200L),
+            nodAngle(-10.0, tMs = 3_500L),
+            nodAngle(12.0, tMs = 3_900L)
         )
         for (sample in trailingDuringCooldown) {
             assertNull("Cooldown must suppress repeat firing", detector.feed(sample))
         }
 
-        // 4) After cooldown (> 2600 + 1500 = 4100ms), deliberate horizontal shake emits SHAKE_NO
+        // 4) After cooldown (> 2600 + 1500 = 4100ms), deliberate head shake emits SHAKE_NO
         val shakeSequence = listOf(
-            motion(yaw = 0, horizAccel = 0, tMs = 4_200L),
-            motion(yaw = 2600, horizAccel = 750, tMs = 4_400L),
-            motion(yaw = -2600, horizAccel = -750, tMs = 4_600L),
-            motion(yaw = 2600, horizAccel = 750, tMs = 4_800L)
+            turnAngle(0.0, tMs = 4_200L),
+            turnAngle(15.0, tMs = 4_400L),
+            turnAngle(-15.0, tMs = 4_600L),
+            turnAngle(15.0, tMs = 4_800L)
         )
         val shakeResults = shakeSequence.mapNotNull { detector.feed(it) }
         assertEquals(listOf(HeadGesture.SHAKE_NO), shakeResults)
+
+        // A shake while the head is tilted is still a shake: the turn is measured about "up".
+        detector.reset()
+        // Orientation = turn about the vertical (z) applied after a 30 degree tilt about x:
+        // q = (cos t/2, 0, 0, sin t/2) * (cos 15, sin 15, 0, 0).
+        val tiltedTurn = { tMs: Long, turnDegrees: Double ->
+            val a0 = kotlin.math.cos(turnDegrees * PI / 360.0)
+            val a3 = sin(turnDegrees * PI / 360.0)
+            val b0 = kotlin.math.cos(15.0 * PI / 180.0)
+            val b1 = sin(15.0 * PI / 180.0)
+            RtBuddyEvent.MotionReading(
+                orientation1 = (a0 * b1 * 32767.0).roundToInt().toShort(),
+                orientation2 = (a3 * b1 * 32767.0).roundToInt().toShort(),
+                orientation3 = (a3 * b0 * 32767.0).roundToInt().toShort(),
+                horizAccel = 0,
+                vertAccel = 0,
+                receivedAtElapsedMs = tMs
+            )
+        }
+        val tiltedShake = listOf(
+            tiltedTurn(6_500L, 0.0),
+            tiltedTurn(6_700L, 15.0),
+            tiltedTurn(6_900L, -15.0),
+            tiltedTurn(7_100L, 15.0)
+        )
+        assertEquals(listOf(HeadGesture.SHAKE_NO), tiltedShake.mapNotNull { detector.feed(it) })
 
         // 5) CallGestureCoordinator routes NOD_YES -> accept and SHAKE_NO -> decline only when ringing & permitted
         val bridge = FakeCallActionBridge(permissionsGranted = true, ringing = true)
@@ -313,6 +360,40 @@ class HeadGestureAndPostureTest {
         assertFalse(callCoordinator.onHeadGesture(HeadGesture.SHAKE_NO, enabled = true))
         assertEquals(1, bridge.acceptCalls)
         assertEquals(1, bridge.endCalls)
+    }
+
+    @Test
+    fun testDetectorFindsEveryNodAndShakeInARealAirPodsPro3RecordingAndNothingElse() {
+        // 43 s from AirPods Pro 3 at 50 Hz: still, nod twice, shake twice, slow turn left and back,
+        // look down and back up, then a faster nod and a faster shake.
+        val stream = requireNotNull(javaClass.classLoader?.getResourceAsStream("imu/airpods-pro3-nod-shake.csv"))
+        val readings = stream.bufferedReader().readLines()
+            .filter { it.isNotBlank() && !it.startsWith("#") }
+            .map { line ->
+                val f = line.split(',').map { it.trim().toInt() }
+                RtBuddyEvent.MotionReading(
+                    orientation1 = f[1].toShort(),
+                    orientation2 = f[2].toShort(),
+                    orientation3 = f[3].toShort(),
+                    horizAccel = f[4].toShort(),
+                    vertAccel = f[5].toShort(),
+                    receivedAtElapsedMs = f[0].toLong()
+                )
+            }
+        assertTrue(readings.size > 2_000)
+
+        val detector = HeadGestureDetector()
+        val detected = readings.mapNotNull { reading -> detector.feed(reading)?.let { it to reading.receivedAtElapsedMs } }
+
+        assertEquals(
+            listOf(HeadGesture.NOD_YES, HeadGesture.SHAKE_NO, HeadGesture.NOD_YES, HeadGesture.SHAKE_NO),
+            detected.map { it.first }
+        )
+        val times = detected.map { it.second }
+        assertTrue("first nod at ${times[0]}", times[0] in 10_000L..13_000L)
+        assertTrue("first shake at ${times[1]}", times[1] in 13_500L..16_500L)
+        assertTrue("fast nod at ${times[2]}", times[2] in 34_500L..37_000L)
+        assertTrue("fast shake at ${times[3]}", times[3] in 36_500L..39_500L)
     }
 
     @Test
