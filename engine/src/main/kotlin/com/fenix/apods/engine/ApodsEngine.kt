@@ -1,0 +1,827 @@
+package com.fenix.apods.engine
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Application
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.companion.AssociationInfo
+import android.companion.AssociationRequest
+import android.companion.BluetoothDeviceFilter
+import android.companion.CompanionDeviceManager
+import android.companion.ObservingDevicePresenceRequest
+import android.content.Context
+import android.content.Intent
+import android.content.IntentSender
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import androidx.core.content.ContextCompat
+import com.fenix.apods.engine.audio.AndroidMediaPlaybackBridge
+import com.fenix.apods.engine.audio.AndroidProfileConnectionDriver
+import com.fenix.apods.engine.audio.EarDetectionAudioController
+import com.fenix.apods.engine.audio.ProfileConnectionDriver
+import com.fenix.apods.engine.audio.ProfileResult
+import com.fenix.apods.engine.ble.ApodsBleScanner
+import com.fenix.apods.engine.ble.BleScanPriority
+import com.fenix.apods.engine.service.ApodsNotificationBridge
+import com.fenix.apods.engine.store.ApodsSnapshot
+import com.fenix.apods.engine.store.ApodsStateReconciler
+import com.fenix.apods.engine.store.EarDetectionPolicy
+import com.fenix.apods.engine.store.MagicKeyStore
+import com.fenix.apods.engine.store.MonotonicClock
+import com.fenix.apods.engine.store.ReconcilerEffect
+import com.fenix.apods.engine.transport.CommandResult
+import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.engine.transport.ConnectionStateMachine
+import com.fenix.apods.engine.transport.L2capAacpTransport
+import com.fenix.apods.engine.transport.PacketLogEntry
+import com.fenix.apods.hiddenapi.HiddenApiBridge
+import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.aacp.AacpOpcodes
+import com.fenix.apods.protocol.aacp.AacpPacketCodec
+import com.fenix.apods.protocol.model.ControlId
+import com.fenix.apods.protocol.model.CustomEq
+import com.fenix.apods.protocol.model.HeadphoneAccommodation
+import com.fenix.apods.protocol.model.ListeningMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+interface MediaSessionInspector {
+    fun activePlayingPackages(): Set<String>
+}
+
+/**
+ * Core AirPods orchestration facade managing BLE Continuity scanning, `CompanionDeviceManager`
+ * presence, Classic L2CAP AACP sessions, ACK-verified control dispatch, ear-detection audio control,
+ * encrypted key storage, and dual-OPPO handoff hooks.
+ */
+class ApodsEngine private constructor(
+    private val application: Application
+) {
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val connectMutex = Mutex()
+
+    private val monotonicClock = MonotonicClock {
+        try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+    }
+
+    private val bluetoothManager: BluetoothManager? =
+        application.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+    private val bluetoothAdapter: BluetoothAdapter?
+        get() = bluetoothManager?.adapter
+
+    val keyStore: MagicKeyStore = MagicKeyStore(application)
+
+    @Volatile
+    var shizukuFallbackEnabled: Boolean = true
+
+    val profileDriver: ProfileConnectionDriver = AndroidProfileConnectionDriver(
+        context = application,
+        adapter = bluetoothAdapter,
+        shizukuEnabled = { shizukuFallbackEnabled }
+    )
+
+    private val reconciler = ApodsStateReconciler(clock = monotonicClock)
+    private val stateMachine = ConnectionStateMachine(
+        scope = engineScope,
+        clockElapsedMs = { monotonicClock.elapsedRealtimeMs() }
+    )
+    private val earController = EarDetectionAudioController(
+        bridge = AndroidMediaPlaybackBridge(application),
+        clock = monotonicClock
+    )
+    private val bleScanner = ApodsBleScanner(
+        context = application,
+        scope = engineScope,
+        keyStore = keyStore,
+        clock = monotonicClock,
+        onAdParsed = { parsed ->
+            reconciler.onBleAdvertisement(
+                mac = parsed.resolvedMac,
+                ad = parsed.ad,
+                smoothedRssiDbm = parsed.smoothedRssiDbm
+            )
+        },
+        onStalenessTick = {
+            reconciler.onBleTick()
+        }
+    )
+
+    val snapshot: StateFlow<ApodsSnapshot> = reconciler.snapshot
+    val events: SharedFlow<AacpEvent> = stateMachine.events
+    val effects: SharedFlow<ReconcilerEffect> = reconciler.effects
+    val diagnostics: StateFlow<List<PacketLogEntry>> = stateMachine.diagnostics
+
+    @Volatile
+    var mediaSessionInspector: MediaSessionInspector? = null
+
+    @Volatile
+    var notificationBridge: ApodsNotificationBridge? = null
+
+    @Volatile
+    var earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+
+    @Volatile
+    var autoConnectEnabled: Boolean = true
+
+    private var handoffSuppressionJob: Job? = null
+    private var pendingCdmCallback: ((Boolean) -> Unit)? = null
+    private var pendingCdmLifecycleCleanup: (() -> Unit)? = null
+    private val listeningModeRequestSeq = AtomicLong(0L)
+
+    init {
+        HiddenApiBridge.ensureExemptions()
+        observeStateMachine()
+        observeReconcilerEffects()
+        engineScope.launch {
+            bleScanner.refreshKeys()
+            syncInitialBondedTarget()
+        }
+    }
+
+    fun startMonitoring() {
+        val target = findTargetAirPodsDevice()
+        if (target != null) {
+            setTargetFromDevice(target)
+        }
+        bleScanner.setTargetMacHint(reconciler.snapshot.value.targetMac)
+        bleScanner.startScan()
+        ensureCdmPresenceObservation()
+        syncConnectedA2dpIfNeeded()
+    }
+
+    fun stopMonitoring() {
+        bleScanner.stopScan()
+    }
+
+    fun setScanPriority(priority: BleScanPriority) {
+        bleScanner.setPriority(priority)
+    }
+
+    suspend fun connect(): ProfileResult = connectInternal(preferredMac = reconciler.snapshot.value.targetMac)
+
+    suspend fun disconnect(): ProfileResult = connectMutex.withLock {
+        stateMachine.disconnect()
+        earController.reset()
+        val device = findTargetAirPodsDevice(reconciler.snapshot.value.targetMac)
+            ?: return@withLock ProfileResult.Disconnected(profileDriver.currentTier())
+        val result = profileDriver.disconnectAudio(device)
+        reconciler.setProfileDriverTier(profileDriver.currentTier())
+        result
+    }
+
+    suspend fun setListeningMode(mode: ListeningMode): CommandResult {
+        val requestSeq = listeningModeRequestSeq.incrementAndGet()
+        reconciler.setPendingListeningMode(mode)
+        val result = stateMachine.setListeningMode(mode)
+        if (listeningModeRequestSeq.get() == requestSeq) {
+            reconciler.setPendingListeningMode(null)
+            if (result is CommandResult.Confirmed) {
+                reconciler.setErrorBanner(null)
+            } else {
+                reconciler.setErrorBanner(formatCommandError("Listening mode", result))
+            }
+        }
+        return result
+    }
+
+    suspend fun setAdaptiveStrength(strength: Int): CommandResult =
+        setVerifiedIntControl(
+            label = "Adaptive strength",
+            id = ControlId.AUTO_ANC_STRENGTH,
+            value = strength.coerceIn(0, 100)
+        )
+
+    suspend fun setConversationAwareness(enabled: Boolean): CommandResult =
+        setVerifiedBoolControl("Conversational Awareness", ControlId.CONVERSATION_DETECT_CONFIG, enabled)
+
+    suspend fun setPersonalizedVolume(enabled: Boolean): CommandResult =
+        setVerifiedBoolControl("Personalized Volume", ControlId.ADAPTIVE_VOLUME_CONFIG, enabled)
+
+    suspend fun setOneBudAnc(enabled: Boolean): CommandResult =
+        setVerifiedBoolControl("One-Bud ANC", ControlId.ONE_BUD_ANC_MODE, enabled)
+
+    suspend fun setAllowOffMode(enabled: Boolean): CommandResult =
+        setVerifiedBoolControl("Allow Off mode", ControlId.ALLOW_OFF_OPTION, enabled)
+
+    suspend fun setSleepDetection(enabled: Boolean): CommandResult =
+        setVerifiedBoolControl("Sleep Detection", ControlId.SLEEP_DETECTION_CONFIG, enabled)
+
+    suspend fun setPpe(enabled: Boolean, capLevel: Int = snapshot.value.ppeCapLevel): CommandResult {
+        val toggleResult = setVerifiedBoolControl("Hearing Protection", ControlId.PPE_TOGGLE_CONFIG, enabled)
+        if (toggleResult !is CommandResult.Confirmed) return toggleResult
+        return if (capLevel > 0) {
+            setVerifiedIntControl("Hearing Protection limit", ControlId.PPE_CAP_LEVEL_CONFIG, capLevel.coerceIn(0, 100))
+        } else {
+            toggleResult
+        }
+    }
+
+    suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult =
+        setVerifiedBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, enabled)
+
+    suspend fun setCustomEq(eq: CustomEq): Boolean =
+        stateMachine.sendFireAndForget(AacpPacketCodec.encodeCustomEq(eq))
+
+    suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean =
+        stateMachine.sendFireAndForget(AacpPacketCodec.encodeHeadphoneAccommodation(accommodation))
+
+    suspend fun renameAirPods(name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return false
+        return stateMachine.sendFireAndForget(AacpPacketCodec.encodeRename(trimmed))
+    }
+
+    suspend fun setControl(id: ControlId, value: ByteArray): CommandResult {
+        val result = stateMachine.sendVerifiedControl(id, value)
+        if (result is CommandResult.Confirmed) {
+            reconciler.setErrorBanner(null)
+        } else {
+            reconciler.setErrorBanner(formatCommandError(id.name, result))
+        }
+        return result
+    }
+
+    suspend fun sendFireAndForget(raw: ByteArray): Boolean =
+        stateMachine.sendFireAndForget(raw)
+
+    suspend fun disconnectForHandoff(): ProfileResult = connectMutex.withLock {
+        reconciler.setHandoffSuppressed(true)
+        handoffSuppressionJob?.cancel()
+        handoffSuppressionJob = engineScope.launch {
+            delay(HANDOFF_SUPPRESSION_COOLDOWN_MS)
+            reconciler.setHandoffSuppressed(false)
+        }
+        stateMachine.disconnect()
+        earController.reset()
+        val device = findTargetAirPodsDevice(reconciler.snapshot.value.targetMac)
+            ?: return@withLock ProfileResult.Failed("Target AirPods device not paired")
+        val result = profileDriver.disconnectAudio(device)
+        reconciler.setProfileDriverTier(profileDriver.currentTier())
+        result
+    }
+
+    suspend fun connectForHandoff(): ProfileResult {
+        handoffSuppressionJob?.cancel()
+        handoffSuppressionJob = null
+        reconciler.setHandoffSuppressed(false)
+        return connectInternal(preferredMac = reconciler.snapshot.value.targetMac)
+    }
+
+    fun requestCdmAssociation(
+        activity: Activity,
+        macAddress: String,
+        onResult: (Boolean) -> Unit
+    ) {
+        val cdm = application.getSystemService(CompanionDeviceManager::class.java)
+        if (cdm == null) {
+            onResult(false)
+            return
+        }
+        val normalized = macAddress.trim().uppercase(Locale.US)
+        if (normalized.isNotEmpty()) {
+            val existing = findMatchingAssociation(cdm, normalized)
+            if (existing != null) {
+                observeAssociationPresence(cdm, existing)
+                onResult(true)
+                return
+            }
+        }
+
+        val filterBuilder = BluetoothDeviceFilter.Builder()
+        if (normalized.isNotEmpty()) {
+            filterBuilder.setAddress(normalized)
+        }
+        val request = AssociationRequest.Builder()
+            .addDeviceFilter(filterBuilder.build())
+            .setSingleDevice(true)
+            .build()
+
+        val completed = AtomicBoolean(false)
+        fun completeOnce(success: Boolean) {
+            if (completed.compareAndSet(false, true)) {
+                pendingCdmCallback = null
+                pendingCdmLifecycleCleanup?.invoke()
+                pendingCdmLifecycleCleanup = null
+                onResult(success)
+            }
+        }
+
+        pendingCdmCallback = ::completeOnce
+
+        val callback = object : CompanionDeviceManager.Callback() {
+            override fun onAssociationCreated(associationInfo: AssociationInfo) {
+                observeAssociationPresence(cdm, associationInfo)
+                completeOnce(true)
+            }
+
+            override fun onAssociationPending(intentSender: IntentSender) {
+                registerResumeFallback(activity, cdm, normalized, ::completeOnce)
+                try {
+                    @Suppress("DEPRECATION")
+                    activity.startIntentSenderForResult(
+                        intentSender,
+                        CDM_ASSOCIATION_REQUEST_CODE,
+                        null,
+                        0,
+                        0,
+                        0
+                    )
+                } catch (_: Throwable) {
+                    completeOnce(false)
+                }
+            }
+
+            override fun onFailure(error: CharSequence?) {
+                completeOnce(false)
+            }
+        }
+
+        try {
+            cdm.associate(request, ContextCompat.getMainExecutor(application), callback)
+        } catch (_: Throwable) {
+            completeOnce(false)
+        }
+    }
+
+    fun handleCdmAssociationResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode != CDM_ASSOCIATION_REQUEST_CODE) return
+        val callback = pendingCdmCallback ?: return
+        if (resultCode != Activity.RESULT_OK) {
+            callback(false)
+            return
+        }
+        val cdm = application.getSystemService(CompanionDeviceManager::class.java)
+        val association = data?.getParcelableExtra(
+            CompanionDeviceManager.EXTRA_ASSOCIATION,
+            AssociationInfo::class.java
+        )
+        if (cdm != null && association != null) {
+            observeAssociationPresence(cdm, association)
+            callback(true)
+            return
+        }
+        val fallbackMac = reconciler.snapshot.value.targetMac.orEmpty()
+        val matched = if (cdm != null) findMatchingAssociation(cdm, fallbackMac) else null
+        if (cdm != null && matched != null) {
+            observeAssociationPresence(cdm, matched)
+            callback(true)
+        } else {
+            callback(cdm?.myAssociations?.isNotEmpty() == true)
+        }
+    }
+
+    fun ensureCdmPresenceObservation() {
+        val cdm = application.getSystemService(CompanionDeviceManager::class.java) ?: return
+        val associations = runCatching { cdm.myAssociations }.getOrDefault(emptyList())
+        for (assoc in associations) {
+            observeAssociationPresence(cdm, assoc)
+        }
+    }
+
+    fun hasCdmAssociation(macAddress: String? = reconciler.snapshot.value.targetMac): Boolean {
+        val cdm = application.getSystemService(CompanionDeviceManager::class.java) ?: return false
+        val associations = runCatching { cdm.myAssociations }.getOrDefault(emptyList())
+        if (associations.isEmpty()) return false
+        val target = macAddress?.trim()?.uppercase(Locale.US)
+        if (target.isNullOrEmpty()) return true
+        return associations.any {
+            it.deviceMacAddress?.toString()?.uppercase(Locale.US) == target
+        }
+    }
+
+    internal fun onCompanionDeviceAppeared(macAddress: String?) {
+        val normalized = macAddress?.trim()?.uppercase(Locale.US)
+        if (!normalized.isNullOrEmpty() && reconciler.snapshot.value.targetMac == null) {
+            val device = findTargetAirPodsDevice(normalized)
+            if (device != null) {
+                setTargetFromDevice(device)
+            } else {
+                reconciler.setTargetDevice(normalized, reconciler.snapshot.value.targetName)
+            }
+        }
+        bleScanner.setTargetMacHint(reconciler.snapshot.value.targetMac ?: normalized)
+        if (stateMachine.connectionPhase.value == ConnectionPhase.DISCONNECTED) {
+            stateMachine.onBleNearby()
+        }
+    }
+
+    internal fun onCompanionDeviceDisappeared(macAddress: String?) {
+        val target = reconciler.snapshot.value.targetMac
+        if (macAddress != null && target != null && !macAddress.equals(target, ignoreCase = true)) {
+            return
+        }
+        reconciler.onBleTick()
+    }
+
+    internal fun onBluetoothAclConnected(device: BluetoothDevice?) {
+        if (device == null || !isTargetOrAirPodsDevice(device)) return
+        setTargetFromDevice(device)
+        if (reconciler.snapshot.value.isHandoffSuppressed) return
+        startAacpSessionIfIdle(device)
+    }
+
+    internal fun onBluetoothAclDisconnected(device: BluetoothDevice?) {
+        if (device == null || !isTargetOrAirPodsDevice(device)) return
+        val phase = stateMachine.connectionPhase.value
+        if (phase != ConnectionPhase.DISCONNECTED && phase != ConnectionPhase.BLE_NEARBY) {
+            stateMachine.disconnect()
+            earController.reset()
+        }
+    }
+
+    internal fun onProfileConnectionStateChanged(profile: Int, state: Int, device: BluetoothDevice?) {
+        if (device == null || !isTargetOrAirPodsDevice(device)) return
+        if (state == BluetoothProfile.STATE_CONNECTED && profile == BluetoothProfile.A2DP) {
+            setTargetFromDevice(device)
+            if (!reconciler.snapshot.value.isHandoffSuppressed) {
+                startAacpSessionIfIdle(device)
+            }
+        }
+    }
+
+    internal fun onBluetoothAdapterStateChanged(state: Int) {
+        when (state) {
+            BluetoothAdapter.STATE_TURNING_OFF,
+            BluetoothAdapter.STATE_OFF -> {
+                bleScanner.stopScan()
+                stateMachine.disconnect()
+                earController.reset()
+            }
+
+            BluetoothAdapter.STATE_ON -> {
+                bleScanner.startScan()
+                syncConnectedA2dpIfNeeded()
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun findTargetAirPodsDevice(preferredMac: String? = null): BluetoothDevice? {
+        if (!hasBluetoothConnectPermission()) return null
+        val adapter = bluetoothAdapter ?: return null
+        val bonded = try {
+            adapter.bondedDevices
+        } catch (_: SecurityException) {
+            return null
+        } ?: return null
+
+        val normalizedPreferred = preferredMac?.trim()?.uppercase(Locale.US)
+        if (!normalizedPreferred.isNullOrEmpty()) {
+            bonded.firstOrNull { it.address.equals(normalizedPreferred, ignoreCase = true) }?.let {
+                return it
+            }
+        }
+
+        val currentTarget = reconciler.snapshot.value.targetMac
+        if (!currentTarget.isNullOrEmpty()) {
+            bonded.firstOrNull { it.address.equals(currentTarget, ignoreCase = true) }?.let {
+                return it
+            }
+        }
+
+        return bonded.firstOrNull { hasAacpUuid(it) }
+    }
+
+    private fun observeStateMachine() {
+        engineScope.launch {
+            stateMachine.connectionPhase.collect { phase ->
+                reconciler.onConnectionPhaseChanged(phase)
+            }
+        }
+        engineScope.launch {
+            stateMachine.events.collect { event ->
+                reconciler.onAacpEvent(event)
+                if (event is AacpEvent.MagicKeys) {
+                    val mac = reconciler.snapshot.value.targetMac
+                    if (!mac.isNullOrEmpty() && (event.irk != null || event.encKey != null)) {
+                        keyStore.saveMagicKeys(mac, event.irk, event.encKey)
+                        bleScanner.refreshKeys()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun observeReconcilerEffects() {
+        engineScope.launch {
+            reconciler.effects.collect { effect ->
+                when (effect) {
+                    is ReconcilerEffect.EarPlacementChanged -> {
+                        earController.onEarPlacementChanged(
+                            left = effect.left,
+                            right = effect.right,
+                            policy = earDetectionPolicy
+                        )
+                    }
+
+                    is ReconcilerEffect.ConversationLevelChanged -> {
+                        if (reconciler.snapshot.value.conversationAwarenessEnabled) {
+                            earController.onConversationLevelChanged(effect.level)
+                        }
+                    }
+
+                    ReconcilerEffect.SleepDetected -> {
+                        if (reconciler.snapshot.value.sleepDetectionEnabled) {
+                            earController.onSleepDetected()
+                        }
+                    }
+
+                    is ReconcilerEffect.TriggerAutoConnect -> {
+                        if (autoConnectEnabled && !reconciler.snapshot.value.isHandoffSuppressed) {
+                            launch {
+                                connectInternal(preferredMac = effect.mac)
+                            }
+                        }
+                    }
+
+                    is ReconcilerEffect.ShowCasePopup -> Unit
+                }
+            }
+        }
+    }
+
+    private suspend fun connectInternal(preferredMac: String?): ProfileResult = connectMutex.withLock {
+        if (reconciler.snapshot.value.isHandoffSuppressed) {
+            return@withLock ProfileResult.Failed("Auto-connect suppressed during handoff")
+        }
+        val adapter = bluetoothAdapter ?: return@withLock ProfileResult.Failed("Bluetooth adapter unavailable")
+        val device = findTargetAirPodsDevice(preferredMac)
+            ?: return@withLock ProfileResult.Failed("No paired AirPods Pro 3 device found")
+
+        setTargetFromDevice(device)
+        val currentPhase = stateMachine.connectionPhase.value
+        if (currentPhase == ConnectionPhase.READY ||
+            currentPhase == ConnectionPhase.HANDSHAKING ||
+            currentPhase == ConnectionPhase.CONNECTING_AACP
+        ) {
+            return@withLock ProfileResult.Connected(profileDriver.currentTier())
+        }
+
+        stateMachine.onConnectingAudio()
+        val result = profileDriver.connectAudio(device)
+        reconciler.setProfileDriverTier(profileDriver.currentTier())
+
+        when (result) {
+            is ProfileResult.Connected -> {
+                reconciler.setErrorBanner(null)
+                stateMachine.startSession { L2capAacpTransport(adapter, device) }
+            }
+
+            ProfileResult.NeedsUserPrompt -> {
+                reconciler.setErrorBanner("Enable Companion Device pairing or Shizuku to auto-connect audio")
+                reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+            }
+
+            is ProfileResult.Failed -> {
+                reconciler.setErrorBanner(result.reason)
+                reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+            }
+
+            is ProfileResult.Disconnected -> Unit
+        }
+        result
+    }
+
+    private fun startAacpSessionIfIdle(device: BluetoothDevice) {
+        val adapter = bluetoothAdapter ?: return
+        val phase = stateMachine.connectionPhase.value
+        if (phase == ConnectionPhase.DISCONNECTED ||
+            phase == ConnectionPhase.BLE_NEARBY ||
+            phase == ConnectionPhase.CONNECTING_AUDIO
+        ) {
+            stateMachine.startSession { L2capAacpTransport(adapter, device) }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun syncConnectedA2dpIfNeeded() {
+        if (!hasBluetoothConnectPermission()) return
+        val adapter = bluetoothAdapter ?: return
+        val target = findTargetAirPodsDevice() ?: return
+        val isA2dpConnected = try {
+            adapter.getProfileConnectionState(BluetoothProfile.A2DP) == BluetoothAdapter.STATE_CONNECTED
+        } catch (_: SecurityException) {
+            false
+        }
+        if (isA2dpConnected && isDeviceConnected(target) && !reconciler.snapshot.value.isHandoffSuppressed) {
+            startAacpSessionIfIdle(target)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun syncInitialBondedTarget() {
+        val keys = runCatching { keyStore.getAllKeys() }.getOrDefault(emptyMap())
+        val firstMac = keys.keys.firstOrNull()
+        val device = findTargetAirPodsDevice(firstMac)
+        if (device != null) {
+            setTargetFromDevice(device)
+        } else if (firstMac != null) {
+            reconciler.setTargetDevice(firstMac, reconciler.snapshot.value.targetName)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun setTargetFromDevice(device: BluetoothDevice) {
+        if (!hasBluetoothConnectPermission()) return
+        val mac = device.address ?: return
+        val name = try {
+            device.name ?: reconciler.snapshot.value.targetName
+        } catch (_: SecurityException) {
+            reconciler.snapshot.value.targetName
+        }
+        reconciler.setTargetDevice(mac, name)
+        bleScanner.setTargetMacHint(mac)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun isTargetOrAirPodsDevice(device: BluetoothDevice): Boolean {
+        if (!hasBluetoothConnectPermission()) return false
+        val currentTarget = reconciler.snapshot.value.targetMac
+        if (currentTarget != null && device.address.equals(currentTarget, ignoreCase = true)) {
+            return true
+        }
+        return hasAacpUuid(device)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun hasAacpUuid(device: BluetoothDevice): Boolean {
+        if (!hasBluetoothConnectPermission()) return false
+        val uuids = try {
+            device.uuids
+        } catch (_: SecurityException) {
+            null
+        } ?: return false
+        return uuids.any { parcelUuid ->
+            parcelUuid.uuid.toString().equals(AacpOpcodes.UUID_AACP, ignoreCase = true)
+        }
+    }
+
+    private fun isDeviceConnected(device: BluetoothDevice): Boolean = try {
+        val method = BluetoothDevice::class.java.getMethod("isConnected")
+        method.isAccessible = true
+        (method.invoke(device) as? Boolean) == true
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun hasBluetoothConnectPermission(): Boolean =
+        ContextCompat.checkSelfPermission(application, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private suspend fun setVerifiedBoolControl(
+        label: String,
+        id: ControlId,
+        enabled: Boolean
+    ): CommandResult {
+        val wireValue = byteArrayOf(if (enabled) 0x01 else 0x02)
+        val result = stateMachine.sendVerifiedControl(id, wireValue)
+        if (result is CommandResult.Confirmed) {
+            reconciler.setErrorBanner(null)
+        } else {
+            reconciler.setErrorBanner(formatCommandError(label, result))
+        }
+        return result
+    }
+
+    private suspend fun setVerifiedIntControl(
+        label: String,
+        id: ControlId,
+        value: Int
+    ): CommandResult {
+        val wireValue = byteArrayOf(
+            (value and 0xFF).toByte(),
+            ((value ushr 8) and 0xFF).toByte(),
+            ((value ushr 16) and 0xFF).toByte(),
+            ((value ushr 24) and 0xFF).toByte()
+        )
+        val result = stateMachine.sendVerifiedControl(id, wireValue)
+        if (result is CommandResult.Confirmed) {
+            reconciler.setErrorBanner(null)
+        } else {
+            reconciler.setErrorBanner(formatCommandError(label, result))
+        }
+        return result
+    }
+
+    private fun formatCommandError(label: String, result: CommandResult): String = when (result) {
+        CommandResult.TimedOut -> "$label timed out waiting for AirPods confirmation"
+        is CommandResult.TransportError -> "$label failed: ${result.reason}"
+        is CommandResult.Confirmed -> ""
+    }
+
+    private fun findMatchingAssociation(
+        cdm: CompanionDeviceManager,
+        normalizedMac: String
+    ): AssociationInfo? {
+        val associations = runCatching { cdm.myAssociations }.getOrDefault(emptyList())
+        return if (normalizedMac.isEmpty()) {
+            associations.firstOrNull()
+        } else {
+            associations.firstOrNull {
+                it.deviceMacAddress?.toString()?.uppercase(Locale.US) == normalizedMac
+            }
+        }
+    }
+
+    private fun observeAssociationPresence(
+        cdm: CompanionDeviceManager,
+        association: AssociationInfo
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                val req = ObservingDevicePresenceRequest.Builder()
+                    .setAssociationId(association.id)
+                    .build()
+                cdm.startObservingDevicePresence(req)
+            } else {
+                val mac = association.deviceMacAddress?.toString() ?: return
+                @Suppress("DEPRECATION")
+                cdm.startObservingDevicePresence(mac)
+            }
+        } catch (_: Throwable) {
+            // Presence already observed or permission/association unavailable.
+        }
+    }
+
+    private fun registerResumeFallback(
+        targetActivity: Activity,
+        cdm: CompanionDeviceManager,
+        normalizedMac: String,
+        completeOnce: (Boolean) -> Unit
+    ) {
+        pendingCdmLifecycleCleanup?.invoke()
+        val callbacks = object : Application.ActivityLifecycleCallbacks {
+            private var sawPause = false
+
+            override fun onActivityPaused(activity: Activity) {
+                if (activity === targetActivity) {
+                    sawPause = true
+                }
+            }
+
+            override fun onActivityResumed(activity: Activity) {
+                if (activity !== targetActivity || !sawPause) return
+                val matched = findMatchingAssociation(cdm, normalizedMac)
+                if (matched != null) {
+                    observeAssociationPresence(cdm, matched)
+                    completeOnce(true)
+                } else {
+                    completeOnce(false)
+                }
+            }
+
+            override fun onActivityDestroyed(activity: Activity) {
+                if (activity === targetActivity) {
+                    completeOnce(false)
+                }
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+        }
+        application.registerActivityLifecycleCallbacks(callbacks)
+        pendingCdmLifecycleCleanup = {
+            application.unregisterActivityLifecycleCallbacks(callbacks)
+        }
+    }
+
+    companion object {
+        const val CDM_ASSOCIATION_REQUEST_CODE: Int = 9401
+        private const val HANDOFF_SUPPRESSION_COOLDOWN_MS: Long = 15_000L
+
+        @Volatile
+        private var instance: ApodsEngine? = null
+
+        fun getInstance(application: Application): ApodsEngine {
+            return instance ?: synchronized(this) {
+                instance ?: ApodsEngine(application).also { instance = it }
+            }
+        }
+
+        fun getInstance(context: Context): ApodsEngine =
+            getInstance(context.applicationContext as Application)
+    }
+}

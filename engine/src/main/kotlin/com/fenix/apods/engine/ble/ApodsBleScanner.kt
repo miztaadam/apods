@@ -1,0 +1,380 @@
+package com.fenix.apods.engine.ble
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import com.fenix.apods.engine.store.MagicKeyStore
+import com.fenix.apods.engine.store.MonotonicClock
+import com.fenix.apods.protocol.ble.BleAdResult
+import com.fenix.apods.protocol.ble.BleContinuityParser
+import com.fenix.apods.protocol.ble.BleCrypto
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
+
+enum class BleScanPriority {
+    LOW_POWER,
+    BALANCED,
+    HIGH_ACCURACY
+}
+
+data class ParsedBleAd(
+    val resolvedMac: String,
+    val ad: BleAdResult,
+    val smoothedRssiDbm: Int
+)
+
+/**
+ * Pure, unit-testable BLE Continuity advertisement processor:
+ * resolves Resolvable Private Addresses via [BleCrypto.verifyRpa], decrypts `0x01`/`0x06` payloads
+ * using cached `ENC_KEY`s, and applies an exponential moving average (`alpha = 0.3f`) to RSSI.
+ */
+class BleContinuityProcessor(
+    private val clock: MonotonicClock
+) {
+    private data class RssiEmaState(
+        val ema: Float,
+        val lastSeenElapsedMs: Long
+    )
+
+    private val lock = Any()
+    private val keyCache = LinkedHashMap<String, Pair<ByteArray?, ByteArray?>>()
+    private val rssiStates = ConcurrentHashMap<String, RssiEmaState>()
+
+    @Volatile
+    var targetMacHint: String? = null
+
+    fun updateKeys(keysByMac: Map<String, Pair<ByteArray?, ByteArray?>>) {
+        synchronized(lock) {
+            keyCache.clear()
+            for ((mac, pair) in keysByMac) {
+                keyCache[mac.trim().uppercase(Locale.US)] = pair
+            }
+        }
+    }
+
+    fun processAdvertisement(
+        deviceAddress: String,
+        manufacturerData: ByteArray,
+        rawRssi: Int
+    ): ParsedBleAd? {
+        val nowMs = clock.elapsedRealtimeMs()
+        val normalizedAddr = deviceAddress.trim().uppercase(Locale.US)
+        val snapshotKeys = synchronized(lock) { keyCache.toMap() }
+
+        var matchedMac: String? = null
+        var matchedEncKey: ByteArray? = null
+
+        for ((pairedMac, pair) in snapshotKeys) {
+            val irk = pair.first
+            val addressMatches = normalizedAddr == pairedMac ||
+                (irk != null && BleCrypto.verifyRpa(normalizedAddr, irk))
+            if (addressMatches) {
+                matchedMac = pairedMac
+                matchedEncKey = pair.second
+                break
+            }
+        }
+
+        if (matchedMac == null) {
+            val hint = targetMacHint?.trim()?.uppercase(Locale.US)
+            if (snapshotKeys.isEmpty() && hint != null && normalizedAddr == hint) {
+                matchedMac = hint
+                matchedEncKey = null
+            } else {
+                return null
+            }
+        }
+
+        val parsedAd = (matchedEncKey?.let { enc ->
+            BleContinuityParser.parseCaseAd(manufacturerData, enc, nowMs)
+        }) ?: BleContinuityParser.parseBudsAd(manufacturerData, matchedEncKey, nowMs)
+            ?: return null
+
+        val smoothedRssi = smoothRssi(matchedMac, rawRssi, nowMs)
+        return ParsedBleAd(
+            resolvedMac = matchedMac,
+            ad = parsedAd,
+            smoothedRssiDbm = smoothedRssi
+        )
+    }
+
+    fun clearRssiState() {
+        rssiStates.clear()
+    }
+
+    private fun smoothRssi(mac: String, rawRssi: Int, nowMs: Long): Int {
+        val next = rssiStates.compute(mac) { _, prev ->
+            val ema = if (prev == null || (nowMs - prev.lastSeenElapsedMs) > RSSI_RESET_GAP_MS) {
+                rawRssi.toFloat()
+            } else {
+                (RSSI_EMA_ALPHA * rawRssi) + ((1f - RSSI_EMA_ALPHA) * prev.ema)
+            }
+            RssiEmaState(ema = ema, lastSeenElapsedMs = nowMs)
+        }!!
+        return next.ema.roundToInt()
+    }
+
+    companion object {
+        const val RSSI_EMA_ALPHA: Float = 0.3f
+        private const val RSSI_RESET_GAP_MS: Long = 15_000L
+    }
+}
+
+/**
+ * Adaptive Apple Continuity (`0x004C`) BLE scanner guarding all `BluetoothLeScanner` calls with
+ * runtime `BLUETOOTH_SCAN` checks and handling Android scan-throttle failures via exponential backoff.
+ */
+class ApodsBleScanner(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val keyStore: MagicKeyStore,
+    private val clock: MonotonicClock,
+    private val onAdParsed: (ParsedBleAd) -> Unit,
+    private val onStalenessTick: () -> Unit
+) {
+    private val processor = BleContinuityProcessor(clock)
+    private val lock = Any()
+
+    private var scanDesired: Boolean = false
+    private var scanActive: Boolean = false
+    private var priority: BleScanPriority = BleScanPriority.LOW_POWER
+    private var retryJob: Job? = null
+    private var tickJob: Job? = null
+    private var retryIndex: Int = 0
+    private val recentStartTimestamps = ArrayDeque<Long>()
+
+    private val scanCallback = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            handleScanResult(result)
+        }
+
+        override fun onBatchScanResults(results: MutableList<ScanResult>) {
+            for (result in results) {
+                handleScanResult(result)
+            }
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            synchronized(lock) {
+                scanActive = false
+            }
+            if (errorCode == SCAN_FAILED_ALREADY_STARTED) {
+                synchronized(lock) { scanActive = true }
+                return
+            }
+            scheduleRetryBackoff()
+        }
+    }
+
+    fun setTargetMacHint(mac: String?) {
+        processor.targetMacHint = mac
+    }
+
+    suspend fun refreshKeys() {
+        processor.updateKeys(keyStore.getAllKeys())
+    }
+
+    fun startScan(priority: BleScanPriority = this.priority) {
+        val shouldRestart: Boolean
+        synchronized(lock) {
+            val priorityChanged = this.priority != priority
+            this.priority = priority
+            scanDesired = true
+            shouldRestart = !scanActive || priorityChanged
+        }
+        ensureTickLoopRunning()
+        if (shouldRestart) {
+            scope.launch {
+                refreshKeys()
+                startScanInternal()
+            }
+        }
+    }
+
+    fun setPriority(priority: BleScanPriority) {
+        val shouldRestart: Boolean
+        synchronized(lock) {
+            if (this.priority == priority) return
+            this.priority = priority
+            shouldRestart = scanDesired
+        }
+        if (shouldRestart) {
+            startScanInternal()
+        }
+    }
+
+    fun stopScan() {
+        val wasActive: Boolean
+        synchronized(lock) {
+            scanDesired = false
+            wasActive = scanActive
+            scanActive = false
+            retryJob?.cancel()
+            retryJob = null
+            tickJob?.cancel()
+            tickJob = null
+            retryIndex = 0
+        }
+        if (wasActive) {
+            stopPlatformScanner()
+        }
+    }
+
+    fun hasScanPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun handleScanResult(result: ScanResult) {
+        val mfgData = result.scanRecord?.getManufacturerSpecificData(APPLE_MANUFACTURER_ID) ?: return
+        val address = result.device?.address ?: return
+        val parsed = processor.processAdvertisement(
+            deviceAddress = address,
+            manufacturerData = mfgData,
+            rawRssi = result.rssi
+        ) ?: return
+        synchronized(lock) {
+            retryIndex = 0
+        }
+        onAdParsed(parsed)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startScanInternal() {
+        if (!hasScanPermission()) return
+        val scanner = obtainLeScanner() ?: return
+
+        val currentPriority: BleScanPriority
+        synchronized(lock) {
+            if (!scanDesired) return
+            currentPriority = priority
+            val nowMs = clock.elapsedRealtimeMs()
+            while (recentStartTimestamps.isNotEmpty() &&
+                (nowMs - recentStartTimestamps.first()) > THROTTLE_WINDOW_MS
+            ) {
+                recentStartTimestamps.removeFirst()
+            }
+            if (recentStartTimestamps.size >= MAX_STARTS_PER_WINDOW) {
+                scheduleRetryBackoffLocked()
+                return
+            }
+            if (scanActive) {
+                stopPlatformScannerLocked(scanner)
+            }
+            recentStartTimestamps.addLast(nowMs)
+        }
+
+        val filters = buildContinuityFilters()
+        val settings = ScanSettings.Builder()
+            .setScanMode(mapScanMode(currentPriority))
+            .setReportDelay(0L)
+            .build()
+
+        try {
+            scanner.startScan(filters, settings, scanCallback)
+            synchronized(lock) {
+                scanActive = true
+            }
+        } catch (_: SecurityException) {
+            synchronized(lock) { scanActive = false }
+        } catch (_: IllegalStateException) {
+            synchronized(lock) { scanActive = false }
+            scheduleRetryBackoff()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopPlatformScanner() {
+        val scanner = obtainLeScanner() ?: return
+        stopPlatformScannerLocked(scanner)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopPlatformScannerLocked(scanner: BluetoothLeScanner) {
+        if (!hasScanPermission()) return
+        try {
+            scanner.stopScan(scanCallback)
+        } catch (_: SecurityException) {
+            // Permission revoked dynamically while stopping.
+        } catch (_: IllegalStateException) {
+            // Bluetooth adapter already turned off.
+        } finally {
+            scanActive = false
+        }
+    }
+
+    private fun obtainLeScanner(): BluetoothLeScanner? {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter: BluetoothAdapter = manager?.adapter ?: return null
+        if (!adapter.isEnabled) return null
+        return adapter.bluetoothLeScanner
+    }
+
+    private fun buildContinuityFilters(): List<ScanFilter> {
+        val mask = byteArrayOf(0xFF.toByte(), 0x00, 0xFF.toByte())
+        val budsFilter = ScanFilter.Builder()
+            .setManufacturerData(APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x01), mask)
+            .build()
+        val caseFilter = ScanFilter.Builder()
+            .setManufacturerData(APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x06), mask)
+            .build()
+        return listOf(budsFilter, caseFilter)
+    }
+
+    private fun mapScanMode(priority: BleScanPriority): Int = when (priority) {
+        BleScanPriority.LOW_POWER -> ScanSettings.SCAN_MODE_LOW_POWER
+        BleScanPriority.BALANCED -> ScanSettings.SCAN_MODE_BALANCED
+        BleScanPriority.HIGH_ACCURACY -> ScanSettings.SCAN_MODE_LOW_LATENCY
+    }
+
+    private fun scheduleRetryBackoff() {
+        synchronized(lock) {
+            scheduleRetryBackoffLocked()
+        }
+    }
+
+    private fun scheduleRetryBackoffLocked() {
+        if (!scanDesired) return
+        retryJob?.cancel()
+        val delayMs = RETRY_BACKOFF_MS[retryIndex.coerceAtMost(RETRY_BACKOFF_MS.lastIndex)]
+        if (retryIndex < RETRY_BACKOFF_MS.lastIndex) retryIndex++
+        retryJob = scope.launch {
+            delay(delayMs)
+            startScanInternal()
+        }
+    }
+
+    private fun ensureTickLoopRunning() {
+        synchronized(lock) {
+            if (tickJob?.isActive == true) return
+            tickJob = scope.launch {
+                while (isActive) {
+                    delay(STALENESS_TICK_INTERVAL_MS)
+                    onStalenessTick()
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val APPLE_MANUFACTURER_ID: Int = 0x004C
+        private const val THROTTLE_WINDOW_MS: Long = 30_000L
+        private const val MAX_STARTS_PER_WINDOW: Int = 4
+        private const val STALENESS_TICK_INTERVAL_MS: Long = 1_000L
+        private val RETRY_BACKOFF_MS: List<Long> = listOf(2_000L, 5_000L, 10_000L, 30_000L)
+    }
+}

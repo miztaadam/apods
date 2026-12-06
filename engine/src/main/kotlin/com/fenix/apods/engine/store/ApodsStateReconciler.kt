@@ -1,0 +1,413 @@
+package com.fenix.apods.engine.store
+
+import com.fenix.apods.engine.audio.ProfileDriverTier
+import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.protocol.aacp.AacpEvent
+import com.fenix.apods.protocol.ble.BleAdResult
+import com.fenix.apods.protocol.model.BatteryReading
+import com.fenix.apods.protocol.model.ChargeStatus
+import com.fenix.apods.protocol.model.ControlId
+import com.fenix.apods.protocol.model.CustomEq
+import com.fenix.apods.protocol.model.DataSource
+import com.fenix.apods.protocol.model.DeviceMetadata
+import com.fenix.apods.protocol.model.EarPlacement
+import com.fenix.apods.protocol.model.HeadphoneAccommodation
+import com.fenix.apods.protocol.model.ListeningMode
+import com.fenix.apods.protocol.model.PodComponent
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+fun interface MonotonicClock {
+    fun elapsedRealtimeMs(): Long
+}
+
+enum class EarDetectionPolicy {
+    PAUSE_ON_SINGLE_REMOVAL,
+    PAUSE_ON_BOTH_REMOVED,
+    DISABLED
+}
+
+data class ApodsSnapshot(
+    val targetMac: String? = null,
+    val targetName: String = "AirPods Pro 3",
+    val connectionPhase: ConnectionPhase = ConnectionPhase.DISCONNECTED,
+    val metadata: DeviceMetadata? = null,
+    val leftBattery: BatteryReading? = null,
+    val rightBattery: BatteryReading? = null,
+    val caseBattery: BatteryReading? = null,
+    val lidOpen: Boolean = false,
+    val leftPlacement: EarPlacement = EarPlacement.IN_CASE,
+    val rightPlacement: EarPlacement = EarPlacement.IN_CASE,
+    val listeningMode: ListeningMode = ListeningMode.OFF,
+    val pendingListeningMode: ListeningMode? = null,
+    val allowOffMode: Boolean = true,
+    val adaptiveStrength: Int = 50,
+    val conversationAwarenessEnabled: Boolean = false,
+    val conversationSpeakingLevel: Int = 9,
+    val personalizedVolume: Boolean = false,
+    val oneBudAnc: Boolean = false,
+    val sleepDetectionEnabled: Boolean = false,
+    val ppeEnabled: Boolean = false,
+    val ppeCapLevel: Int = 0,
+    val dynamicEndOfCharge: Boolean = false,
+    val customEq: CustomEq = CustomEq(enabled = false, low = 50, mid = 50, high = 50),
+    val headphoneAccommodation: HeadphoneAccommodation? = null,
+    val bleRssiDbm: Int? = null,
+    val bleLastSeenElapsedMs: Long? = null,
+    val lastErrorBanner: String? = null,
+    val profileDriverTier: ProfileDriverTier = ProfileDriverTier.DIRECT_A2DP,
+    val isHandoffSuppressed: Boolean = false
+)
+
+sealed interface ReconcilerEffect {
+    data class ShowCasePopup(val snapshot: ApodsSnapshot) : ReconcilerEffect
+    data class TriggerAutoConnect(val mac: String, val reason: String) : ReconcilerEffect
+    data class EarPlacementChanged(val left: EarPlacement, val right: EarPlacement) : ReconcilerEffect
+    data class ConversationLevelChanged(val level: Int) : ReconcilerEffect
+    data object SleepDetected : ReconcilerEffect
+}
+
+/**
+ * Reconciles authoritative AACP telemetry/controls and BLE Continuity advertisements into a single
+ * immutable [ApodsSnapshot] while preserving battery readings across `0xFF` closed-case sentinels,
+ * `DISCONNECTED` zero-overwrites, and wall-clock jumps via monotonic [MonotonicClock].
+ */
+class ApodsStateReconciler(
+    private val clock: MonotonicClock,
+    private val bleStaleTimeoutMs: Long = 5_000L,
+    private val lidPopupCooldownMs: Long = 8_000L
+) {
+    private val lock = Any()
+    private var lastLidPopupElapsedMs: Long? = null
+
+    private val _snapshot = MutableStateFlow(ApodsSnapshot())
+    val snapshot: StateFlow<ApodsSnapshot> = _snapshot.asStateFlow()
+
+    private val _effects = MutableSharedFlow<ReconcilerEffect>(extraBufferCapacity = EFFECTS_BUFFER_CAPACITY)
+    val effects: SharedFlow<ReconcilerEffect> = _effects.asSharedFlow()
+
+    fun onConnectionPhaseChanged(phase: ConnectionPhase) {
+        synchronized(lock) {
+            val current = _snapshot.value
+            val clearedPending = if (phase == ConnectionPhase.DISCONNECTED) null else current.pendingListeningMode
+            _snapshot.value = current.copy(
+                connectionPhase = phase,
+                pendingListeningMode = clearedPending
+            )
+        }
+    }
+
+    fun onAacpEvent(event: AacpEvent) {
+        val effectsToEmit = mutableListOf<ReconcilerEffect>()
+        synchronized(lock) {
+            val current = _snapshot.value
+            val next = when (event) {
+                is AacpEvent.BatteryInfo -> {
+                    val byComp = event.readings.associateBy { it.component }
+                    current.copy(
+                        leftBattery = mergeAacpBattery(current.leftBattery, byComp[PodComponent.LEFT]),
+                        rightBattery = mergeAacpBattery(current.rightBattery, byComp[PodComponent.RIGHT]),
+                        caseBattery = mergeAacpBattery(current.caseBattery, byComp[PodComponent.CASE])
+                    )
+                }
+
+                is AacpEvent.DeviceInfo -> {
+                    val resolvedName = if (event.metadata.name.isNotBlank()) {
+                        event.metadata.name
+                    } else {
+                        current.targetName
+                    }
+                    current.copy(
+                        metadata = event.metadata,
+                        targetName = resolvedName
+                    )
+                }
+
+                is AacpEvent.EarDetection -> {
+                    if (event.left != current.leftPlacement || event.right != current.rightPlacement) {
+                        effectsToEmit.add(ReconcilerEffect.EarPlacementChanged(event.left, event.right))
+                    }
+                    current.copy(
+                        leftPlacement = event.left,
+                        rightPlacement = event.right
+                    )
+                }
+
+                is AacpEvent.ControlCommandReceived -> applyControlCommand(current, event)
+
+                is AacpEvent.CustomEqReceived -> current.copy(customEq = event.eq)
+
+                is AacpEvent.HeadphoneAccommodationReceived -> current.copy(
+                    headphoneAccommodation = event.accommodation
+                )
+
+                is AacpEvent.ConversationAwareness -> {
+                    if (event.speakingLevel != current.conversationSpeakingLevel) {
+                        effectsToEmit.add(ReconcilerEffect.ConversationLevelChanged(event.speakingLevel))
+                    }
+                    current.copy(conversationSpeakingLevel = event.speakingLevel)
+                }
+
+                is AacpEvent.SleepDetectionUpdate -> {
+                    if (event.sleeping) {
+                        effectsToEmit.add(ReconcilerEffect.SleepDetected)
+                    }
+                    current
+                }
+
+                is AacpEvent.BudRole,
+                is AacpEvent.MagicKeys,
+                is AacpEvent.StemPress,
+                is AacpEvent.RtBuddyReceived,
+                is AacpEvent.MicrophoneFrames,
+                is AacpEvent.Unknown -> current
+            }
+            _snapshot.value = next
+        }
+        for (effect in effectsToEmit) {
+            _effects.tryEmit(effect)
+        }
+    }
+
+    fun onBleAdvertisement(mac: String, ad: BleAdResult, smoothedRssiDbm: Int) {
+        val effectsToEmit = mutableListOf<ReconcilerEffect>()
+        synchronized(lock) {
+            val nowMs = clock.elapsedRealtimeMs()
+            val current = _snapshot.value
+            val resolvedMac = current.targetMac ?: mac
+            val isReady = current.connectionPhase == ConnectionPhase.READY
+            val isConnectingOrReady = isConnectingOrReady(current.connectionPhase)
+            val batteries = ad.batteries.associateBy { it.component }
+
+            val nextLeftBattery = if (!isReady) {
+                batteries[PodComponent.LEFT] ?: current.leftBattery
+            } else {
+                current.leftBattery
+            }
+            val nextRightBattery = if (!isReady) {
+                batteries[PodComponent.RIGHT] ?: current.rightBattery
+            } else {
+                current.rightBattery
+            }
+            val bleCase = batteries[PodComponent.CASE]
+            val nextCaseBattery = when {
+                bleCase == null -> current.caseBattery
+                !isReady -> bleCase
+                current.caseBattery == null || current.caseBattery.source != DataSource.AACP -> bleCase
+                else -> current.caseBattery
+            }
+
+            val nextLidOpen = ad.lidOpen ?: current.lidOpen
+            val nextLeftPlacement = if (!isReady) {
+                mapBlePlacement(ad.leftInEar, current.leftPlacement, nextLidOpen)
+            } else {
+                current.leftPlacement
+            }
+            val nextRightPlacement = if (!isReady) {
+                mapBlePlacement(ad.rightInEar, current.rightPlacement, nextLidOpen)
+            } else {
+                current.rightPlacement
+            }
+
+            val nextPhase = if (current.connectionPhase == ConnectionPhase.DISCONNECTED) {
+                ConnectionPhase.BLE_NEARBY
+            } else {
+                current.connectionPhase
+            }
+
+            val updated = current.copy(
+                targetMac = resolvedMac,
+                connectionPhase = nextPhase,
+                leftBattery = nextLeftBattery,
+                rightBattery = nextRightBattery,
+                caseBattery = nextCaseBattery,
+                lidOpen = nextLidOpen,
+                leftPlacement = nextLeftPlacement,
+                rightPlacement = nextRightPlacement,
+                bleRssiDbm = smoothedRssiDbm,
+                bleLastSeenElapsedMs = nowMs
+            )
+            _snapshot.value = updated
+
+            val lidRisingEdge = !current.lidOpen && (ad.lidOpen == true)
+            val canAutoConnect = !isConnectingOrReady &&
+                current.connectionPhase != ConnectionPhase.RECONNECTING &&
+                !current.isHandoffSuppressed
+
+            val freshInEar = canAutoConnect &&
+                ((ad.leftInEar == true && current.leftPlacement != EarPlacement.IN_EAR) ||
+                    (ad.rightInEar == true && current.rightPlacement != EarPlacement.IN_EAR))
+
+            if (lidRisingEdge && canAutoConnect) {
+                val lastPopup = lastLidPopupElapsedMs
+                if (lastPopup == null || (nowMs - lastPopup) >= lidPopupCooldownMs) {
+                    lastLidPopupElapsedMs = nowMs
+                    effectsToEmit.add(ReconcilerEffect.ShowCasePopup(updated))
+                    effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_LID_OPEN))
+                }
+            } else if (freshInEar) {
+                effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_EAR_DETECTED))
+            }
+        }
+        for (effect in effectsToEmit) {
+            _effects.tryEmit(effect)
+        }
+    }
+
+    fun onBleTick() {
+        synchronized(lock) {
+            val current = _snapshot.value
+            val lastSeen = current.bleLastSeenElapsedMs ?: return
+            if ((clock.elapsedRealtimeMs() - lastSeen) > bleStaleTimeoutMs) {
+                val nextPhase = if (current.connectionPhase == ConnectionPhase.BLE_NEARBY) {
+                    ConnectionPhase.DISCONNECTED
+                } else {
+                    current.connectionPhase
+                }
+                _snapshot.value = current.copy(
+                    lidOpen = false,
+                    bleRssiDbm = null,
+                    connectionPhase = nextPhase
+                )
+            }
+        }
+    }
+
+    fun setPendingListeningMode(mode: ListeningMode?) {
+        synchronized(lock) {
+            _snapshot.value = _snapshot.value.copy(pendingListeningMode = mode)
+        }
+    }
+
+    fun setErrorBanner(message: String?) {
+        synchronized(lock) {
+            _snapshot.value = _snapshot.value.copy(lastErrorBanner = message)
+        }
+    }
+
+    fun setHandoffSuppressed(suppressed: Boolean) {
+        synchronized(lock) {
+            _snapshot.value = _snapshot.value.copy(isHandoffSuppressed = suppressed)
+        }
+    }
+
+    fun setProfileDriverTier(tier: ProfileDriverTier) {
+        synchronized(lock) {
+            _snapshot.value = _snapshot.value.copy(profileDriverTier = tier)
+        }
+    }
+
+    fun setTargetDevice(mac: String, name: String) {
+        synchronized(lock) {
+            val current = _snapshot.value
+            _snapshot.value = current.copy(
+                targetMac = mac,
+                targetName = name.ifBlank { current.targetName }
+            )
+        }
+    }
+
+    private fun applyControlCommand(
+        current: ApodsSnapshot,
+        event: AacpEvent.ControlCommandReceived
+    ): ApodsSnapshot {
+        val cmd = event.command
+        return when (cmd.id) {
+            ControlId.LISTENING_MODE -> {
+                val mode = ListeningMode.fromWireByte(cmd.value.getOrElse(0) { 0 }) ?: return current
+                val nextPending = if (current.pendingListeningMode == mode) null else current.pendingListeningMode
+                current.copy(
+                    listeningMode = mode,
+                    pendingListeningMode = nextPending
+                )
+            }
+
+            ControlId.ALLOW_OFF_OPTION -> current.copy(allowOffMode = decodeBoolControl(cmd.value))
+
+            ControlId.AUTO_ANC_STRENGTH -> current.copy(
+                adaptiveStrength = decodeIntControl(cmd.value).coerceIn(0, 100)
+            )
+
+            ControlId.CONVERSATION_DETECT_CONFIG -> current.copy(
+                conversationAwarenessEnabled = decodeBoolControl(cmd.value)
+            )
+
+            ControlId.ADAPTIVE_VOLUME_CONFIG -> current.copy(
+                personalizedVolume = decodeBoolControl(cmd.value)
+            )
+
+            ControlId.ONE_BUD_ANC_MODE -> current.copy(
+                oneBudAnc = decodeBoolControl(cmd.value)
+            )
+
+            ControlId.SLEEP_DETECTION_CONFIG -> current.copy(
+                sleepDetectionEnabled = decodeBoolControl(cmd.value)
+            )
+
+            ControlId.PPE_TOGGLE_CONFIG -> current.copy(
+                ppeEnabled = decodeBoolControl(cmd.value)
+            )
+
+            ControlId.PPE_CAP_LEVEL_CONFIG -> current.copy(
+                ppeCapLevel = decodeIntControl(cmd.value).coerceIn(0, 100)
+            )
+
+            ControlId.DYNAMIC_END_OF_CHARGE -> current.copy(
+                dynamicEndOfCharge = decodeBoolControl(cmd.value)
+            )
+
+            else -> current
+        }
+    }
+
+    private fun mergeAacpBattery(existing: BatteryReading?, incoming: BatteryReading?): BatteryReading? {
+        if (incoming == null) return existing
+        if (incoming.status == ChargeStatus.DISCONNECTED && incoming.level == 0) {
+            return existing
+        }
+        return incoming
+    }
+
+    private fun mapBlePlacement(
+        inEar: Boolean?,
+        existing: EarPlacement,
+        lidOpen: Boolean
+    ): EarPlacement = when (inEar) {
+        true -> EarPlacement.IN_EAR
+        false -> when {
+            !lidOpen -> EarPlacement.IN_CASE
+            existing == EarPlacement.IN_EAR -> EarPlacement.OUT_OF_EAR
+            else -> existing
+        }
+        null -> existing
+    }
+
+    private fun isConnectingOrReady(phase: ConnectionPhase): Boolean =
+        phase == ConnectionPhase.CONNECTING_AUDIO ||
+            phase == ConnectionPhase.CONNECTING_AACP ||
+            phase == ConnectionPhase.HANDSHAKING ||
+            phase == ConnectionPhase.READY
+
+    private fun decodeBoolControl(value: ByteArray): Boolean =
+        value.firstOrNull() == 0x01.toByte()
+
+    private fun decodeIntControl(value: ByteArray): Int {
+        if (value.isEmpty()) return 0
+        var acc = 0
+        val count = minOf(value.size, 4)
+        for (i in 0 until count) {
+            acc = acc or ((value[i].toInt() and 0xFF) shl (i * 8))
+        }
+        return acc
+    }
+
+    private companion object {
+        const val EFFECTS_BUFFER_CAPACITY = 64
+        const val REASON_LID_OPEN = "lid_open"
+        const val REASON_EAR_DETECTED = "ear_detected"
+    }
+}

@@ -39,6 +39,8 @@ kotlin {
 dependencies {
     api(project(":protocol"))
     implementation(project(":hiddenapi"))
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.shizuku.api)
