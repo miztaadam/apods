@@ -81,7 +81,8 @@ class ApodsStateReconciler(
     private val bleStaleTimeoutMs: Long = 5_000L,
     private val lidPopupCooldownMs: Long = 8_000L,
     private val autoConnectCooldownMs: Long = 2_000L,
-    private val lidOpenRetryIntervalMs: Long = 4_000L
+    private val lidOpenRetryIntervalMs: Long = 4_000L,
+    private val postDisconnectBleGuardMs: Long = 2_500L
 ) {
     private val lock = Any()
     private var lastLidPopupElapsedMs: Long? = null
@@ -89,6 +90,7 @@ class ApodsStateReconciler(
     private var lastLidOpenCounter: Int? = null
     private var openLidAutoConnectAttempts: Int = 0
     private var manualDisconnectUntilElapsedMs: Long = 0L
+    private var postDisconnectBleGuardUntilElapsedMs: Long = 0L
     private var lastAacpEarPlacement: Pair<EarPlacement, EarPlacement>? = null
 
     private val _snapshot = MutableStateFlow(ApodsSnapshot())
@@ -107,6 +109,19 @@ class ApodsStateReconciler(
                 current.conversationSpeakingLevel
             }
             val nextLidOpen = if (phase == ConnectionPhase.DISCONNECTED) false else current.lidOpen
+            if (phase == ConnectionPhase.DISCONNECTED &&
+                (current.connectionPhase == ConnectionPhase.CONNECTING_AACP ||
+                    current.connectionPhase == ConnectionPhase.HANDSHAKING ||
+                    current.connectionPhase == ConnectionPhase.READY ||
+                    current.connectionPhase == ConnectionPhase.RECONNECTING)
+            ) {
+                // Guard briefly against lingering in-flight lidOpen=true BLE packets right after
+                // closing the case, which would otherwise trigger a 15s Classic PAGE_TIMEOUT storm.
+                // A genuine immediate reopen increments lidOpenCounter and bypasses this guard.
+                postDisconnectBleGuardUntilElapsedMs = clock.elapsedRealtimeMs() + postDisconnectBleGuardMs
+            } else if (phase == ConnectionPhase.READY) {
+                postDisconnectBleGuardUntilElapsedMs = 0L
+            }
             if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.READY) {
                 openLidAutoConnectAttempts = 0
             }
@@ -288,9 +303,11 @@ class ApodsStateReconciler(
             }
             if (ad.lidOpen == false) {
                 openLidAutoConnectAttempts = 0
+                postDisconnectBleGuardUntilElapsedMs = 0L
             }
 
-            val lidRisingEdge = (!current.lidOpen && ad.lidOpen == true) || lidCounterChanged
+            val inPostDisconnectGuard = nowMs < postDisconnectBleGuardUntilElapsedMs && !lidCounterChanged
+            val lidRisingEdge = ((!current.lidOpen && ad.lidOpen == true) && !inPostDisconnectGuard) || lidCounterChanged
             val canAutoConnect = !isConnectingOrReady &&
                 current.connectionPhase != ConnectionPhase.RECONNECTING &&
                 !current.isHandoffSuppressed &&

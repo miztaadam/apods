@@ -311,6 +311,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        ApodsEngine.getInstance(application).setAppForeground(true)
+    }
+
+    override fun onStop() {
+        ApodsEngine.getInstance(application).setAppForeground(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         refreshSetupStatusAndService()

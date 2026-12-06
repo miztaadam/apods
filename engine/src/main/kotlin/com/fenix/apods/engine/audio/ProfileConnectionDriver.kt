@@ -51,6 +51,7 @@ interface ProfileConnectionDriver {
     suspend fun connectAudio(device: BluetoothDevice): ProfileResult
     suspend fun disconnectAudio(device: BluetoothDevice): ProfileResult
     suspend fun isAudioConnected(device: BluetoothDevice): Boolean = false
+    suspend fun warmUpProxies() = Unit
     fun currentTier(): ProfileDriverTier
 }
 
@@ -91,10 +92,19 @@ class AndroidProfileConnectionDriver(
     override suspend fun disconnectAudio(device: BluetoothDevice): ProfileResult =
         executeProfileAction(device = device, connect = false)
 
+    override suspend fun warmUpProxies() {
+        withContext(ioDispatcher) {
+            if (!hasBluetoothConnectPermission() || closed) return@withContext
+            getProfileProxy(BluetoothProfile.A2DP)
+            getProfileProxy(BluetoothProfile.HEADSET)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     override suspend fun isAudioConnected(device: BluetoothDevice): Boolean = withContext(ioDispatcher) {
         if (!hasBluetoothConnectPermission()) return@withContext false
-        val a2dpProxy = getProfileProxy(BluetoothProfile.A2DP) as? BluetoothA2dp ?: return@withContext false
+        val a2dpProxy = cachedA2dp ?: (getProfileProxy(BluetoothProfile.A2DP) as? BluetoothA2dp)
+            ?: return@withContext false
         try {
             val state = a2dpProxy.getConnectionState(device)
             state == BluetoothProfile.STATE_CONNECTED || state == BluetoothProfile.STATE_CONNECTING
@@ -120,6 +130,7 @@ class AndroidProfileConnectionDriver(
         }
     }
 
+    @SuppressLint("MissingPermission")
     private suspend fun executeProfileAction(
         device: BluetoothDevice,
         connect: Boolean
@@ -140,6 +151,17 @@ class AndroidProfileConnectionDriver(
         when (deviceResult) {
             is ProfileReflection.InvokeResult.Success -> {
                 if (deviceResult.value == BluetoothStatusCodes.SUCCESS) {
+                    if (connect) {
+                        // Kick A2DP in parallel using the already-warmed proxy so AVDTP starts
+                        // immediately alongside HFP RFCOMM rather than waiting for HFP SLC setup.
+                        cachedA2dp?.let { a2dp ->
+                            val state = runCatching { a2dp.getConnectionState(device) }
+                                .getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
+                            if (state == BluetoothProfile.STATE_DISCONNECTED) {
+                                ProfileReflection.connectA2dp(a2dp, device)
+                            }
+                        }
+                    }
                     activeTier = ProfileDriverTier.DIRECT_CDM
                     return@withContext successResult(connect, ProfileDriverTier.DIRECT_CDM)
                 }

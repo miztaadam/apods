@@ -98,6 +98,7 @@ class ApodsForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var notificationJob: Job? = null
     private var receiverRegistered: Boolean = false
+    private var monitoringStarted: Boolean = false
 
     private val engine: ApodsEngine by lazy { ApodsEngine.getInstance(application) }
 
@@ -137,6 +138,14 @@ class ApodsForegroundService : Service() {
                     val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                     engine.onProfileConnectionStateChanged(BluetoothProfile.HEADSET, state, device)
                 }
+
+                Intent.ACTION_SCREEN_ON -> {
+                    engine.onScreenInteractiveChanged(interactive = true)
+                }
+
+                Intent.ACTION_SCREEN_OFF -> {
+                    engine.onScreenInteractiveChanged(interactive = false)
+                }
             }
         }
     }
@@ -148,6 +157,7 @@ class ApodsForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            monitoringStarted = false
             engine.stopMonitoring()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -175,12 +185,16 @@ class ApodsForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        engine.startMonitoring()
+        if (!monitoringStarted || intent?.action != ACTION_COMPANION_APPEARED) {
+            monitoringStarted = true
+            engine.startMonitoring()
+        }
         ensureNotificationUpdates()
         return START_STICKY
     }
 
     override fun onDestroy() {
+        monitoringStarted = false
         notificationJob?.cancel()
         notificationJob = null
         unregisterBluetoothReceiver()
@@ -234,6 +248,8 @@ class ApodsForegroundService : Service() {
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
         }
         // System Bluetooth stack broadcasts originate from BLUETOOTH_UID (1002); protected-broadcast
         // actions require RECEIVER_EXPORTED on API 34+ so Android delivers them to the service.

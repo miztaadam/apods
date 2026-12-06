@@ -110,7 +110,9 @@ class ApodsEngine private constructor(
     private val reconciler = ApodsStateReconciler(clock = monotonicClock)
     private val stateMachine = ConnectionStateMachine(
         scope = engineScope,
-        clockElapsedMs = { monotonicClock.elapsedRealtimeMs() }
+        clockElapsedMs = { monotonicClock.elapsedRealtimeMs() },
+        reconnectDelaysMs = FAST_AACP_RECONNECT_DELAYS_MS,
+        isAclConnected = { isTargetAclConnected() }
     )
     private val earController = EarDetectionAudioController(
         bridge = AndroidMediaPlaybackBridge(application),
@@ -161,8 +163,10 @@ class ApodsEngine private constructor(
     private var handoffSuppressionJob: Job? = null
     private val scanPriorityLock = Any()
     private var radarHighPriorityRequested: Boolean = false
+    private var appForegroundActive: Boolean = false
     private var presenceBoostActive: Boolean = false
     private var presenceBoostJob: Job? = null
+    private var lastScreenBoostElapsedMs: Long = Long.MIN_VALUE
     private val autoConnectLock = Any()
     private var autoConnectJob: Job? = null
     private var pendingCdmCallback: ((Boolean) -> Unit)? = null
@@ -193,6 +197,9 @@ class ApodsEngine private constructor(
         bleScanner.setTargetMacHint(reconciler.snapshot.value.targetMac)
         bleScanner.startScan(computeDesiredScanPriority())
         ensureCdmPresenceObservation()
+        engineScope.launch {
+            runCatching { profileDriver.warmUpProxies() }
+        }
         syncConnectedA2dpIfNeeded()
     }
 
@@ -215,6 +222,49 @@ class ApodsEngine private constructor(
             computeDesiredScanPriorityLocked()
         }
         bleScanner.setPriority(desired)
+    }
+
+    fun setAppForeground(foreground: Boolean) {
+        val desired = synchronized(scanPriorityLock) {
+            if (appForegroundActive == foreground) return
+            appForegroundActive = foreground
+            computeDesiredScanPriorityLocked()
+        }
+        bleScanner.setPriority(desired)
+    }
+
+    internal fun onScreenInteractiveChanged(interactive: Boolean) {
+        if (!interactive) {
+            val desired = synchronized(scanPriorityLock) {
+                if (!presenceBoostActive) return
+                presenceBoostJob?.cancel()
+                presenceBoostJob = null
+                presenceBoostActive = false
+                computeDesiredScanPriorityLocked()
+            }
+            bleScanner.setPriority(desired)
+            return
+        }
+        val phase = stateMachine.connectionPhase.value
+        if (phase != ConnectionPhase.DISCONNECTED && phase != ConnectionPhase.BLE_NEARBY) {
+            return
+        }
+        val nowMs = monotonicClock.elapsedRealtimeMs()
+        val shouldBoost = synchronized(scanPriorityLock) {
+            if (appForegroundActive || radarHighPriorityRequested || presenceBoostActive) {
+                false
+            } else if (lastScreenBoostElapsedMs != Long.MIN_VALUE &&
+                (nowMs - lastScreenBoostElapsedMs) < SCREEN_ON_BOOST_COOLDOWN_MS
+            ) {
+                false
+            } else {
+                lastScreenBoostElapsedMs = nowMs
+                true
+            }
+        }
+        if (shouldBoost) {
+            triggerPresenceScanBoost(durationMs = SCREEN_ON_SCAN_BOOST_MS)
+        }
     }
 
     suspend fun connect(): ProfileResult {
@@ -501,11 +551,34 @@ class ApodsEngine private constructor(
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun ensureCdmPresenceObservation() {
         val cdm = application.getSystemService(CompanionDeviceManager::class.java) ?: return
         val associations = runCatching { cdm.myAssociations }.getOrDefault(emptyList())
+        if (associations.isEmpty()) return
+
+        val bondedMacs = if (hasBluetoothConnectPermission()) {
+            runCatching { bluetoothAdapter?.bondedDevices.orEmpty() }
+                .getOrDefault(emptySet())
+                .mapNotNull { it.address?.uppercase(Locale.US) }
+                .toSet()
+        } else {
+            emptySet()
+        }
+        val targetMac = reconciler.snapshot.value.targetMac?.uppercase(Locale.US)
+        val hasValidBondedAssoc = bondedMacs.isNotEmpty() && associations.any { assoc ->
+            val mac = assoc.deviceMacAddress?.toString()?.uppercase(Locale.US)
+            mac != null && (mac == targetMac || mac in bondedMacs)
+        }
+
         for (assoc in associations) {
-            observeAssociationPresence(cdm, assoc)
+            val mac = assoc.deviceMacAddress?.toString()?.uppercase(Locale.US)
+            val isStaleGhost = hasValidBondedAssoc && (mac == null || (mac != targetMac && mac !in bondedMacs))
+            if (isStaleGhost) {
+                pruneStaleCdmAssociation(cdm, assoc)
+            } else {
+                observeAssociationPresence(cdm, assoc)
+            }
         }
     }
 
@@ -520,21 +593,40 @@ class ApodsEngine private constructor(
         }
     }
 
-    internal fun onCompanionDeviceAppeared(macAddress: String?) {
+    internal fun onCompanionDeviceAppeared(
+        macAddress: String?,
+        isBluetoothConnected: Boolean = false
+    ) {
         val normalized = macAddress?.trim()?.uppercase(Locale.US)
-        if (!normalized.isNullOrEmpty() && reconciler.snapshot.value.targetMac == null) {
-            val device = findTargetAirPodsDevice(normalized)
-            if (device != null) {
-                setTargetFromDevice(device)
-            } else {
-                reconciler.setTargetDevice(normalized, reconciler.snapshot.value.targetName)
-            }
+        val matchedDevice = if (!normalized.isNullOrEmpty()) {
+            findTargetAirPodsDevice(normalized)
+        } else {
+            findTargetAirPodsDevice()
+        }
+        if (matchedDevice != null && reconciler.snapshot.value.targetMac == null) {
+            setTargetFromDevice(matchedDevice)
+        } else if (!normalized.isNullOrEmpty() && reconciler.snapshot.value.targetMac == null) {
+            reconciler.setTargetDevice(normalized, reconciler.snapshot.value.targetName)
         }
         bleScanner.setTargetMacHint(reconciler.snapshot.value.targetMac ?: normalized)
-        if (stateMachine.connectionPhase.value == ConnectionPhase.DISCONNECTED) {
+
+        if (isBluetoothConnected) {
+            // CDM EVENT_BT_CONNECTED uses a direct binder callback that often beats the ordered
+            // ACTION_ACL_CONNECTED broadcast by 20-50ms. Trigger the ACL fast-path immediately and
+            // NEVER boost BLE to LOW_LATENCY here (which contends with Classic A2DP/L2CAP radio).
+            if (matchedDevice != null) {
+                onBluetoothAclConnected(matchedDevice)
+            }
+            return
+        }
+
+        val phase = stateMachine.connectionPhase.value
+        if (phase == ConnectionPhase.DISCONNECTED) {
             stateMachine.onBleNearby()
         }
-        triggerPresenceScanBoost()
+        if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.BLE_NEARBY) {
+            triggerPresenceScanBoost(durationMs = CDM_PRESENCE_BOOST_MS)
+        }
         syncConnectedA2dpIfNeeded()
     }
 
@@ -553,20 +645,27 @@ class ApodsEngine private constructor(
             logAutoConnect("ACL connected ignored (handoff suppressed): ${device.address}")
             return
         }
-        startAacpSessionIfIdle(device)
         // AirPods Pro 3 frequently initiate a bare Classic ACL on lid open without bringing up
-        // A2DP/HFP on their own (waiting ~10s before dropping with 0x13). Always ensure audio
-        // profiles are attached unless the user explicitly disconnected or disabled auto-connect.
+        // A2DP/HFP on their own. Fire audio profile connect FIRST so A2DP/HFP enters the HCI
+        // queue ahead of L2CAP 0x1001, then start AACP immediately in parallel.
         if (autoConnectEnabled && !reconciler.isManualDisconnectSuppressed()) {
-            logAutoConnect("ACL connected -> ensuring audio profiles for ${device.address}")
-            launchAutoConnectWithRetry(device.address, reason = REASON_ACL_CONNECTED)
+            logAutoConnect("ACL connected -> fast-attaching audio + AACP for ${device.address}")
+            val launched = launchAutoConnectWithRetry(device.address, reason = REASON_ACL_CONNECTED)
+            if (!launched) {
+                startAacpSessionIfIdle(device)
+            }
         } else {
             logAutoConnect("ACL connected -> audio auto-connect skipped (enabled=$autoConnectEnabled, manualSuppressed=${reconciler.isManualDisconnectSuppressed()})")
+            startAacpSessionIfIdle(device)
         }
     }
 
     internal fun onBluetoothAclDisconnected(device: BluetoothDevice?) {
         if (device == null || !isTargetOrAirPodsDevice(device)) return
+        synchronized(autoConnectLock) {
+            autoConnectJob?.cancel()
+            autoConnectJob = null
+        }
         val phase = stateMachine.connectionPhase.value
         if (phase != ConnectionPhase.DISCONNECTED && phase != ConnectionPhase.BLE_NEARBY) {
             stateMachine.disconnect()
@@ -659,6 +758,17 @@ class ApodsEngine private constructor(
         engineScope.launch {
             stateMachine.connectionPhase.collect { phase ->
                 reconciler.onConnectionPhaseChanged(phase)
+                if (phase == ConnectionPhase.CONNECTING_AUDIO ||
+                    phase == ConnectionPhase.CONNECTING_AACP ||
+                    phase == ConnectionPhase.HANDSHAKING ||
+                    phase == ConnectionPhase.READY
+                ) {
+                    synchronized(scanPriorityLock) {
+                        presenceBoostJob?.cancel()
+                        presenceBoostJob = null
+                        presenceBoostActive = false
+                    }
+                }
                 bleScanner.setPriority(computeDesiredScanPriority())
                 when (phase) {
                     ConnectionPhase.DISCONNECTED -> earController.reset()
@@ -832,6 +942,11 @@ class ApodsEngine private constructor(
         }
     }
 
+    private fun isTargetAclConnected(): Boolean {
+        val device = findTargetAirPodsDevice(reconciler.snapshot.value.targetMac) ?: return false
+        return isDeviceConnected(device)
+    }
+
     private fun isDeviceConnected(device: BluetoothDevice): Boolean = try {
         val method = BluetoothDevice::class.java.getMethod("isConnected")
         method.isAccessible = true
@@ -896,6 +1011,23 @@ class ApodsEngine private constructor(
             associations.firstOrNull {
                 it.deviceMacAddress?.toString()?.uppercase(Locale.US) == normalizedMac
             }
+        }
+    }
+
+    private fun pruneStaleCdmAssociation(
+        cdm: CompanionDeviceManager,
+        association: AssociationInfo
+    ) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
+                val req = ObservingDevicePresenceRequest.Builder()
+                    .setAssociationId(association.id)
+                    .build()
+                runCatching { cdm.stopObservingDevicePresence(req) }
+            }
+            cdm.disassociate(association.id)
+        } catch (_: Throwable) {
+            // Best-effort cleanup of stale non-bonded CDM association.
         }
     }
 
@@ -966,20 +1098,31 @@ class ApodsEngine private constructor(
     private fun computeDesiredScanPriority(): BleScanPriority =
         synchronized(scanPriorityLock) { computeDesiredScanPriorityLocked() }
 
-    private fun computeDesiredScanPriorityLocked(): BleScanPriority = when {
-        radarHighPriorityRequested || presenceBoostActive -> BleScanPriority.HIGH_ACCURACY
-        stateMachine.connectionPhase.value == ConnectionPhase.READY -> BleScanPriority.LOW_POWER
-        else -> BleScanPriority.BALANCED
+    private fun computeDesiredScanPriorityLocked(): BleScanPriority {
+        if (radarHighPriorityRequested) return BleScanPriority.HIGH_ACCURACY
+        val phase = stateMachine.connectionPhase.value
+        if (phase == ConnectionPhase.CONNECTING_AUDIO ||
+            phase == ConnectionPhase.CONNECTING_AACP ||
+            phase == ConnectionPhase.HANDSHAKING ||
+            phase == ConnectionPhase.READY
+        ) {
+            return BleScanPriority.LOW_POWER
+        }
+        return if (appForegroundActive || presenceBoostActive) {
+            BleScanPriority.HIGH_ACCURACY
+        } else {
+            BleScanPriority.BALANCED
+        }
     }
 
-    private fun triggerPresenceScanBoost() {
+    private fun triggerPresenceScanBoost(durationMs: Long = CDM_PRESENCE_BOOST_MS) {
         val desired: BleScanPriority
         synchronized(scanPriorityLock) {
             presenceBoostActive = true
             presenceBoostJob?.cancel()
             lateinit var thisJob: Job
             thisJob = engineScope.launch(start = CoroutineStart.LAZY) {
-                delay(CDM_PRESENCE_BOOST_MS)
+                delay(durationMs)
                 val nextPriority = synchronized(scanPriorityLock) {
                     if (presenceBoostJob === thisJob) {
                         presenceBoostJob = null
@@ -996,9 +1139,9 @@ class ApodsEngine private constructor(
         bleScanner.startScan(desired)
     }
 
-    private fun launchAutoConnectWithRetry(mac: String, reason: String) {
+    private fun launchAutoConnectWithRetry(mac: String, reason: String): Boolean {
         synchronized(autoConnectLock) {
-            if (autoConnectJob?.isActive == true) return
+            if (autoConnectJob?.isActive == true) return false
             lateinit var thisJob: Job
             thisJob = engineScope.launch(start = CoroutineStart.LAZY) {
                 try {
@@ -1039,6 +1182,7 @@ class ApodsEngine private constructor(
             }
             autoConnectJob = thisJob
             thisJob.start()
+            return true
         }
     }
 
@@ -1053,7 +1197,10 @@ class ApodsEngine private constructor(
         private const val HANDOFF_SUPPRESSION_COOLDOWN_MS: Long = 15_000L
         private const val MANUAL_DISCONNECT_SUPPRESS_MS: Long = 10_000L
         private const val CDM_PRESENCE_BOOST_MS: Long = 8_000L
-        private const val AUTO_CONNECT_WAKEUP_RETRY_MS: Long = 1_200L
+        private const val SCREEN_ON_SCAN_BOOST_MS: Long = 15_000L
+        private const val SCREEN_ON_BOOST_COOLDOWN_MS: Long = 10_000L
+        private const val AUTO_CONNECT_WAKEUP_RETRY_MS: Long = 450L
+        private val FAST_AACP_RECONNECT_DELAYS_MS: List<Long> = listOf(250L, 600L, 1_500L)
 
         @Volatile
         private var instance: ApodsEngine? = null

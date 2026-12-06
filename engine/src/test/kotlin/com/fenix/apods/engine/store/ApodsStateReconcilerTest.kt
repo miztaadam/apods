@@ -619,6 +619,70 @@ class ApodsStateReconcilerTest {
         job.cancel()
     }
 
+    @Test
+    fun testPostDisconnectBleGuardBlocksStaleLidOpenButAllowsCounterIncrementAndFreshReopen() = runTest {
+        val clock = FakeMonotonicClock(elapsedMs = 10_000L)
+        val reconciler = ApodsStateReconciler(
+            clock = clock,
+            bleStaleTimeoutMs = 5_000L,
+            lidPopupCooldownMs = 8_000L,
+            autoConnectCooldownMs = 2_000L,
+            postDisconnectBleGuardMs = 2_500L
+        )
+        reconciler.setTargetDevice("AA:BB:CC:DD:EE:FF", "Alex's Pro 3")
+
+        val effects = mutableListOf<ReconcilerEffect>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            reconciler.effects.collect { effects.add(it) }
+        }
+
+        val adCounter2 = BleAdResult(
+            batteries = emptyList(),
+            leftInEar = false,
+            rightInEar = false,
+            lidOpen = true,
+            primaryIsLeft = true,
+            modelId = 0x2027,
+            source = DataSource.BLE_BUDS,
+            lidOpenCounter = 2
+        )
+
+        // Connected via Classic ACL with lidOpen=true, counter=2.
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter2, -45)
+        assertTrue(effects.isEmpty())
+
+        // Lid closes -> ACL disconnects -> READY transitions to DISCONNECTED.
+        clock.elapsedMs = 11_000L
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+
+        // 50ms later, lingering in-flight lidOpen=true packet with SAME counter arrives -> MUST NOT trigger!
+        clock.elapsedMs = 11_050L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter2, -46)
+        assertTrue("Stale post-close BLE ad must not trigger PAGE_TIMEOUT storm", effects.isEmpty())
+
+        // Genuine immediate reopen 400ms later increments lidOpenCounter 2 -> 3 -> bypasses guard!
+        clock.elapsedMs = 11_400L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter2.copy(lidOpenCounter = 3), -44)
+        assertEquals(2, effects.size)
+        assertTrue(effects[0] is ReconcilerEffect.ShowCasePopup)
+        assertEquals(ReconcilerEffect.TriggerAutoConnect("AA:BB:CC:DD:EE:FF", "lid_open"), effects[1])
+        effects.clear()
+
+        // Second connect -> disconnect -> closed-case ad clears guard early so reopening triggers cleanly.
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        clock.elapsedMs = 20_000L
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+        clock.elapsedMs = 20_100L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter2.copy(lidOpen = false, lidOpenCounter = 3), -48)
+        clock.elapsedMs = 20_400L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter2.copy(lidOpen = true, lidOpenCounter = 3), -44)
+        assertEquals(2, effects.size)
+        assertTrue(effects[1] is ReconcilerEffect.TriggerAutoConnect)
+
+        job.cancel()
+    }
+
     private fun hex(s: String): ByteArray {
         val clean = s.replace(" ", "")
         return ByteArray(clean.length / 2) { idx ->

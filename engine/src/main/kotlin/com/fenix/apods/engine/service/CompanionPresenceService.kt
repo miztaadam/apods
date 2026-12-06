@@ -19,12 +19,14 @@ class CompanionPresenceService : CompanionDeviceService() {
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onDeviceAppeared(associationInfo: AssociationInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) return
         val mac = associationInfo.deviceMacAddress?.toString()?.uppercase(Locale.US)
-        handleAppeared(mac)
+        handleAppeared(mac = mac, isBluetoothConnected = false)
     }
 
     @Suppress("OVERRIDE_DEPRECATION")
     override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) return
         val mac = associationInfo.deviceMacAddress?.toString()?.uppercase(Locale.US)
         handleDisappeared(mac)
     }
@@ -33,10 +35,13 @@ class CompanionPresenceService : CompanionDeviceService() {
     override fun onDevicePresenceEvent(event: DevicePresenceEvent) {
         val mac = resolveMacForAssociation(event.associationId)
         when (event.event) {
+            DevicePresenceEvent.EVENT_BT_CONNECTED ->
+                handleAppeared(mac = mac, isBluetoothConnected = true)
+
             DevicePresenceEvent.EVENT_BLE_APPEARED,
-            DevicePresenceEvent.EVENT_BT_CONNECTED,
             DevicePresenceEvent.EVENT_SELF_MANAGED_APPEARED,
-            DevicePresenceEvent.EVENT_SELF_MANAGED_NEARBY -> handleAppeared(mac)
+            DevicePresenceEvent.EVENT_SELF_MANAGED_NEARBY ->
+                handleAppeared(mac = mac, isBluetoothConnected = false)
 
             DevicePresenceEvent.EVENT_BLE_DISAPPEARED,
             DevicePresenceEvent.EVENT_BT_DISCONNECTED,
@@ -45,9 +50,9 @@ class CompanionPresenceService : CompanionDeviceService() {
         }
     }
 
-    private fun handleAppeared(mac: String?) {
+    private fun handleAppeared(mac: String?, isBluetoothConnected: Boolean) {
         val engine = ApodsEngine.getInstance(application)
-        engine.onCompanionDeviceAppeared(mac)
+        engine.onCompanionDeviceAppeared(mac, isBluetoothConnected = isBluetoothConnected)
         if (!engine.snapshot.value.isHandoffSuppressed) {
             ApodsForegroundService.startFromCompanionPresence(applicationContext, mac)
         }

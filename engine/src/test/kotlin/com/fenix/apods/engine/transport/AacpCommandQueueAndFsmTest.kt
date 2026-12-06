@@ -824,6 +824,39 @@ class AacpCommandQueueAndFsmTest {
         runCurrent()
     }
 
+    @Test
+    fun testReaderEofBailsImmediatelyWithoutReconnectingWhenClassicAclIsGone() = runTest {
+        var aclConnected = true
+        val createdTransports = mutableListOf<FakeAacpTransport>()
+        val phases = mutableListOf<ConnectionPhase>()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime },
+            isAclConnected = { aclConnected }
+        )
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            fsm.connectionPhase.toList(phases)
+        }
+
+        fsm.startSession {
+            FakeAacpTransport().also { createdTransports.add(it) }
+        }
+        runCurrent()
+        createdTransports[0].emitRead(hex("040004000400010401640201"))
+        runCurrent()
+        assertEquals(ConnectionPhase.READY, fsm.connectionPhase.value)
+
+        // Lid shuts -> Classic ACL drops just before socket EOF arrives.
+        aclConnected = false
+        createdTransports[0].emitEof()
+        advanceUntilIdle()
+        collectJob.cancel()
+
+        assertEquals(ConnectionPhase.DISCONNECTED, fsm.connectionPhase.value)
+        assertFalse("Must never enter RECONNECTING when ACL is already gone", phases.contains(ConnectionPhase.RECONNECTING))
+        assertEquals(1, createdTransports.size)
+    }
+
     private class FakeL2capSocketHandle : L2capSocketHandle {
         var connectCount: Int = 0
             private set

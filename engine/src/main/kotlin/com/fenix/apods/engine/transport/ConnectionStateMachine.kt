@@ -59,7 +59,8 @@ class ConnectionStateMachine(
     private val ackTimeoutMs: Long = DEFAULT_ACK_TIMEOUT_MS,
     private val maxCommandRetries: Int = DEFAULT_MAX_COMMAND_RETRIES,
     private val reconnectDelaysMs: List<Long> = DEFAULT_RECONNECT_DELAYS_MS,
-    private val variableFlushDelayMs: Long = DEFAULT_VARIABLE_FLUSH_DELAY_MS
+    private val variableFlushDelayMs: Long = DEFAULT_VARIABLE_FLUSH_DELAY_MS,
+    private val isAclConnected: () -> Boolean = { true }
 ) {
     private val stateLock = Any()
     private val diagnosticsLock = Any()
@@ -222,12 +223,21 @@ class ConnectionStateMachine(
                     break
                 }
 
+                // If Classic ACL is already dropped (e.g., user closed the case and socket EOF beat
+                // ACTION_ACL_DISCONNECTED), bail immediately instead of paging a closed case.
+                if (!isAclConnected()) {
+                    break
+                }
+
                 if (!transitionSessionPhase(myJob, ConnectionPhase.RECONNECTING)) {
                     break
                 }
                 val backoffMs = reconnectDelaysMs[retryIndex]
                 retryIndex++
                 delay(backoffMs)
+                if (explicitDisconnect || !currentCoroutineContext().isActive || !isAclConnected()) {
+                    break
+                }
             }
         } finally {
             withContext(NonCancellable) {
