@@ -218,6 +218,34 @@ class BleContinuityProcessorTest {
         assertNull(processor.processAdvertisement("71:22:33:44:55:66", openCaseAd, rawRssi = -40))
     }
 
+    @Test
+    fun testEncryptedCaseAdFromUnresolvableAddressIsIdentifiedByEncKey() {
+        // 2026-12-06 X10: AirPods Pro 3 advertise only 0x07/0x06 encrypted ads from a static-random
+        // address (C0:18:...) that no IRK resolves, so every lid-open ad was rejected.
+        val clock = FakeClock(elapsedMs = 5_000L)
+        val processor = BleContinuityProcessor(clock)
+        processor.updateKeys(mapOf(bondedMac to (testIrk to testEncKey)))
+        val address = "C0:18:23:0C:8B:A1"
+
+        val lidOpenAd = encryptedCaseAd("2920015ECACB5B020000010086330000", testEncKey)
+        val parsed = processor.processAdvertisement(address, lidOpenAd, rawRssi = -45)
+        assertNotNull(parsed)
+        assertEquals(bondedMac, parsed!!.resolvedMac)
+        assertEquals(true, parsed.ad.lidOpen)
+        assertEquals(1, parsed.ad.lidOpenCounter)
+
+        // Someone else's AirPods: the ad does not decrypt to a valid block with our ENC_KEY.
+        val strangerKey = hex("00112233445566778899AABBCCDDEEFF")
+        val strangerAd = encryptedCaseAd("2920015ECACB5B020000010086330000", strangerKey)
+        assertNull(processor.processAdvertisement(address, strangerAd, rawRssi = -45))
+    }
+
+    private fun encryptedCaseAd(plaintextHex: String, key: ByteArray): ByteArray {
+        val cipher = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"))
+        return byteArrayOf(0x07, 0x11, 0x06) + cipher.doFinal(hex(plaintextHex))
+    }
+
     private fun hex(s: String): ByteArray {
         val clean = s.replace(" ", "")
         return ByteArray(clean.length / 2) { idx ->

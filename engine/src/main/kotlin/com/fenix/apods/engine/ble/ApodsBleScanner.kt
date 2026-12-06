@@ -156,6 +156,19 @@ class BleContinuityProcessor(
         }
 
         if (matchedMac == null) {
+            // AirPods Pro 3 advertise the encrypted 0x07/0x06 ad from a static-random address no
+            // IRK resolves. A block that decrypts and validates under a bonded ENC_KEY identifies
+            // the AirPods just as well.
+            for ((pairedMac, pair) in snapshotKeys) {
+                val encKey = pair.second ?: continue
+                val caseAd = BleContinuityParser.parseCaseAd(manufacturerData, encKey, nowMs) ?: continue
+                return ParsedBleAd(
+                    resolvedMac = pairedMac,
+                    ad = caseAd,
+                    smoothedRssiDbm = smoothRssi(pairedMac, rawRssi, nowMs)
+                )
+            }
+
             val hint = targetMacHint?.trim()?.uppercase(Locale.US)
             if (snapshotKeys.isEmpty() && hint != null) {
                 if (normalizedAddr == hint) {

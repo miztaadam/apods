@@ -108,14 +108,19 @@ object BleContinuityParser {
             decodeExactByte(PodComponent.RIGHT, pt[5], DataSource.BLE_CASE, nowElapsedMs)?.let(::add)
         }
 
+        // pt[2] uses the same lid byte layout as the unencrypted buds ad: bit 0x08 = closed,
+        // low 3 bits = lid-open counter. AirPods Pro 3 send this ad with the lid open as well.
+        val lidByte = pt[2].toInt() and 0xFF
+
         return BleAdResult(
             batteries = batteries,
             leftInEar = null,
             rightInEar = null,
-            lidOpen = false,
+            lidOpen = (lidByte and 0x08) == 0,
             primaryIsLeft = null,
             modelId = null,
-            source = DataSource.BLE_CASE
+            source = DataSource.BLE_CASE,
+            lidOpenCounter = lidByte and 0x07
         )
     }
 

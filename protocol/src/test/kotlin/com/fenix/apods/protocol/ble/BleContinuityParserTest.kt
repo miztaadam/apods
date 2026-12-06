@@ -98,7 +98,9 @@ class BleContinuityParserTest {
         assertNotNull(caseRes)
         caseRes!!
         assertEquals(DataSource.BLE_CASE, caseRes.source)
-        assertEquals(false, caseRes.lidOpen)
+        // pt[2] = 0x00 -> lid byte bit 0x08 clear -> open, counter 0 (layout confirmed on AirPods Pro 3).
+        assertEquals(true, caseRes.lidOpen)
+        assertEquals(0, caseRes.lidOpenCounter)
         assertEquals(2, caseRes.batteries.size)
         val caseMap = caseRes.batteries.associateBy { it.component }
         assertEquals(65, caseMap[PodComponent.CASE]?.level)
@@ -146,6 +148,33 @@ class BleContinuityParserTest {
         val pt = hex("002000C1FF5300000000000000000000")
         val ct = hex("444202F9C22B80C0D0BDE2B826CB1C83")
         assertArrayEquals(pt, BleCrypto.decryptAesEcbBlock(ct, testEncKey))
+    }
+
+    @Test
+    fun testParseCaseAdDecodesLidByteFromAirPodsPro3Plaintext() {
+        // Decrypted 0x07/0x06 plaintexts captured from AirPods Pro 3 on the X10 (2026-12-06 07:22).
+        // pt[2] is the lid byte: bit 0x08 = lid closed, low 3 bits = lid-open counter.
+        val closed = encryptedCaseAd("2920085ECACB5B020000010067330000")
+        val reopened = encryptedCaseAd("2920015ECACB5B020000010086330000")
+
+        val closedRes = BleContinuityParser.parseCaseAd(closed, testEncKey, nowElapsedMs = 1000L)!!
+        assertEquals(false, closedRes.lidOpen)
+        assertEquals(0, closedRes.lidOpenCounter)
+        val batteries = closedRes.batteries.associateBy { it.component }
+        assertEquals(94, batteries[PodComponent.CASE]?.level)
+        assertEquals(74, batteries[PodComponent.LEFT]?.level)
+        assertEquals(ChargeStatus.CHARGING, batteries[PodComponent.LEFT]?.status)
+        assertEquals(75, batteries[PodComponent.RIGHT]?.level)
+
+        val openRes = BleContinuityParser.parseCaseAd(reopened, testEncKey, nowElapsedMs = 2000L)!!
+        assertEquals(true, openRes.lidOpen)
+        assertEquals(1, openRes.lidOpenCounter)
+    }
+
+    private fun encryptedCaseAd(plaintextHex: String): ByteArray {
+        val cipher = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(testEncKey, "AES"))
+        return byteArrayOf(0x07, 0x11, 0x06) + cipher.doFinal(hex(plaintextHex))
     }
 
     private fun hex(s: String): ByteArray {

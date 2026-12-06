@@ -100,12 +100,15 @@ class ApodsStateReconcilerTest {
         assertEquals(82, reconciler.snapshot.value.leftBattery?.level)
         assertEquals(80, reconciler.snapshot.value.rightBattery?.level)
 
-        // Disconnect AACP and parse real encrypted 0x06 closed-case BLE payload where Left is 0xFF sentinel,
-        // Case is 65% charging, and Right is 83% discharging.
+        // Disconnect AACP and parse an encrypted 0x06 closed-case BLE payload where Left is 0xFF sentinel,
+        // Case is 65% charging, Right is 83% discharging, and pt[2] = 0x08 (lid closed).
         reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
         clock.elapsedMs = 9_000L
         val testEncKey = hex("102132435465768798A9BACBDCEDFE0F")
-        val caseAdBytes = byteArrayOf(0x07, 0x11, 0x06) + hex("444202F9C22B80C0D0BDE2B826CB1C83")
+        val cipher = javax.crypto.Cipher.getInstance("AES/ECB/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, javax.crypto.spec.SecretKeySpec(testEncKey, "AES"))
+        val caseAdBytes = byteArrayOf(0x07, 0x11, 0x06) +
+            cipher.doFinal(hex("002008C1FF5300000000000000000000"))
         val parsedCase = BleContinuityParser.parseCaseAd(caseAdBytes, testEncKey, clock.elapsedRealtimeMs())
         assertNotNull(parsedCase)
 
