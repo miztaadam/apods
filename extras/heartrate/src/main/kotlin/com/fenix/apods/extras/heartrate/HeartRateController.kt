@@ -12,7 +12,9 @@ import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import com.fenix.apods.protocol.rtbuddy.proto.SensorServiceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -86,6 +88,8 @@ class HeartRateController(
     private var sessionSampleSum: Long = 0L
     private var sessionMin: Int? = null
     private var sessionMax: Int? = null
+    private var silenceDeadline: Job? = null
+    private var serviceFallbackUsed: Boolean = false
 
     private val _uiState = MutableStateFlow(
         HeartRateUiState(
@@ -165,6 +169,8 @@ class HeartRateController(
             needsSensorRestart = false
             activeSessionId = sessionId
             activeService = service
+            serviceFallbackUsed = false
+            armSilenceDeadline()
             sessionSampleCount = 0
             sessionSampleSum = 0L
             sessionMin = null
@@ -196,6 +202,7 @@ class HeartRateController(
         needsSensorRestart = false
         activeSessionId = null
         activeService = null
+        cancelSilenceDeadline()
 
         withContext(NonCancellable) {
             var stopError: String? = null
@@ -341,6 +348,7 @@ class HeartRateController(
                 needsSensorRestart = false
                 activeSessionId = null
                 activeService = null
+                cancelSilenceDeadline()
 
                 val closeError = closeSessionSafely(sessionId, "Failed to save session end on disconnect")
 
@@ -365,6 +373,7 @@ class HeartRateController(
             if (!isReady) {
                 if (isMonitoring) {
                     needsSensorRestart = true
+                    cancelSilenceDeadline()
                 }
                 _uiState.update { current ->
                     current.copy(
@@ -377,7 +386,8 @@ class HeartRateController(
             }
 
             if (isMonitoring && needsSensorRestart) {
-                val service = RtBuddyCodec.selectHeartRateService(version3.orEmpty())
+                // Resume whatever service was running (possibly the silent-service fallback).
+                val service = activeService ?: RtBuddyCodec.selectHeartRateService(version3.orEmpty())
                 val restartPacket = RtBuddyCodec.encodeSetReportInterval(service, REPORT_INTERVAL_MICROS, nextSeq++)
                 val resumeFailureReason: String? = try {
                     if (transport.sendPacket(restartPacket)) null else "AirPods rejected heart rate restart"
@@ -390,6 +400,7 @@ class HeartRateController(
                 if (resumeFailureReason == null) {
                     needsSensorRestart = false
                     activeService = service
+                    if (sessionSampleCount == 0) armSilenceDeadline()
                     _uiState.update { current ->
                         current.copy(
                             status = HeartRateStatus.WAITING_FOR_SENSOR,
@@ -403,6 +414,7 @@ class HeartRateController(
                     needsSensorRestart = false
                     activeSessionId = null
                     activeService = null
+                    cancelSilenceDeadline()
                     val closeError = closeSessionSafely(sessionId, "Failed to close session record")
                     _uiState.update { current ->
                         current.copy(
@@ -421,6 +433,7 @@ class HeartRateController(
             if (isMonitoring &&
                 !needsSensorRestart &&
                 sessionSampleCount == 0 &&
+                !serviceFallbackUsed &&
                 activeService != null &&
                 activeService != preferredService
             ) {
@@ -438,6 +451,7 @@ class HeartRateController(
                 }
                 if (switched) {
                     activeService = preferredService
+                    armSilenceDeadline()
                 }
             }
 
@@ -464,6 +478,67 @@ class HeartRateController(
         }
     }
 
+    /**
+     * Starts (or restarts) the deadline for the first reading from [activeService]. Firmware picks
+     * the service by major version, but a model can acknowledge one service and never stream it
+     * (AirPods Pro 3 does this with HEARTRATE 19), so silence past the deadline means "try the other one".
+     * Call with [stateMutex] held.
+     */
+    private fun armSilenceDeadline() {
+        silenceDeadline?.cancel()
+        silenceDeadline = scope.launch {
+            delay(SENSOR_SILENCE_TIMEOUT_MS)
+            onSensorSilent()
+        }
+    }
+
+    /** Call with [stateMutex] held. */
+    private fun cancelSilenceDeadline() {
+        silenceDeadline?.cancel()
+        silenceDeadline = null
+    }
+
+    private suspend fun onSensorSilent() = stateMutex.withLock {
+        // This coroutine is the deadline itself; forget it rather than cancel it.
+        silenceDeadline = null
+        if (!isMonitoring || needsSensorRestart || sessionSampleCount > 0) return@withLock
+        val silentService = activeService ?: return@withLock
+
+        if (serviceFallbackUsed) {
+            _uiState.update { it.copy(statusMessage = NO_READINGS_MSG) }
+            return@withLock
+        }
+        serviceFallbackUsed = true
+
+        val fallbackService = if (silentService == SensorServiceType.HEARTRATE_COMMAND) {
+            SensorServiceType.HEARTRATE
+        } else {
+            SensorServiceType.HEARTRATE_COMMAND
+        }
+        try {
+            transport.sendPacket(RtBuddyCodec.encodeSetReportInterval(silentService, 0L, nextSeq++))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best effort: a failed stop must not block trying the other service.
+        }
+        val started = try {
+            transport.sendPacket(
+                RtBuddyCodec.encodeSetReportInterval(fallbackService, REPORT_INTERVAL_MICROS, nextSeq++)
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
+        if (started) {
+            activeService = fallbackService
+            armSilenceDeadline()
+        } else {
+            _uiState.update { it.copy(statusMessage = NO_READINGS_MSG) }
+        }
+    }
+
     private fun clearDisconnectBannerIfNeeded(message: String?): String? =
         if (message == DISCONNECTED_WHILE_MONITORING_MSG) null else message
 
@@ -486,6 +561,7 @@ class HeartRateController(
         stateMutex.withLock {
             if (!isMonitoring || needsSensorRestart) return
 
+            cancelSilenceDeadline()
             sessionSampleCount += 1
             sessionSampleSum += bpm
             val min = minOf(sessionMin ?: bpm, bpm)
@@ -520,7 +596,8 @@ class HeartRateController(
                     sessionMinBpm = min,
                     sessionAvgBpm = avg,
                     sessionMaxBpm = max,
-                    statusMessage = storageError ?: current.statusMessage
+                    statusMessage = storageError
+                        ?: if (current.statusMessage == NO_READINGS_MSG) null else current.statusMessage
                 )
             }
         }
@@ -564,10 +641,14 @@ class HeartRateController(
 
     companion object {
         const val REPORT_INTERVAL_MICROS: Long = 1_000_000L
+        const val SENSOR_SILENCE_TIMEOUT_MS: Long = 20_000L
         const val MIN_VALID_BPM: Int = 30
         const val MAX_VALID_BPM: Int = 240
         const val RECENT_SAMPLES_LIMIT: Int = 60
         const val RECENT_SESSIONS_LIMIT: Int = 20
+
+        private const val NO_READINGS_MSG =
+            "No heart rate yet — make sure both AirPods are in and fit snugly"
 
         private const val DISCONNECTED_WHILE_MONITORING_MSG =
             "AirPods disconnected — heart rate monitoring stopped"

@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertArrayEquals
@@ -638,5 +639,118 @@ class HeartRateControllerTest {
             markGate.complete(Unit)
             runCurrent()
             assertTrue(repo.getUnsyncedSamples().isEmpty())
+        }
+
+    @Test
+    fun testSilentHeartRateServiceFallsBackToTheOtherServiceOnceAndKeepsItAcrossReconnect() =
+        runTest(StandardTestDispatcher()) {
+            val transport = FakeHeartRateTransport(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    metadata = testMetadata(version3 = "9A123")
+                )
+            )
+            val controller = HeartRateController(
+                transport = transport,
+                repository = InMemoryHeartRateRepository(),
+                healthConnect = FakeHealthConnectBridge(),
+                scope = backgroundScope,
+                clockEpochMs = { 50_000L }
+            )
+            runCurrent()
+
+            // Firmware 9+ picks HEARTRATE_COMMAND (84) first.
+            assertTrue(controller.startMonitoring())
+            runCurrent()
+            assertEquals(1, transport.sentPackets.size)
+
+            // Nothing arrives before the deadline -> stop 84 and start HEARTRATE (19) instead.
+            advanceTimeBy(HeartRateController.SENSOR_SILENCE_TIMEOUT_MS - 1_000L)
+            runCurrent()
+            assertEquals(1, transport.sentPackets.size)
+            advanceTimeBy(2_000L)
+            runCurrent()
+            assertEquals(3, transport.sentPackets.size)
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE_COMMAND, 0L, seq = 2),
+                transport.sentPackets[1]
+            )
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE, 1_000_000L, seq = 3),
+                transport.sentPackets[2]
+            )
+            assertEquals(HeartRateStatus.WAITING_FOR_SENSOR, controller.uiState.value.status)
+
+            // The fallback is silent too -> no ping-pong, keep waiting and tell the user to check fit.
+            advanceTimeBy(HeartRateController.SENSOR_SILENCE_TIMEOUT_MS * 3)
+            runCurrent()
+            assertEquals(3, transport.sentPackets.size)
+            assertEquals(HeartRateStatus.WAITING_FOR_SENSOR, controller.uiState.value.status)
+            assertNotNull(controller.uiState.value.statusMessage)
+
+            // A transient reconnect restarts the service that is now active, not the firmware default.
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.RECONNECTING) }
+            runCurrent()
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.READY) }
+            runCurrent()
+            assertEquals(4, transport.sentPackets.size)
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE, 1_000_000L, seq = 4),
+                transport.sentPackets[3]
+            )
+
+            // Readings arrive -> streaming, and the hint is cleared.
+            transport.emitEvent(AacpEvent.RtBuddyReceived(RtBuddyEvent.HeartRateReading(66, 51_000L)))
+            runCurrent()
+            assertEquals(HeartRateStatus.STREAMING, controller.uiState.value.status)
+            assertNull(controller.uiState.value.statusMessage)
+
+            // Stopping stops the service that is actually running.
+            assertTrue(controller.stopMonitoring())
+            runCurrent()
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE, 0L, seq = 5),
+                transport.sentPackets.last()
+            )
+        }
+
+    @Test
+    fun testStreamingHeartRateServiceIsNeverSwitchedBySilenceDeadline() =
+        runTest(StandardTestDispatcher()) {
+            val transport = FakeHeartRateTransport(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    metadata = testMetadata(version3 = "9A123")
+                )
+            )
+            val controller = HeartRateController(
+                transport = transport,
+                repository = InMemoryHeartRateRepository(),
+                healthConnect = FakeHealthConnectBridge(),
+                scope = backgroundScope,
+                clockEpochMs = { 50_000L }
+            )
+            runCurrent()
+
+            assertTrue(controller.startMonitoring())
+            runCurrent()
+            advanceTimeBy(5_000L)
+            transport.emitEvent(AacpEvent.RtBuddyReceived(RtBuddyEvent.HeartRateReading(70, 55_000L)))
+            runCurrent()
+
+            advanceTimeBy(HeartRateController.SENSOR_SILENCE_TIMEOUT_MS * 4)
+            runCurrent()
+            assertEquals(1, transport.sentPackets.size)
+            assertEquals(HeartRateStatus.STREAMING, controller.uiState.value.status)
+
+            // Stopping cancels the deadline: a new session starts fresh with the firmware default.
+            assertTrue(controller.stopMonitoring())
+            runCurrent()
+            assertTrue(controller.startMonitoring())
+            runCurrent()
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE_COMMAND, 1_000_000L, seq = 3),
+                transport.sentPackets.last()
+            )
         }
 }
