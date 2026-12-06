@@ -133,7 +133,7 @@ fun HeartRateScreen(
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
     val zoneId = remember { ZoneId.systemDefault() }
     val sessionFormatter = remember {
-        DateTimeFormatter.ofPattern("MMM d · HH:mm", Locale.ROOT)
+        DateTimeFormatter.ofPattern("MMM d · HH:mm", Locale.getDefault())
     }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 

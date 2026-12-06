@@ -153,7 +153,7 @@ fun FindMyScreen(
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
     val zoneId = remember { ZoneId.systemDefault() }
     val timeFormatter = remember {
-        DateTimeFormatter.ofPattern("MMM d · HH:mm:ss", Locale.ROOT)
+        DateTimeFormatter.ofPattern("MMM d · HH:mm:ss", Locale.getDefault())
     }
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
