@@ -25,4 +25,5 @@ rootProject.name = "Apods"
 include(":protocol")
 include(":hiddenapi")
 include(":engine")
+include(":extras:heartrate")
 include(":app")

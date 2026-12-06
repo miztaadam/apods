@@ -77,6 +77,7 @@ class MainActivity : ComponentActivity() {
     private var showOnboarding by mutableStateOf(false)
     private var showBtRationale by mutableStateOf(false)
     private var showNotificationRationale by mutableStateOf(false)
+    private var showHealthConnectRationale by mutableStateOf(false)
     private var showPermanentDenialDialog by mutableStateOf<String?>(null)
     private var setupComplete by mutableStateOf(false)
 
@@ -111,7 +112,9 @@ class MainActivity : ComponentActivity() {
 
         val initialChecklist = readSetupChecklistStatus(this)
         setupComplete = initialChecklist.coreComplete
-        if (!initialChecklist.bluetoothGranted || !initialChecklist.notificationsGranted) {
+        if (isHealthConnectRationaleIntent(intent)) {
+            showHealthConnectRationale = true
+        } else if (!initialChecklist.bluetoothGranted || !initialChecklist.notificationsGranted) {
             showOnboarding = true
         }
 
@@ -195,6 +198,21 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                if (showHealthConnectRationale) {
+                    AlertDialog(
+                        onDismissRequest = { showHealthConnectRationale = false },
+                        title = { Text("Health Connect Heart Rate access") },
+                        text = {
+                            Text("Apods requests write-only Heart Rate access to save optical BPM readings measured by your AirPods Pro 3 into Health Connect when you tap Sync. Data stays on your device unless you choose to sync it.")
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { showHealthConnectRationale = false }) {
+                                Text("Got it")
+                            }
+                        }
+                    )
+                }
+
                 showPermanentDenialDialog?.let { reason ->
                     AlertDialog(
                         onDismissRequest = { showPermanentDenialDialog = null },
@@ -218,6 +236,14 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isHealthConnectRationaleIntent(intent)) {
+            showHealthConnectRationale = true
         }
     }
 
@@ -277,6 +303,12 @@ class MainActivity : ComponentActivity() {
                 notificationPermissionLauncher.launch(perm)
             }
         }
+    }
+
+    private fun isHealthConnectRationaleIntent(intent: Intent?): Boolean {
+        val action = intent?.action ?: return false
+        return action == "androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" ||
+            action == Intent.ACTION_VIEW_PERMISSION_USAGE
     }
 
     private companion object {
