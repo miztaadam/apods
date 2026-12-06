@@ -70,10 +70,24 @@ class HeadGestureAndPostureTest {
     ) : CallActionBridge {
         var acceptCalls = 0
         var endCalls = 0
+        var monitoringStartCalls = 0
+        var monitoringStopCalls = 0
+        var isMonitoringActive = false
         val cues = mutableListOf<Boolean>()
         var throwOnAction: Throwable? = null
 
         override fun hasPhonePermissions(): Boolean = permissionsGranted
+
+        override fun startMonitoringCallState() {
+            throwOnAction?.let { throw it }
+            monitoringStartCalls++
+            isMonitoringActive = true
+        }
+
+        override fun stopMonitoringCallState() {
+            monitoringStopCalls++
+            isMonitoringActive = false
+        }
 
         override fun isRinging(): Boolean {
             throwOnAction?.let { throw it }
@@ -633,4 +647,101 @@ class HeadGestureAndPostureTest {
                 }
             )
         }
+
+    @Test
+    fun testEnablingCallGesturesEagerlyRegistersAndDisablingOrTeardownUnregistersCallStateCallback() =
+        runTest(StandardTestDispatcher()) {
+            val transport = FakeGesturesTransport()
+            val store = InMemoryGesturesSettingsStore()
+            val callBridge = FakeCallActionBridge(permissionsGranted = false, ringing = false)
+
+            val coordinator = GesturesCoordinator(
+                transport = transport,
+                settingsStore = store,
+                callGestureCoordinator = CallGestureCoordinator(callBridge),
+                notificationBridge = FakeNotificationGestureBridge(),
+                postureAlertBridge = FakePostureAlertBridge(),
+                cameraShutterBridge = FakeCameraShutterBridge(),
+                scope = backgroundScope
+            )
+            runCurrent()
+
+            // Disabled at startup -> callback is not registered
+            assertEquals(0, callBridge.monitoringStartCalls)
+            assertFalse(callBridge.isMonitoringActive)
+
+            // Enabling without permissions does not register yet
+            coordinator.setCallGesturesEnabled(true)
+            runCurrent()
+            assertEquals(0, callBridge.monitoringStartCalls)
+            assertFalse(callBridge.isMonitoringActive)
+
+            // Granting permissions and refreshing eagerly registers before any motion sample arrives
+            callBridge.permissionsGranted = true
+            coordinator.refreshCallMonitoring()
+            assertEquals(1, callBridge.monitoringStartCalls)
+            assertTrue(callBridge.isMonitoringActive)
+
+            // Disabling unregisters cleanly
+            coordinator.setCallGesturesEnabled(false)
+            assertEquals(1, callBridge.monitoringStopCalls)
+            assertFalse(callBridge.isMonitoringActive)
+
+            // Pre-enabled persisted preference registers eagerly on startup and unregisters on shutdown
+            store.callGesturesEnabled = true
+            val startupCoordinator = GesturesCoordinator(
+                transport = transport,
+                settingsStore = store,
+                callGestureCoordinator = CallGestureCoordinator(callBridge),
+                notificationBridge = FakeNotificationGestureBridge(),
+                postureAlertBridge = FakePostureAlertBridge(),
+                cameraShutterBridge = FakeCameraShutterBridge(),
+                scope = backgroundScope
+            )
+            runCurrent()
+            assertEquals(2, callBridge.monitoringStartCalls)
+            assertTrue(callBridge.isMonitoringActive)
+
+            startupCoordinator.shutdown()
+            assertEquals(2, callBridge.monitoringStopCalls)
+            assertFalse(callBridge.isMonitoringActive)
+        }
+
+    @Test
+    fun testPlayToneSchedulesDelayedReleaseInsteadOfImmediateTeardown() {
+        var released = false
+        var startedDurationMs: Int? = null
+        val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
+
+        playToneWithDelayedRelease(
+            accepted = true,
+            startTone = { _, durationMs ->
+                startedDurationMs = durationMs
+                true
+            },
+            releaseTone = { released = true },
+            scheduleDelayed = { delayMs, block -> scheduled += delayMs to block }
+        )
+
+        assertEquals(85, startedDurationMs)
+        assertFalse("ToneGenerator must NOT be released immediately after startTone", released)
+        assertEquals(1, scheduled.size)
+        assertEquals(185L, scheduled.single().first)
+
+        // Executing scheduled release tears down the tone cleanly
+        scheduled.single().second.invoke()
+        assertTrue(released)
+
+        // If startTone returns false, release happens immediately without scheduling
+        var failedToneReleased = false
+        val scheduledOnFail = mutableListOf<Pair<Long, () -> Unit>>()
+        playToneWithDelayedRelease(
+            accepted = false,
+            startTone = { _, _ -> false },
+            releaseTone = { failedToneReleased = true },
+            scheduleDelayed = { delayMs, block -> scheduledOnFail += delayMs to block }
+        )
+        assertTrue(failedToneReleased)
+        assertTrue(scheduledOnFail.isEmpty())
+    }
 }

@@ -116,10 +116,11 @@ fun GesturesScreen(
     var showPhoneRationale by remember { mutableStateOf(false) }
     var showPhonePermanentDenial by remember { mutableStateOf(false) }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, coordinator) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 resumeTick++
+                coordinator.refreshCallMonitoring()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

@@ -20,6 +20,7 @@ import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
 import com.fenix.apods.protocol.rtbuddy.proto.SensorServiceType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -175,6 +176,10 @@ class GesturesCoordinator(
     val uiState: StateFlow<GesturesUiState> = _uiState.asStateFlow()
 
     init {
+        refreshCallMonitoring()
+        scope.coroutineContext[Job]?.invokeOnCompletion {
+            shutdown()
+        }
         observeSnapshot()
         observeEvents()
     }
@@ -185,7 +190,18 @@ class GesturesCoordinator(
         if (!enabled && !_uiState.value.notificationGesturesEnabled) {
             detector.reset()
         }
+        runCatching { callGestureCoordinator.setMonitoringEnabled(enabled) }
         requestSync()
+    }
+
+    fun refreshCallMonitoring() {
+        runCatching {
+            callGestureCoordinator.setMonitoringEnabled(_uiState.value.callGesturesEnabled)
+        }
+    }
+
+    fun shutdown() {
+        runCatching { callGestureCoordinator.setMonitoringEnabled(false) }
     }
 
     fun setNotificationGesturesEnabled(enabled: Boolean) {

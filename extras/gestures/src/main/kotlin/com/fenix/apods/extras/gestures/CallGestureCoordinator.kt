@@ -5,17 +5,20 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.ToneGenerator
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.VibratorManager
 import android.telecom.TelecomManager
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** Testable phone/call control boundary separating [CallGestureCoordinator] from Android framework APIs. */
 interface CallActionBridge {
     fun hasPhonePermissions(): Boolean
+    fun startMonitoringCallState()
+    fun stopMonitoringCallState()
     fun isRinging(): Boolean
     fun acceptRingingCall(): Boolean
     fun endCall(): Boolean
@@ -28,7 +31,9 @@ interface CallActionBridge {
  */
 class AndroidCallActionBridge(context: Context) : CallActionBridge {
     private val appContext = context.applicationContext
-    private val callbackRegistered = AtomicBoolean(false)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val callbackLock = Any()
+    private var activeCallStateCallback: TelephonyCallback? = null
 
     @Volatile
     private var lastObservedCallState: Int = TelephonyManager.CALL_STATE_IDLE
@@ -45,14 +50,55 @@ class AndroidCallActionBridge(context: Context) : CallActionBridge {
         return readPhoneState && answerCalls
     }
 
+    override fun startMonitoringCallState() {
+        val readGranted = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!readGranted) return
+
+        val telephony = appContext.getSystemService(TelephonyManager::class.java) ?: return
+        synchronized(callbackLock) {
+            if (activeCallStateCallback != null) return
+            val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                override fun onCallStateChanged(state: Int) {
+                    lastObservedCallState = state
+                }
+            }
+            try {
+                telephony.registerTelephonyCallback(ContextCompat.getMainExecutor(appContext), callback)
+                activeCallStateCallback = callback
+            } catch (_: SecurityException) {
+                activeCallStateCallback = null
+            } catch (_: Throwable) {
+                activeCallStateCallback = null
+            }
+        }
+    }
+
+    override fun stopMonitoringCallState() {
+        val callback = synchronized(callbackLock) {
+            val current = activeCallStateCallback
+            activeCallStateCallback = null
+            lastObservedCallState = TelephonyManager.CALL_STATE_IDLE
+            current
+        } ?: return
+
+        val telephony = appContext.getSystemService(TelephonyManager::class.java) ?: return
+        runCatching { telephony.unregisterTelephonyCallback(callback) }
+    }
+
     override fun isRinging(): Boolean {
         val readPhoneStateGranted = ContextCompat.checkSelfPermission(
             appContext,
             Manifest.permission.READ_PHONE_STATE
         ) == PackageManager.PERMISSION_GRANTED
-        if (!readPhoneStateGranted) return false
+        if (!readPhoneStateGranted) {
+            stopMonitoringCallState()
+            return false
+        }
 
-        ensureCallStateCallbackRegistered()
+        startMonitoringCallState()
         if (lastObservedCallState == TelephonyManager.CALL_STATE_RINGING) {
             return true
         }
@@ -120,45 +166,50 @@ class AndroidCallActionBridge(context: Context) : CallActionBridge {
         }
         runCatching {
             val tone = ToneGenerator(AudioManager.STREAM_NOTIFICATION, CONFIRMATION_TONE_VOLUME)
-            try {
-                tone.startTone(
-                    if (accepted) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK,
-                    CONFIRMATION_TONE_MS
-                )
-            } finally {
-                tone.release()
-            }
-        }
-    }
-
-    private fun ensureCallStateCallbackRegistered() {
-        if (callbackRegistered.get()) return
-        val readGranted = ContextCompat.checkSelfPermission(
-            appContext,
-            Manifest.permission.READ_PHONE_STATE
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!readGranted) return
-
-        val telephony = appContext.getSystemService(TelephonyManager::class.java) ?: return
-        if (!callbackRegistered.compareAndSet(false, true)) return
-
-        val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
-            override fun onCallStateChanged(state: Int) {
-                lastObservedCallState = state
-            }
-        }
-        try {
-            telephony.registerTelephonyCallback(ContextCompat.getMainExecutor(appContext), callback)
-        } catch (_: SecurityException) {
-            callbackRegistered.set(false)
-        } catch (_: Throwable) {
-            callbackRegistered.set(false)
+            playToneWithDelayedRelease(
+                accepted = accepted,
+                startTone = { toneType, durationMs -> tone.startTone(toneType, durationMs) },
+                releaseTone = { tone.release() },
+                scheduleDelayed = { delayMs, releaseAction ->
+                    if (!mainHandler.postDelayed(releaseAction, delayMs)) {
+                        releaseAction()
+                    }
+                }
+            )
         }
     }
 
     private companion object {
         const val CONFIRMATION_TONE_VOLUME = 35
-        const val CONFIRMATION_TONE_MS = 85
+    }
+}
+
+internal const val CONFIRMATION_TONE_MS: Int = 85
+internal const val CONFIRMATION_TONE_RELEASE_DELAY_MS: Long = CONFIRMATION_TONE_MS + 100L
+
+internal fun playToneWithDelayedRelease(
+    accepted: Boolean,
+    startTone: (toneType: Int, durationMs: Int) -> Boolean,
+    releaseTone: () -> Unit,
+    scheduleDelayed: (delayMs: Long, releaseAction: () -> Unit) -> Unit
+) {
+    val toneType = if (accepted) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK
+    val started = try {
+        startTone(toneType, CONFIRMATION_TONE_MS)
+    } catch (t: Throwable) {
+        runCatching { releaseTone() }
+        throw t
+    }
+    if (!started) {
+        runCatching { releaseTone() }
+        return
+    }
+    try {
+        scheduleDelayed(CONFIRMATION_TONE_RELEASE_DELAY_MS) {
+            runCatching { releaseTone() }
+        }
+    } catch (_: Throwable) {
+        runCatching { releaseTone() }
     }
 }
 
@@ -166,6 +217,21 @@ class AndroidCallActionBridge(context: Context) : CallActionBridge {
 class CallGestureCoordinator(
     private val bridge: CallActionBridge
 ) {
+    @Volatile
+    private var monitoringRequested: Boolean = false
+
+    fun setMonitoringEnabled(enabled: Boolean) {
+        if (enabled && bridge.hasPhonePermissions()) {
+            if (!monitoringRequested) {
+                runCatching { bridge.startMonitoringCallState() }
+                    .onSuccess { monitoringRequested = true }
+            }
+        } else if (monitoringRequested) {
+            monitoringRequested = false
+            runCatching { bridge.stopMonitoringCallState() }
+        }
+    }
+
     fun onHeadGesture(gesture: HeadGesture, enabled: Boolean): Boolean {
         if (!enabled) return false
         if (!bridge.hasPhonePermissions()) return false
