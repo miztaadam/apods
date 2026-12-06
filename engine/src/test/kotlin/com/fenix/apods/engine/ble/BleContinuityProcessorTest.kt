@@ -185,6 +185,39 @@ class BleContinuityProcessorTest {
         runCurrent()
     }
 
+    @Test
+    fun testColdStartCloseRangeOpenCaseRpaBootstrapsUntilIrkIsSaved() {
+        val clock = FakeClock(elapsedMs = 5_000L)
+        val processor = BleContinuityProcessor(clock)
+        processor.targetMacHint = bondedMac
+
+        // Unencrypted open-case AirPods buds ad (lidByte = 0x02 -> bit 3 = 0 -> lidOpen = true, counter = 2).
+        val openCaseAd = byteArrayOf(
+            0x07, 0x09, 0x01,
+            0x27, 0x20,
+            0x00,
+            0x89.toByte(), 0x46,
+            0x02,
+            0x00, 0x00
+        )
+        val closedCaseAd = openCaseAd.copyOf().apply { this[8] = 0x0A }
+
+        // Far away (-75 dBm) or closed case -> ignored during cold start.
+        assertNull(processor.processAdvertisement("71:22:33:44:55:66", openCaseAd, rawRssi = -75))
+        assertNull(processor.processAdvertisement("71:22:33:44:55:66", closedCaseAd, rawRssi = -45))
+
+        // Close range (-50 dBm) open case before any IRK is saved -> bootstraps to targetMacHint!
+        val bootstrapped = processor.processAdvertisement("71:22:33:44:55:66", openCaseAd, rawRssi = -50)
+        assertNotNull(bootstrapped)
+        assertEquals(bondedMac, bootstrapped!!.resolvedMac)
+        assertEquals(true, bootstrapped.ad.lidOpen)
+        assertEquals(2, bootstrapped.ad.lidOpenCounter)
+
+        // Once IRK is saved, unknown RPA is strictly rejected even at -40 dBm.
+        processor.updateKeys(mapOf(bondedMac to (testIrk to testEncKey)))
+        assertNull(processor.processAdvertisement("71:22:33:44:55:66", openCaseAd, rawRssi = -40))
+    }
+
     private fun hex(s: String): ByteArray {
         val clean = s.replace(" ", "")
         return ByteArray(clean.length / 2) { idx ->

@@ -65,6 +65,9 @@ internal class AndroidBleScanDriver(
         val filters = buildContinuityFilters()
         val settings = ScanSettings.Builder()
             .setScanMode(mapScanMode(priority))
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+            .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT)
             .setReportDelay(0L)
             .build()
         scanner.startScan(filters, settings, callback)
@@ -85,14 +88,12 @@ internal class AndroidBleScanDriver(
     }
 
     private fun buildContinuityFilters(): List<ScanFilter> {
-        val mask = byteArrayOf(0xFF.toByte(), 0x00, 0xFF.toByte())
-        val budsFilter = ScanFilter.Builder()
-            .setManufacturerData(ApodsBleScanner.APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x01), mask)
+        // Offload Apple 0x004C filtering in controller hardware without pinning TLV offset 0, so
+        // multi-TLV Continuity packets (where 0x07 follows another TLV) are never silently dropped.
+        val appleContinuityFilter = ScanFilter.Builder()
+            .setManufacturerData(ApodsBleScanner.APPLE_MANUFACTURER_ID, ByteArray(0), ByteArray(0))
             .build()
-        val caseFilter = ScanFilter.Builder()
-            .setManufacturerData(ApodsBleScanner.APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x06), mask)
-            .build()
-        return listOf(budsFilter, caseFilter)
+        return listOf(appleContinuityFilter)
     }
 
     private fun mapScanMode(priority: BleScanPriority): Int = when (priority) {
@@ -156,9 +157,27 @@ class BleContinuityProcessor(
 
         if (matchedMac == null) {
             val hint = targetMacHint?.trim()?.uppercase(Locale.US)
-            if (snapshotKeys.isEmpty() && hint != null && normalizedAddr == hint) {
-                matchedMac = hint
-                matchedEncKey = null
+            if (snapshotKeys.isEmpty() && hint != null) {
+                if (normalizedAddr == hint) {
+                    matchedMac = hint
+                    matchedEncKey = null
+                } else if (rawRssi >= COLD_START_PROXIMITY_RSSI_DBM) {
+                    // Before the very first AACP session saves the 16-byte IRK, AirPods advertise
+                    // using a rotating RPA. Allow close-range open-case AirPods buds ads to bootstrap
+                    // the first auto-connect; strict IRK verification takes over once keys are saved.
+                    val candidate = BleContinuityParser.parseBudsAd(manufacturerData, null, nowMs)
+                    if (candidate != null && candidate.lidOpen == true) {
+                        val smoothedRssi = smoothRssi(hint, rawRssi, nowMs)
+                        return ParsedBleAd(
+                            resolvedMac = hint,
+                            ad = candidate,
+                            smoothedRssiDbm = smoothedRssi
+                        )
+                    }
+                    return null
+                } else {
+                    return null
+                }
             } else {
                 return null
             }
@@ -196,6 +215,7 @@ class BleContinuityProcessor(
     companion object {
         const val RSSI_EMA_ALPHA: Float = 0.3f
         private const val RSSI_RESET_GAP_MS: Long = 15_000L
+        private const val COLD_START_PROXIMITY_RSSI_DBM: Int = -62
     }
 }
 
@@ -233,7 +253,7 @@ class ApodsBleScanner internal constructor(
 
     private var scanDesired: Boolean = false
     private var scanActive: Boolean = false
-    private var priority: BleScanPriority = BleScanPriority.LOW_POWER
+    private var priority: BleScanPriority = BleScanPriority.BALANCED
     private var activePriority: BleScanPriority? = null
     private var retryJob: Job? = null
     private var tickJob: Job? = null

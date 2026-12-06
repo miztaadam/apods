@@ -239,12 +239,17 @@ class ApodsStateReconcilerTest {
         reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", lidOpenAd, -46)
         assertTrue(effects.isEmpty())
 
-        // 3. Lid closes then re-opens within 8000ms cooldown -> debounced.
+        // 3. Lid closes then re-opens within 8000ms popup cooldown (> 2000ms autoConnectCooldownMs):
+        // popup stays debounced, while auto-connect fires immediately!
         clock.elapsedMs = 12_000L
         reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", lidClosedAd, -47)
         clock.elapsedMs = 14_000L
         reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", lidOpenAd, -46)
-        assertTrue(effects.isEmpty())
+        assertEquals(
+            listOf(ReconcilerEffect.TriggerAutoConnect("AA:BB:CC:DD:EE:FF", "lid_open")),
+            effects
+        )
+        effects.clear()
 
         // 4. Close lid, suppress handoff, advance past cooldown, re-open -> suppressed.
         clock.elapsedMs = 15_000L
@@ -512,12 +517,12 @@ class ApodsStateReconcilerTest {
         reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", lidOpenAd, -45)
         assertEquals(2, effects.size)
 
-        // Close lid, then within 8s cooldown re-open lid AND place left bud in ear simultaneously.
+        // Close lid, then within 2s autoConnect cooldown re-open lid AND place left bud in ear simultaneously -> ear_detected still fires.
         effects.clear()
-        clock.elapsedMs = 11_000L
+        clock.elapsedMs = 10_800L
         reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", lidOpenAd.copy(lidOpen = false), -45)
 
-        clock.elapsedMs = 13_000L
+        clock.elapsedMs = 11_500L
         reconciler.onBleAdvertisement(
             "AA:BB:CC:DD:EE:FF",
             lidOpenAd.copy(lidOpen = true, leftInEar = true),
@@ -527,6 +532,89 @@ class ApodsStateReconcilerTest {
             listOf(ReconcilerEffect.TriggerAutoConnect("AA:BB:CC:DD:EE:FF", "ear_detected")),
             effects
         )
+
+        job.cancel()
+    }
+
+    @Test
+    fun testLidOpenCounterIncrementDisconnectResetOpenRetryAndManualSuppress() = runTest {
+        val clock = FakeMonotonicClock(elapsedMs = 10_000L)
+        val reconciler = ApodsStateReconciler(
+            clock = clock,
+            bleStaleTimeoutMs = 5_000L,
+            lidPopupCooldownMs = 8_000L,
+            autoConnectCooldownMs = 2_000L,
+            lidOpenRetryIntervalMs = 4_000L
+        )
+        reconciler.setTargetDevice("AA:BB:CC:DD:EE:FF", "Alex's Pro 3")
+
+        val effects = mutableListOf<ReconcilerEffect>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            reconciler.effects.collect { effects.add(it) }
+        }
+
+        val adCounter1 = BleAdResult(
+            batteries = emptyList(),
+            leftInEar = false,
+            rightInEar = false,
+            lidOpen = true,
+            primaryIsLeft = true,
+            modelId = 0x2027,
+            source = DataSource.BLE_BUDS,
+            lidOpenCounter = 1
+        )
+
+        // Initial open -> popup + auto-connect.
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter1, -45)
+        assertEquals(2, effects.size)
+        effects.clear()
+
+        // Missed closed-case packet: current.lidOpen is still true, but lidOpenCounter increments 1 -> 2 after 2.5s!
+        clock.elapsedMs = 12_500L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter1.copy(lidOpenCounter = 2), -45)
+        assertEquals(
+            listOf(ReconcilerEffect.TriggerAutoConnect("AA:BB:CC:DD:EE:FF", "lid_open")),
+            effects
+        )
+        effects.clear()
+
+        // Open-lid retry after 4s while still disconnected (attempts 2 and 3), then capped at 3.
+        clock.elapsedMs = 16_600L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter1.copy(lidOpenCounter = 2), -45)
+        assertEquals(
+            listOf(ReconcilerEffect.TriggerAutoConnect("AA:BB:CC:DD:EE:FF", "lid_open")),
+            effects
+        )
+        effects.clear()
+
+        clock.elapsedMs = 20_700L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter1.copy(lidOpenCounter = 2), -45)
+        assertEquals(
+            listOf(ReconcilerEffect.TriggerAutoConnect("AA:BB:CC:DD:EE:FF", "lid_open")),
+            effects
+        )
+        effects.clear()
+
+        // 4th attempt while lid stayed open without counter change or disconnect -> capped.
+        clock.elapsedMs = 25_000L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter1.copy(lidOpenCounter = 2), -45)
+        assertTrue(effects.isEmpty())
+
+        // Disconnect resets lidOpen = false and attempt counter -> reopening 2.1s later triggers cleanly!
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+        assertFalse(reconciler.snapshot.value.lidOpen)
+        clock.elapsedMs = 27_200L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter1.copy(lidOpenCounter = 2), -45)
+        assertEquals(2, effects.size)
+        assertTrue(effects[1] is ReconcilerEffect.TriggerAutoConnect)
+        effects.clear()
+
+        // Explicit manual disconnect suppresses auto-connect for 10s even if lid is open.
+        reconciler.suppressAutoConnectFor(10_000L)
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+        clock.elapsedMs = 30_000L
+        reconciler.onBleAdvertisement("AA:BB:CC:DD:EE:FF", adCounter1.copy(lidOpenCounter = 3), -44)
+        assertTrue(effects.isEmpty())
 
         job.cancel()
     }

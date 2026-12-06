@@ -79,10 +79,16 @@ sealed interface ReconcilerEffect {
 class ApodsStateReconciler(
     private val clock: MonotonicClock,
     private val bleStaleTimeoutMs: Long = 5_000L,
-    private val lidPopupCooldownMs: Long = 8_000L
+    private val lidPopupCooldownMs: Long = 8_000L,
+    private val autoConnectCooldownMs: Long = 2_000L,
+    private val lidOpenRetryIntervalMs: Long = 4_000L
 ) {
     private val lock = Any()
     private var lastLidPopupElapsedMs: Long? = null
+    private var lastAutoConnectElapsedMs: Long? = null
+    private var lastLidOpenCounter: Int? = null
+    private var openLidAutoConnectAttempts: Int = 0
+    private var manualDisconnectUntilElapsedMs: Long = 0L
     private var lastAacpEarPlacement: Pair<EarPlacement, EarPlacement>? = null
 
     private val _snapshot = MutableStateFlow(ApodsSnapshot())
@@ -100,14 +106,32 @@ class ApodsStateReconciler(
             } else {
                 current.conversationSpeakingLevel
             }
+            val nextLidOpen = if (phase == ConnectionPhase.DISCONNECTED) false else current.lidOpen
+            if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.READY) {
+                openLidAutoConnectAttempts = 0
+            }
             if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.CONNECTING_AACP) {
                 lastAacpEarPlacement = null
             }
             _snapshot.value = current.copy(
                 connectionPhase = phase,
+                lidOpen = nextLidOpen,
                 pendingListeningMode = clearedPending,
                 conversationSpeakingLevel = nextConversationLevel
             )
+        }
+    }
+
+    /**
+     * Suppresses BLE-triggered auto-connect briefly after an explicit user Disconnect action so
+     * an open case does not immediately bounce back to connected.
+     */
+    fun suppressAutoConnectFor(durationMs: Long) {
+        synchronized(lock) {
+            val targetUntil = clock.elapsedRealtimeMs() + durationMs.coerceAtLeast(0L)
+            if (targetUntil > manualDisconnectUntilElapsedMs) {
+                manualDisconnectUntilElapsedMs = targetUntil
+            }
         }
     }
 
@@ -245,10 +269,22 @@ class ApodsStateReconciler(
             )
             _snapshot.value = updated
 
-            val lidRisingEdge = !current.lidOpen && (ad.lidOpen == true)
+            val lidCounterChanged = ad.lidOpen == true &&
+                ad.lidOpenCounter != null &&
+                lastLidOpenCounter != null &&
+                ad.lidOpenCounter != lastLidOpenCounter
+            if (ad.lidOpenCounter != null) {
+                lastLidOpenCounter = ad.lidOpenCounter
+            }
+            if (ad.lidOpen == false) {
+                openLidAutoConnectAttempts = 0
+            }
+
+            val lidRisingEdge = (!current.lidOpen && ad.lidOpen == true) || lidCounterChanged
             val canAutoConnect = !isConnectingOrReady &&
                 current.connectionPhase != ConnectionPhase.RECONNECTING &&
-                !current.isHandoffSuppressed
+                !current.isHandoffSuppressed &&
+                nowMs >= manualDisconnectUntilElapsedMs
 
             val freshInEar = canAutoConnect &&
                 ((ad.leftInEar == true && current.leftPlacement != EarPlacement.IN_EAR) ||
@@ -256,15 +292,30 @@ class ApodsStateReconciler(
 
             var triggeredAutoConnect = false
             if (lidRisingEdge && canAutoConnect) {
+                openLidAutoConnectAttempts = 0
                 val lastPopup = lastLidPopupElapsedMs
                 if (lastPopup == null || (nowMs - lastPopup) >= lidPopupCooldownMs) {
                     lastLidPopupElapsedMs = nowMs
                     effectsToEmit.add(ReconcilerEffect.ShowCasePopup(updated))
+                }
+                val lastAuto = lastAutoConnectElapsedMs
+                if (lastAuto == null || (nowMs - lastAuto) >= autoConnectCooldownMs) {
+                    lastAutoConnectElapsedMs = nowMs
+                    openLidAutoConnectAttempts = 1
+                    effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_LID_OPEN))
+                    triggeredAutoConnect = true
+                }
+            } else if (ad.lidOpen == true && canAutoConnect && openLidAutoConnectAttempts in 1 until MAX_OPEN_LID_AUTO_CONNECT_ATTEMPTS) {
+                val lastAuto = lastAutoConnectElapsedMs
+                if (lastAuto == null || (nowMs - lastAuto) >= lidOpenRetryIntervalMs) {
+                    lastAutoConnectElapsedMs = nowMs
+                    openLidAutoConnectAttempts++
                     effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_LID_OPEN))
                     triggeredAutoConnect = true
                 }
             }
             if (!triggeredAutoConnect && freshInEar) {
+                lastAutoConnectElapsedMs = nowMs
                 effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_EAR_DETECTED))
             }
         }
@@ -288,6 +339,7 @@ class ApodsStateReconciler(
                     bleRssiDbm = null,
                     connectionPhase = nextPhase
                 )
+                openLidAutoConnectAttempts = 0
             }
         }
     }
@@ -423,6 +475,7 @@ class ApodsStateReconciler(
     private companion object {
         const val EFFECTS_BUFFER_CAPACITY = 64
         const val DEFAULT_CONVERSATION_IDLE_LEVEL = 9
+        const val MAX_OPEN_LID_AUTO_CONNECT_ATTEMPTS = 3
         const val REASON_LID_OPEN = "lid_open"
         const val REASON_EAR_DETECTED = "ear_detected"
     }

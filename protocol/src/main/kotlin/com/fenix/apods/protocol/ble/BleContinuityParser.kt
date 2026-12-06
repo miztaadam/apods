@@ -13,7 +13,8 @@ data class BleAdResult(
     val lidOpen: Boolean?,
     val primaryIsLeft: Boolean?,
     val modelId: Int?,
-    val source: DataSource
+    val source: DataSource,
+    val lidOpenCounter: Int? = null
 )
 
 /** Parser for Apple Continuity (`0x004C`) earbuds (`0x01`) and closed-case (`0x06`) BLE advertisements. */
@@ -52,7 +53,9 @@ object BleContinuityParser {
         val secondaryInEar = (status and 0x08) != 0
         val leftInEar = if (primaryIsLeft) primaryInEar else secondaryInEar
         val rightInEar = if (primaryIsLeft) secondaryInEar else primaryInEar
-        val lidOpen = (chunk[8].toInt() and 0x08) == 0
+        val lidByte = chunk[8].toInt() and 0xFF
+        val lidOpen = (lidByte and 0x08) == 0
+        val lidOpenCounter = lidByte and 0x07
 
         val batteries = if (encKey != null && encKey.size == 16 && chunk.size >= ENCRYPTED_BUDS_CHUNK_SIZE) {
             parseEncryptedBudsBatteries(chunk, encKey, primaryIsLeft, nowElapsedMs)
@@ -67,7 +70,8 @@ object BleContinuityParser {
             lidOpen = lidOpen,
             primaryIsLeft = primaryIsLeft,
             modelId = modelId,
-            source = DataSource.BLE_BUDS
+            source = DataSource.BLE_BUDS,
+            lidOpenCounter = lidOpenCounter
         )
     }
 

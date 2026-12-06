@@ -158,6 +158,12 @@ class ApodsEngine private constructor(
 
     private val handoffSuppressionLock = Any()
     private var handoffSuppressionJob: Job? = null
+    private val scanPriorityLock = Any()
+    private var radarHighPriorityRequested: Boolean = false
+    private var presenceBoostActive: Boolean = false
+    private var presenceBoostJob: Job? = null
+    private val autoConnectLock = Any()
+    private var autoConnectJob: Job? = null
     private var pendingCdmCallback: ((Boolean) -> Unit)? = null
     private var pendingCdmLifecycleCleanup: (() -> Unit)? = null
     private val listeningModeRequestSeq = AtomicLong(0L)
@@ -184,12 +190,17 @@ class ApodsEngine private constructor(
             setTargetFromDevice(target)
         }
         bleScanner.setTargetMacHint(reconciler.snapshot.value.targetMac)
-        bleScanner.startScan()
+        bleScanner.startScan(computeDesiredScanPriority())
         ensureCdmPresenceObservation()
         syncConnectedA2dpIfNeeded()
     }
 
     fun stopMonitoring() {
+        synchronized(scanPriorityLock) {
+            presenceBoostJob?.cancel()
+            presenceBoostJob = null
+            presenceBoostActive = false
+        }
         bleScanner.stopScan()
     }
 
@@ -198,14 +209,21 @@ class ApodsEngine private constructor(
     }
 
     fun setBleScanHighPriority(highPriority: Boolean) {
-        setScanPriority(
-            if (highPriority) BleScanPriority.HIGH_ACCURACY else BleScanPriority.LOW_POWER
-        )
+        val desired = synchronized(scanPriorityLock) {
+            radarHighPriorityRequested = highPriority
+            computeDesiredScanPriorityLocked()
+        }
+        bleScanner.setPriority(desired)
     }
 
     suspend fun connect(): ProfileResult = connectInternal(preferredMac = reconciler.snapshot.value.targetMac)
 
     suspend fun disconnect(): ProfileResult = connectMutex.withLock {
+        reconciler.suppressAutoConnectFor(MANUAL_DISCONNECT_SUPPRESS_MS)
+        synchronized(autoConnectLock) {
+            autoConnectJob?.cancel()
+            autoConnectJob = null
+        }
         stateMachine.disconnect()
         earController.reset()
         val device = findTargetAirPodsDevice(reconciler.snapshot.value.targetMac)
@@ -512,6 +530,8 @@ class ApodsEngine private constructor(
         if (stateMachine.connectionPhase.value == ConnectionPhase.DISCONNECTED) {
             stateMachine.onBleNearby()
         }
+        triggerPresenceScanBoost()
+        syncConnectedA2dpIfNeeded()
     }
 
     internal fun onCompanionDeviceDisappeared(macAddress: String?) {
@@ -623,6 +643,7 @@ class ApodsEngine private constructor(
         engineScope.launch {
             stateMachine.connectionPhase.collect { phase ->
                 reconciler.onConnectionPhaseChanged(phase)
+                bleScanner.setPriority(computeDesiredScanPriority())
                 when (phase) {
                     ConnectionPhase.DISCONNECTED -> earController.reset()
                     ConnectionPhase.READY -> rawGestureCoordinator.syncCurrent()
@@ -676,9 +697,7 @@ class ApodsEngine private constructor(
 
                     is ReconcilerEffect.TriggerAutoConnect -> {
                         if (autoConnectEnabled && !reconciler.snapshot.value.isHandoffSuppressed) {
-                            launch {
-                                connectInternal(preferredMac = effect.mac)
-                            }
+                            launchAutoConnectWithRetry(effect.mac, effect.reason)
                         }
                     }
 
@@ -921,9 +940,82 @@ class ApodsEngine private constructor(
         }
     }
 
+    private fun computeDesiredScanPriority(): BleScanPriority =
+        synchronized(scanPriorityLock) { computeDesiredScanPriorityLocked() }
+
+    private fun computeDesiredScanPriorityLocked(): BleScanPriority = when {
+        radarHighPriorityRequested || presenceBoostActive -> BleScanPriority.HIGH_ACCURACY
+        stateMachine.connectionPhase.value == ConnectionPhase.READY -> BleScanPriority.LOW_POWER
+        else -> BleScanPriority.BALANCED
+    }
+
+    private fun triggerPresenceScanBoost() {
+        val desired: BleScanPriority
+        synchronized(scanPriorityLock) {
+            presenceBoostActive = true
+            presenceBoostJob?.cancel()
+            lateinit var thisJob: Job
+            thisJob = engineScope.launch(start = CoroutineStart.LAZY) {
+                delay(CDM_PRESENCE_BOOST_MS)
+                val nextPriority = synchronized(scanPriorityLock) {
+                    if (presenceBoostJob === thisJob) {
+                        presenceBoostJob = null
+                        presenceBoostActive = false
+                    }
+                    computeDesiredScanPriorityLocked()
+                }
+                bleScanner.setPriority(nextPriority)
+            }
+            presenceBoostJob = thisJob
+            desired = computeDesiredScanPriorityLocked()
+            thisJob.start()
+        }
+        bleScanner.startScan(desired)
+    }
+
+    private fun launchAutoConnectWithRetry(mac: String, reason: String) {
+        synchronized(autoConnectLock) {
+            if (autoConnectJob?.isActive == true) return
+            lateinit var thisJob: Job
+            thisJob = engineScope.launch(start = CoroutineStart.LAZY) {
+                try {
+                    val first = connectInternal(preferredMac = mac)
+                    if (first is ProfileResult.Failed &&
+                        autoConnectEnabled &&
+                        !reconciler.snapshot.value.isHandoffSuppressed
+                    ) {
+                        // AirPods BLE 0x07 lid-open fires ~100ms before Classic BR/EDR finishes
+                        // waking up; retry once after a short settle delay if still open/in-ear.
+                        delay(AUTO_CONNECT_WAKEUP_RETRY_MS)
+                        val snap = reconciler.snapshot.value
+                        val stillEligible = autoConnectEnabled &&
+                            !snap.isHandoffSuppressed &&
+                            (snap.connectionPhase == ConnectionPhase.DISCONNECTED ||
+                                snap.connectionPhase == ConnectionPhase.BLE_NEARBY) &&
+                            (snap.lidOpen || reason == "ear_detected")
+                        if (stillEligible) {
+                            connectInternal(preferredMac = mac)
+                        }
+                    }
+                } finally {
+                    synchronized(autoConnectLock) {
+                        if (autoConnectJob === thisJob) {
+                            autoConnectJob = null
+                        }
+                    }
+                }
+            }
+            autoConnectJob = thisJob
+            thisJob.start()
+        }
+    }
+
     companion object {
         const val CDM_ASSOCIATION_REQUEST_CODE: Int = 9401
         private const val HANDOFF_SUPPRESSION_COOLDOWN_MS: Long = 15_000L
+        private const val MANUAL_DISCONNECT_SUPPRESS_MS: Long = 10_000L
+        private const val CDM_PRESENCE_BOOST_MS: Long = 8_000L
+        private const val AUTO_CONNECT_WAKEUP_RETRY_MS: Long = 1_200L
 
         @Volatile
         private var instance: ApodsEngine? = null
