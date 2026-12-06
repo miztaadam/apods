@@ -39,6 +39,8 @@ import com.fenix.apods.MainActivity
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.protocol.model.BatteryReading
+import com.fenix.apods.protocol.model.ChargeStatus
 import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.ui.components.modeLabel
 
@@ -115,7 +117,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                 .fillMaxSize()
                 .background(CtrlSurfaceColor)
                 .cornerRadius(23.dp)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
@@ -135,14 +137,14 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                     modifier = GlanceModifier.defaultWeight()
                 )
                 Spacer(modifier = GlanceModifier.width(8.dp))
-                WidgetBatteryCell("L", snapshot.leftBattery)
+                ControlBatteryChip("L", snapshot.leftBattery)
                 Spacer(modifier = GlanceModifier.width(10.dp))
-                WidgetBatteryCell("R", snapshot.rightBattery)
+                ControlBatteryChip("R", snapshot.rightBattery)
                 Spacer(modifier = GlanceModifier.width(10.dp))
-                WidgetBatteryCell("Case", snapshot.caseBattery)
+                ControlBatteryChip("Case", snapshot.caseBattery, isLastKnown = snapshot.caseBatteryIsLastKnown)
             }
 
-            Spacer(modifier = GlanceModifier.height(6.dp))
+            Spacer(modifier = GlanceModifier.height(4.dp))
 
             if (isReady) {
                 val modes = buildList {
@@ -183,7 +185,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                                         actionParametersOf(PARAM_MODE_BYTE to mode.wireByte.toInt())
                                     )
                                 )
-                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                                .padding(vertical = 3.dp, horizontal = 4.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -216,7 +218,7 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                             .background(if (isBusy) CtrlPendingBg else CtrlAccentBlue)
                             .cornerRadius(14.dp)
                             .clickable(actionRunCallback<ConnectGlanceAction>())
-                            .padding(vertical = 7.dp),
+                            .padding(vertical = 4.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -231,5 +233,36 @@ private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
                 }
             }
         }
+    }
+}
+
+/**
+ * Single-line "L 79%" battery readout. The stacked label-over-value cell the 2x1 battery widget
+ * uses is too tall here: it pushed the mode pills out of a one-row widget and clipped their labels.
+ */
+@Composable
+private fun ControlBatteryChip(label: String, reading: BatteryReading?, isLastKnown: Boolean = false) {
+    val value = reading?.let {
+        "${it.level}%" + if (it.status == ChargeStatus.CHARGING) "⚡" else ""
+    } ?: "—"
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = label,
+            style = TextStyle(
+                color = ColorProvider(CtrlTextMuted),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium
+            )
+        )
+        Spacer(modifier = GlanceModifier.width(3.dp))
+        Text(
+            text = value,
+            style = TextStyle(
+                color = ColorProvider(if (isLastKnown) CtrlTextMuted else CtrlTextPrimary),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold
+            ),
+            maxLines = 1
+        )
     }
 }

@@ -39,6 +39,8 @@ data class ApodsSnapshot(
     val leftBattery: BatteryReading? = null,
     val rightBattery: BatteryReading? = null,
     val caseBattery: BatteryReading? = null,
+    /** True when [caseBattery] is an earlier reading kept because the case stopped reporting (closed, out of range, or restored after an app restart). */
+    val caseBatteryIsLastKnown: Boolean = false,
     val lidOpen: Boolean = false,
     val leftPlacement: EarPlacement = EarPlacement.IN_CASE,
     val rightPlacement: EarPlacement = EarPlacement.IN_CASE,
@@ -167,10 +169,17 @@ class ApodsStateReconciler(
             val next = when (event) {
                 is AacpEvent.BatteryInfo -> {
                     val byComp = event.readings.associateBy { it.component }
+                    val incomingCase = byComp[PodComponent.CASE]
+                    val nextCase = mergeAacpBattery(current.caseBattery, incomingCase)
                     current.copy(
                         leftBattery = mergeAacpBattery(current.leftBattery, byComp[PodComponent.LEFT]),
                         rightBattery = mergeAacpBattery(current.rightBattery, byComp[PodComponent.RIGHT]),
-                        caseBattery = mergeAacpBattery(current.caseBattery, byComp[PodComponent.CASE])
+                        caseBattery = nextCase,
+                        caseBatteryIsLastKnown = when {
+                            incomingCase == null -> current.caseBatteryIsLastKnown
+                            nextCase !== incomingCase -> nextCase != null
+                            else -> false
+                        }
                     )
                 }
 
@@ -258,7 +267,8 @@ class ApodsStateReconciler(
             val nextCaseBattery = when {
                 bleCase == null -> current.caseBattery
                 !isReady -> bleCase
-                current.caseBattery == null || current.caseBattery.source != DataSource.AACP -> bleCase
+                current.caseBattery == null || current.caseBatteryIsLastKnown ||
+                    current.caseBattery.source != DataSource.AACP -> bleCase
                 else -> current.caseBattery
             }
 
@@ -286,6 +296,7 @@ class ApodsStateReconciler(
                 leftBattery = nextLeftBattery,
                 rightBattery = nextRightBattery,
                 caseBattery = nextCaseBattery,
+                caseBatteryIsLastKnown = if (nextCaseBattery !== current.caseBattery) false else current.caseBatteryIsLastKnown,
                 lidOpen = nextLidOpen,
                 leftPlacement = nextLeftPlacement,
                 rightPlacement = nextRightPlacement,
@@ -348,6 +359,19 @@ class ApodsStateReconciler(
         }
         for (effect in effectsToEmit) {
             _effects.tryEmit(effect)
+        }
+    }
+
+    /**
+     * Restores a case reading saved before the app last stopped, marked as last known. Ignored once a
+     * live case reading has arrived.
+     */
+    fun seedLastKnownCaseBattery(reading: BatteryReading) {
+        synchronized(lock) {
+            val current = _snapshot.value
+            if (current.caseBattery == null) {
+                _snapshot.value = current.copy(caseBattery = reading, caseBatteryIsLastKnown = true)
+            }
         }
     }
 

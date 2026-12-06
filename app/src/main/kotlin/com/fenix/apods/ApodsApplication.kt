@@ -300,6 +300,7 @@ class ApodsApplication : Application() {
         val rightCharge: ChargeStatus?,
         val caseLevel: Int?,
         val caseCharge: ChargeStatus?,
+        val caseLastKnown: Boolean,
         val mode: ListeningMode,
         val pendingMode: ListeningMode?,
         val allowOff: Boolean
@@ -314,6 +315,7 @@ class ApodsApplication : Application() {
                 rightCharge = s.rightBattery?.status,
                 caseLevel = s.caseBattery?.level,
                 caseCharge = s.caseBattery?.status,
+                caseLastKnown = s.caseBatteryIsLastKnown,
                 mode = s.listeningMode,
                 pendingMode = s.pendingListeningMode,
                 allowOff = s.allowOffMode

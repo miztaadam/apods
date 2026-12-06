@@ -48,10 +48,14 @@ import com.fenix.apods.protocol.aacp.AacpEvent
 import com.fenix.apods.protocol.aacp.AacpOpcodes
 import com.fenix.apods.protocol.aacp.AacpPacketCodec
 import com.fenix.apods.protocol.aacp.MicrophoneFrameParser
+import com.fenix.apods.protocol.model.BatteryReading
+import com.fenix.apods.protocol.model.ChargeStatus
 import com.fenix.apods.protocol.model.ControlId
+import com.fenix.apods.protocol.model.DataSource
 import com.fenix.apods.protocol.model.CustomEq
 import com.fenix.apods.protocol.model.HeadphoneAccommodation
 import com.fenix.apods.protocol.model.ListeningMode
+import com.fenix.apods.protocol.model.PodComponent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -59,6 +63,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -176,10 +183,16 @@ class ApodsEngine private constructor(
     private val listeningModeRequestSeq = AtomicLong(0L)
     private val lastEarResyncElapsedMs = AtomicLong(Long.MIN_VALUE)
 
+    private val lastKnownPrefs by lazy {
+        application.getSharedPreferences(LAST_KNOWN_PREFS, Context.MODE_PRIVATE)
+    }
+
     init {
         HiddenApiBridge.ensureExemptions()
         observeStateMachine()
         observeReconcilerEffects()
+        restoreLastKnownCaseBattery()
+        persistLiveCaseBattery()
         engineScope.launch {
             try {
                 bleScanner.refreshKeys()
@@ -189,6 +202,43 @@ class ApodsEngine private constructor(
                 // KeyStore/DataStore unavailable during cold start; retry on next scan/event.
             }
             syncInitialBondedTarget()
+        }
+    }
+
+    /**
+     * The case only reports its battery while open or charging, and the in-memory snapshot is lost
+     * whenever the app process restarts. Restore the last live case reading so the UI can show it
+     * as last known instead of a blank.
+     */
+    private fun restoreLastKnownCaseBattery() {
+        val level = lastKnownPrefs.getInt(KEY_CASE_LEVEL, -1)
+        if (level !in 0..100) return
+        val status = ChargeStatus.entries.firstOrNull {
+            it.name == lastKnownPrefs.getString(KEY_CASE_STATUS, null)
+        } ?: ChargeStatus.UNKNOWN
+        reconciler.seedLastKnownCaseBattery(
+            BatteryReading(
+                component = PodComponent.CASE,
+                level = level,
+                status = status,
+                source = DataSource.AACP,
+                timestampElapsedMs = monotonicClock.elapsedRealtimeMs()
+            )
+        )
+    }
+
+    private fun persistLiveCaseBattery() {
+        engineScope.launch {
+            reconciler.snapshot
+                .map { s -> s.caseBattery?.takeIf { !s.caseBatteryIsLastKnown } }
+                .filterNotNull()
+                .distinctUntilChanged { a, b -> a.level == b.level && a.status == b.status }
+                .collect { reading ->
+                    lastKnownPrefs.edit()
+                        .putInt(KEY_CASE_LEVEL, reading.level)
+                        .putString(KEY_CASE_STATUS, reading.status.name)
+                        .apply()
+                }
         }
     }
 
@@ -1239,6 +1289,9 @@ class ApodsEngine private constructor(
     }
 
     companion object {
+        private const val LAST_KNOWN_PREFS = "apods_last_known"
+        private const val KEY_CASE_LEVEL = "case_level"
+        private const val KEY_CASE_STATUS = "case_status"
         const val CDM_ASSOCIATION_REQUEST_CODE: Int = 9401
         private const val AUTO_CONNECT_TAG: String = "ApodsAutoConnect"
         private const val REASON_ACL_CONNECTED: String = "acl_connected"

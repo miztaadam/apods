@@ -48,3 +48,11 @@
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
 -dontwarn javax.annotation.**
+
+# WorkManager instantiates input mergers and workers by reflection. Without these rules R8 strips
+# OverwritingInputMerger's no-arg constructor, every Glance widget session job fails at once, and
+# home-screen widgets show "An error occurred when loading widget".
+-keep class * extends androidx.work.InputMerger { public <init>(); }
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}

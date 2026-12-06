@@ -133,7 +133,12 @@ private fun BatteryWidgetContent(snapshot: ApodsSnapshot) {
             ) {
                 WidgetBatteryCell("L", snapshot.leftBattery, GlanceModifier.defaultWeight())
                 WidgetBatteryCell("R", snapshot.rightBattery, GlanceModifier.defaultWeight())
-                WidgetBatteryCell("Case", snapshot.caseBattery, GlanceModifier.defaultWeight())
+                WidgetBatteryCell(
+                    "Case",
+                    snapshot.caseBattery,
+                    GlanceModifier.defaultWeight(),
+                    isLastKnown = snapshot.caseBatteryIsLastKnown
+                )
             }
         }
     }
@@ -144,6 +149,8 @@ internal fun WidgetBatteryCell(
     label: String,
     reading: BatteryReading?,
     modifier: GlanceModifier = GlanceModifier
+,
+    isLastKnown: Boolean = false
 ) {
     val value = if (reading != null) {
         val bolt = if (reading.status == ChargeStatus.CHARGING) "⚡" else ""
@@ -152,7 +159,7 @@ internal fun WidgetBatteryCell(
         "—"
     }
     val valueColor = when {
-        reading == null -> WidgetTextMuted
+        reading == null || isLastKnown -> WidgetTextMuted
         reading.status == ChargeStatus.CHARGING -> WidgetReadyGreen
         reading.level <= 10 -> WidgetErrorRed
         reading.level <= 25 -> WidgetWarningAmber

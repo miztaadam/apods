@@ -1,4 +1,5 @@
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/glance_default_loading_layout"
     android:description="@string/battery_widget_description"
     android:minWidth="110dp"
     android:minHeight="40dp"

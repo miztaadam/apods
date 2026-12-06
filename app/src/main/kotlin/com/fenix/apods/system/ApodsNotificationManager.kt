@@ -112,7 +112,10 @@ object ApodsNotificationManager : ApodsNotificationBridge {
         val parts = ArrayList<String>(4)
         snapshot.leftBattery?.let { parts.add(formatBattery("L", it)) }
         snapshot.rightBattery?.let { parts.add(formatBattery("R", it)) }
-        snapshot.caseBattery?.let { parts.add(formatBattery("Case", it)) }
+        snapshot.caseBattery?.let {
+            val case = formatBattery("Case", it)
+            parts.add(if (snapshot.caseBatteryIsLastKnown) "$case (last known)" else case)
+        }
 
         val pendingMode = snapshot.pendingListeningMode
         val modeSegment = when {

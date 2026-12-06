@@ -73,7 +73,9 @@ internal object DefaultApodsNotificationBridge : ApodsNotificationBridge {
         val parts = ArrayList<String>(4)
         snapshot.leftBattery?.let { parts.add("L ${it.level}%") }
         snapshot.rightBattery?.let { parts.add("R ${it.level}%") }
-        snapshot.caseBattery?.let { parts.add("Case ${it.level}%") }
+        snapshot.caseBattery?.let {
+            parts.add(if (snapshot.caseBatteryIsLastKnown) "Case ${it.level}% (last known)" else "Case ${it.level}%")
+        }
         if (parts.isNotEmpty()) {
             return "${parts.joinToString(" · ")} · ${snapshot.listeningMode.name}"
         }
@@ -276,6 +278,7 @@ class ApodsForegroundService : Service() {
         val leftCharge: ChargeStatus?,
         val rightCharge: ChargeStatus?,
         val caseCharge: ChargeStatus?,
+        val caseLastKnown: Boolean,
         val mode: String,
         val pendingMode: String?,
         val allowOffMode: Boolean
@@ -290,6 +293,7 @@ class ApodsForegroundService : Service() {
                 leftCharge = s.leftBattery?.status,
                 rightCharge = s.rightBattery?.status,
                 caseCharge = s.caseBattery?.status,
+                caseLastKnown = s.caseBatteryIsLastKnown,
                 mode = s.listeningMode.name,
                 pendingMode = s.pendingListeningMode?.name,
                 allowOffMode = s.allowOffMode

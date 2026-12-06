@@ -36,6 +36,61 @@ class ApodsStateReconcilerTest {
         override fun elapsedRealtimeMs(): Long = elapsedMs
     }
 
+    private fun aacpBatteries(left: Int, right: Int, case: BatteryReading): AacpEvent.BatteryInfo =
+        AacpEvent.BatteryInfo(
+            readings = listOf(
+                BatteryReading(PodComponent.LEFT, left, ChargeStatus.DISCHARGING, DataSource.AACP, 1_000L),
+                BatteryReading(PodComponent.RIGHT, right, ChargeStatus.DISCHARGING, DataSource.AACP, 1_000L),
+                case
+            ),
+            primaryIsLeft = true
+        )
+
+    private fun caseReading(level: Int, status: ChargeStatus) =
+        BatteryReading(PodComponent.CASE, level, status, DataSource.AACP, 1_000L)
+
+    @Test
+    fun caseUnavailableKeepsLastLiveLevelMarkedLastKnown() {
+        val reconciler = ApodsStateReconciler(clock = FakeMonotonicClock())
+
+        reconciler.onAacpEvent(aacpBatteries(80, 80, caseReading(85, ChargeStatus.DISCHARGING)))
+        assertEquals(85, reconciler.snapshot.value.caseBattery?.level)
+        assertFalse(reconciler.snapshot.value.caseBatteryIsLastKnown)
+
+        // Buds out, case closed: AirPods Pro 3 send case level 0 with status 0x04 (unavailable).
+        reconciler.onAacpEvent(aacpBatteries(79, 79, caseReading(0, ChargeStatus.DISCONNECTED)))
+        assertEquals(85, reconciler.snapshot.value.caseBattery?.level)
+        assertTrue(reconciler.snapshot.value.caseBatteryIsLastKnown)
+        assertEquals(79, reconciler.snapshot.value.leftBattery?.level)
+
+        // A live case reading clears the flag again.
+        reconciler.onAacpEvent(aacpBatteries(79, 79, caseReading(84, ChargeStatus.CHARGING)))
+        assertEquals(84, reconciler.snapshot.value.caseBattery?.level)
+        assertFalse(reconciler.snapshot.value.caseBatteryIsLastKnown)
+    }
+
+    @Test
+    fun seededCaseReadingIsLastKnownUntilLiveReadingArrives() {
+        val reconciler = ApodsStateReconciler(clock = FakeMonotonicClock())
+        reconciler.seedLastKnownCaseBattery(caseReading(85, ChargeStatus.DISCHARGING))
+        assertEquals(85, reconciler.snapshot.value.caseBattery?.level)
+        assertTrue(reconciler.snapshot.value.caseBatteryIsLastKnown)
+
+        // Unavailable case report keeps the seeded value, still last known.
+        reconciler.onAacpEvent(aacpBatteries(79, 79, caseReading(0, ChargeStatus.DISCONNECTED)))
+        assertEquals(85, reconciler.snapshot.value.caseBattery?.level)
+        assertTrue(reconciler.snapshot.value.caseBatteryIsLastKnown)
+
+        reconciler.onAacpEvent(aacpBatteries(79, 79, caseReading(70, ChargeStatus.DISCHARGING)))
+        assertEquals(70, reconciler.snapshot.value.caseBattery?.level)
+        assertFalse(reconciler.snapshot.value.caseBatteryIsLastKnown)
+
+        // Seeding never overwrites a live reading.
+        reconciler.seedLastKnownCaseBattery(caseReading(85, ChargeStatus.DISCHARGING))
+        assertEquals(70, reconciler.snapshot.value.caseBattery?.level)
+        assertFalse(reconciler.snapshot.value.caseBatteryIsLastKnown)
+    }
+
     @Test
     fun testBleFreshnessUsesMonotonicElapsedRealtimeNotWallClock() {
         val clock = FakeMonotonicClock(elapsedMs = 1_000L)

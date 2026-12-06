@@ -261,7 +261,9 @@ object CasePopupOverlay {
         val batterySummary = buildList {
             snapshot.leftBattery?.let { add("L ${it.level}%") }
             snapshot.rightBattery?.let { add("R ${it.level}%") }
-            snapshot.caseBattery?.let { add("Case ${it.level}%") }
+            snapshot.caseBattery?.let {
+                add(if (snapshot.caseBatteryIsLastKnown) "Case ${it.level}% (last known)" else "Case ${it.level}%")
+            }
         }.joinToString(" · ").ifEmpty { "AirPods case opened nearby" }
 
         val openIntent = PendingIntent.getActivity(
@@ -476,6 +478,7 @@ private fun CasePopupCard(
                         leftBattery = snapshot.leftBattery,
                         rightBattery = snapshot.rightBattery,
                         caseBattery = snapshot.caseBattery,
+                        caseIsLastKnown = snapshot.caseBatteryIsLastKnown,
                         leftPlacement = snapshot.leftPlacement,
                         rightPlacement = snapshot.rightPlacement,
                         lidOpen = snapshot.lidOpen,

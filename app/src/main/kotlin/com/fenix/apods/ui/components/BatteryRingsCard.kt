@@ -57,7 +57,8 @@ fun BatteryRingsCard(
     rightPlacement: EarPlacement,
     lidOpen: Boolean,
     modifier: Modifier = Modifier,
-    ringSize: Dp = 72.dp
+    ringSize: Dp = 72.dp,
+    caseIsLastKnown: Boolean = false
 ) {
     ApodsCard(modifier = modifier.fillMaxWidth()) {
         BatteryRingsStrip(
@@ -68,6 +69,7 @@ fun BatteryRingsCard(
             rightPlacement = rightPlacement,
             lidOpen = lidOpen,
             ringSize = ringSize,
+            caseIsLastKnown = caseIsLastKnown,
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 16.dp)
         )
     }
@@ -85,7 +87,8 @@ fun BatteryRingsStrip(
     rightPlacement: EarPlacement,
     lidOpen: Boolean,
     modifier: Modifier = Modifier,
-    ringSize: Dp = 68.dp
+    ringSize: Dp = 68.dp,
+    caseIsLastKnown: Boolean = false
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -111,7 +114,11 @@ fun BatteryRingsStrip(
         BatteryRingGauge(
             label = "Case",
             reading = caseBattery,
-            badge = if (lidOpen) "Lid Open" else "Closed",
+            badge = when {
+                lidOpen -> "Lid Open"
+                caseIsLastKnown -> "Last known"
+                else -> "Closed"
+            },
             isHighlightedBadge = lidOpen,
             ringSize = ringSize,
             modifier = Modifier.weight(1f)

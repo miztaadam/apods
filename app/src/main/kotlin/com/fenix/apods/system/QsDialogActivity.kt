@@ -189,6 +189,7 @@ class QsDialogActivity : ComponentActivity() {
                                     leftBattery = snapshot.leftBattery,
                                     rightBattery = snapshot.rightBattery,
                                     caseBattery = snapshot.caseBattery,
+                                    caseIsLastKnown = snapshot.caseBatteryIsLastKnown,
                                     leftPlacement = snapshot.leftPlacement,
                                     rightPlacement = snapshot.rightPlacement,
                                     lidOpen = snapshot.lidOpen,
