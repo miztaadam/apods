@@ -412,6 +412,7 @@ private fun ApodsRoot(
                     onSetMicMode = viewModel::setMicMode,
                     onSetSleepDetection = viewModel::setSleepDetection,
                     onSetPpe = viewModel::setPpe,
+                    onPpeCapChanged = viewModel::onPpeCapLevelChanged,
                     onSetDynamicEndOfCharge = viewModel::setDynamicEndOfCharge,
                     onSetAllowOffMode = viewModel::setAllowOffMode,
                     onChimeVolumeChanged = viewModel::onChimeVolumeChanged,

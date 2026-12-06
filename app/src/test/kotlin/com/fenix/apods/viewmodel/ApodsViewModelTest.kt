@@ -30,6 +30,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -56,7 +57,9 @@ class ApodsViewModelTest {
             connectionPhase = ConnectionPhase.READY,
             listeningMode = ListeningMode.ANC,
             allowOffMode = true
-        )
+        ),
+        initialConfirmedControls: Map<ControlId, ByteArray> = emptyMap(),
+        private val echoEqAndAccommodationToSnapshot: Boolean = true
     ) : ApodsActions {
         private val _snapshot = MutableStateFlow(initialSnapshot)
         override val snapshot: StateFlow<ApodsSnapshot> = _snapshot.asStateFlow()
@@ -67,6 +70,9 @@ class ApodsViewModelTest {
         private val _events = MutableSharedFlow<AacpEvent>(extraBufferCapacity = 32)
         override val events: SharedFlow<AacpEvent> = _events.asSharedFlow()
 
+        private val _confirmedControls = MutableStateFlow(initialConfirmedControls)
+        override val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = _confirmedControls.asStateFlow()
+
         override var earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
         override var autoConnectEnabled: Boolean = true
         override var shizukuFallbackEnabled: Boolean = true
@@ -74,10 +80,17 @@ class ApodsViewModelTest {
         var nextListeningModeDeferred: CompletableDeferred<CommandResult>? = null
         val listeningModeCalls = mutableListOf<ListeningMode>()
         val adaptiveStrengthCalls = mutableListOf<Int>()
+        val ppeCalls = mutableListOf<Pair<Boolean, Int>>()
+        val ppeCapLevelCalls = mutableListOf<Int>()
         val customEqCalls = mutableListOf<CustomEq>()
         val accommodationCalls = mutableListOf<HeadphoneAccommodation>()
         val controlCalls = mutableListOf<Pair<ControlId, ByteArray>>()
         var controlResult: CommandResult = CommandResult.Confirmed(byteArrayOf(0x01))
+        var nextPpeCapResult: CommandResult? = null
+
+        fun updateSnapshot(transform: (ApodsSnapshot) -> ApodsSnapshot) {
+            _snapshot.value = transform(_snapshot.value)
+        }
 
         override suspend fun connect(): ProfileResult = ProfileResult.Connected(ProfileDriverTier.DIRECT_A2DP)
         override suspend fun disconnect(): ProfileResult = ProfileResult.Disconnected(ProfileDriverTier.DIRECT_A2DP)
@@ -127,21 +140,42 @@ class ApodsViewModelTest {
         override suspend fun setSleepDetection(enabled: Boolean): CommandResult =
             CommandResult.Confirmed(byteArrayOf(if (enabled) 0x01 else 0x02))
 
-        override suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult =
-            CommandResult.Confirmed(byteArrayOf(if (enabled) 0x01 else 0x02))
+        override suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult {
+            ppeCalls += enabled to capLevel
+            _snapshot.value = _snapshot.value.copy(ppeEnabled = enabled, ppeCapLevel = capLevel)
+            return CommandResult.Confirmed(byteArrayOf(if (enabled) 0x01 else 0x02))
+        }
+
+        override suspend fun setPpeCapLevel(capLevel: Int): CommandResult {
+            val clamped = capLevel.coerceIn(0, 100)
+            ppeCapLevelCalls += clamped
+            val result = nextPpeCapResult ?: CommandResult.Confirmed(byteArrayOf(clamped.toByte()))
+            if (result is CommandResult.Confirmed) {
+                _snapshot.value = _snapshot.value.copy(ppeCapLevel = clamped, lastErrorBanner = null)
+            } else {
+                _snapshot.value = _snapshot.value.copy(
+                    lastErrorBanner = if (result is CommandResult.TimedOut) "Hearing Protection limit timed out" else "Error"
+                )
+            }
+            return result
+        }
 
         override suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult =
             CommandResult.Confirmed(byteArrayOf(if (enabled) 0x01 else 0x02))
 
         override suspend fun setCustomEq(eq: CustomEq): Boolean {
             customEqCalls += eq
-            _snapshot.value = _snapshot.value.copy(customEq = eq)
+            if (echoEqAndAccommodationToSnapshot) {
+                _snapshot.value = _snapshot.value.copy(customEq = eq)
+            }
             return true
         }
 
         override suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean {
             accommodationCalls += accommodation
-            _snapshot.value = _snapshot.value.copy(headphoneAccommodation = accommodation)
+            if (echoEqAndAccommodationToSnapshot) {
+                _snapshot.value = _snapshot.value.copy(headphoneAccommodation = accommodation)
+            }
             return true
         }
 
@@ -296,5 +330,161 @@ class ApodsViewModelTest {
         assertEquals(ControlId.LISTENING_MODE_CONFIGS, actions.controlCalls[0].first)
         assertArrayEquals(byteArrayOf(0x0E), actions.controlCalls[0].second)
         assertNull(vm.uiState.value.errorBanner)
+    }
+
+    @Test
+    fun testUnrelatedSnapshotEmissionsPreserveUnsavedAccommodationAndPresetCustomEq() = runTest(testDispatcher) {
+        val initialAcc = HeadphoneAccommodation(
+            eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 25f },
+            mediaEnabled = false,
+            phoneEnabled = false
+        )
+        val initialEq = CustomEq(enabled = false, low = 50, mid = 50, high = 50)
+        val actions = FakeApodsActions(
+            initialSnapshot = ApodsSnapshot(
+                connectionPhase = ConnectionPhase.READY,
+                headphoneAccommodation = initialAcc,
+                customEq = initialEq,
+                bleRssiDbm = -68
+            ),
+            echoEqAndAccommodationToSnapshot = false
+        )
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        // Edit 8-band accommodation without saving and apply 3-band EQ preset
+        vm.updateAccommodationToggles(mediaEnabled = true, phoneEnabled = true)
+        vm.updateAccommodationBand(0, 88f)
+        vm.applyCustomEqPreset(CustomEqPreset.BASS_BOOST)
+        runCurrent()
+
+        val expectedPreset = CustomEq(
+            enabled = true,
+            low = CustomEqPreset.BASS_BOOST.low,
+            mid = CustomEqPreset.BASS_BOOST.mid,
+            high = CustomEqPreset.BASS_BOOST.high
+        )
+        assertEquals(expectedPreset, vm.uiState.value.customEqDraft)
+        assertEquals(88f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+        assertTrue(vm.uiState.value.accommodationDraft.mediaEnabled)
+
+        // Emit unrelated RSSI update -> must NOT clobber unsaved 8-band edits or preset 3-band EQ
+        actions.updateSnapshot { it.copy(bleRssiDbm = -52) }
+        runCurrent()
+        assertEquals(expectedPreset, vm.uiState.value.customEqDraft)
+        assertEquals(88f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+        assertTrue(vm.uiState.value.accommodationDraft.mediaEnabled)
+        assertTrue(vm.uiState.value.accommodationDraft.phoneEnabled)
+
+        // Even if hardware echoes old/different accommodation while dirty, unsaved user edits win
+        val otherHwAcc = HeadphoneAccommodation(
+            eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 33f },
+            mediaEnabled = false,
+            phoneEnabled = true
+        )
+        actions.updateSnapshot { it.copy(headphoneAccommodation = otherHwAcc) }
+        runCurrent()
+        assertEquals(88f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+
+        // Save accommodation -> clears dirty, unrelated RSSI still preserves saved values
+        vm.applyHeadphoneAccommodation()
+        runCurrent()
+        actions.updateSnapshot { it.copy(bleRssiDbm = -49) }
+        runCurrent()
+        assertEquals(88f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+
+        // Genuinely new hardware accommodation & CustomEq from airpods sync once clean
+        val freshHwAcc = HeadphoneAccommodation(
+            eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 71f },
+            mediaEnabled = true,
+            phoneEnabled = false
+        )
+        val freshHwEq = CustomEq(enabled = true, low = 61, mid = 62, high = 63)
+        actions.updateSnapshot { it.copy(headphoneAccommodation = freshHwAcc, customEq = freshHwEq) }
+        runCurrent()
+        assertEquals(71f, vm.uiState.value.accommodationDraft.eq[0], 0.001f)
+        assertEquals(freshHwEq, vm.uiState.value.customEqDraft)
+    }
+
+    @Test
+    fun testPpeCapSliderDebounces250msClamps0To100DispatchesOnlyCapControlAndRevertsOnFailure() = runTest(testDispatcher) {
+        val actions = FakeApodsActions(
+            initialSnapshot = ApodsSnapshot(
+                connectionPhase = ConnectionPhase.READY,
+                ppeEnabled = true,
+                ppeCapLevel = 40
+            )
+        )
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        assertEquals(40, vm.uiState.value.ppeCapSlider)
+
+        vm.onPpeCapLevelChanged(60)
+        advanceTimeBy(100)
+        vm.onPpeCapLevelChanged(130) // clamped to 100
+        advanceTimeBy(150)
+        vm.onPpeCapLevelChanged(-15) // clamped to 0
+
+        assertEquals(0, vm.uiState.value.ppeCapSlider)
+        assertTrue(actions.ppeCapLevelCalls.isEmpty())
+        assertTrue(actions.ppeCalls.isEmpty())
+
+        // Unrelated snapshot update while dragging must not fight user slider
+        actions.updateSnapshot { it.copy(bleRssiDbm = -55) }
+        runCurrent()
+        assertEquals(0, vm.uiState.value.ppeCapSlider)
+
+        advanceTimeBy(250)
+        runCurrent()
+        assertEquals(listOf(0), actions.ppeCapLevelCalls)
+        assertTrue(actions.ppeCalls.isEmpty())
+        assertEquals(0, vm.uiState.value.snapshot.ppeCapLevel)
+
+        // Failure reverts ppeCapSlider to confirmed hardware value and surfaces errorBanner
+        actions.nextPpeCapResult = CommandResult.TimedOut
+        vm.onPpeCapLevelChanged(85)
+        assertEquals(85, vm.uiState.value.ppeCapSlider)
+        advanceTimeBy(250)
+        runCurrent()
+
+        assertEquals(listOf(0, 85), actions.ppeCapLevelCalls)
+        assertEquals(0, vm.uiState.value.ppeCapSlider)
+        assertNotNull(vm.uiState.value.errorBanner)
+    }
+
+    @Test
+    fun testPrePopulatedConfirmedControlsHydrateStemAndSettingsOnInit() = runTest(testDispatcher) {
+        val preConfirmed = mapOf(
+            ControlId.LISTENING_MODE_CONFIGS to byteArrayOf(0x0B), // OFF | ANC | ADAPTIVE
+            ControlId.DOUBLE_CLICK_INTERVAL to byteArrayOf(0x02), // SLOWEST
+            ControlId.CLICK_HOLD_INTERVAL to byteArrayOf(0x01), // SHORTER
+            ControlId.VOLUME_SWIPE_MODE to byteArrayOf(0x02), // disabled
+            ControlId.VOLUME_SWIPE_INTERVAL to byteArrayOf(0x01), // SLOW
+            ControlId.CALL_MANAGEMENT_CONFIG to byteArrayOf(0x03, 0x02), // mute=twice, end=once
+            ControlId.MIC_MODE to byteArrayOf(0x02), // ALWAYS_LEFT
+            ControlId.CHIME_VOLUME to byteArrayOf(42, 0, 0, 0),
+            ControlId.IN_CASE_TONE_CONFIG to byteArrayOf(0x02), // disabled
+            ControlId.IN_CASE_TONE_VOLUME to byteArrayOf(65, 0, 0, 0)
+        )
+        val actions = FakeApodsActions(initialConfirmedControls = preConfirmed)
+        val vm = ApodsViewModel(actions)
+        runCurrent()
+
+        val settings = vm.uiState.value.stemAndSettings
+        assertEquals(
+            setOf(ListeningMode.OFF, ListeningMode.ANC, ListeningMode.ADAPTIVE),
+            settings.selectedCycleModes()
+        )
+        assertEquals(StemPressSpeed.SLOWEST, settings.pressSpeed)
+        assertEquals(StemHoldDuration.SHORTER, settings.holdDuration)
+        assertFalse(settings.swipeVolumeEnabled)
+        assertEquals(StemPressSpeed.SLOW, settings.swipeVolumeSpeed)
+        assertTrue(settings.callMutePressTwice)
+        assertFalse(settings.callEndPressTwice)
+        assertEquals(MicModeOption.ALWAYS_LEFT, settings.micMode)
+        assertEquals(42, settings.chimeVolume)
+        assertFalse(settings.inCaseToneEnabled)
+        assertEquals(65, settings.inCaseToneVolume)
     }
 }

@@ -45,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -52,6 +53,7 @@ import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.ui.theme.ApodsColors
 import rikka.shizuku.Shizuku
 
+@Immutable
 data class SetupChecklistStatus(
     val bluetoothGranted: Boolean,
     val cdmAssociated: Boolean,

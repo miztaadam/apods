@@ -65,6 +65,7 @@ fun SettingsScreen(
     onSetMicMode: (MicModeOption) -> Unit,
     onSetSleepDetection: (Boolean) -> Unit,
     onSetPpe: (enabled: Boolean, capLevel: Int) -> Unit,
+    onPpeCapChanged: (Int) -> Unit,
     onSetDynamicEndOfCharge: (Boolean) -> Unit,
     onSetAllowOffMode: (Boolean) -> Unit,
     onChimeVolumeChanged: (Int) -> Unit,
@@ -284,10 +285,10 @@ fun SettingsScreen(
 
                     SettingsSwitchRow(
                         title = "Hearing Protection / PPE (0x37)",
-                        subtitle = "Cap maximum loudness (${snapshot.ppeCapLevel}%)",
+                        subtitle = "Cap maximum loudness (${uiState.ppeCapSlider}%)",
                         checked = snapshot.ppeEnabled,
                         enabled = isReady,
-                        onCheckedChange = { enabled -> onSetPpe(enabled, snapshot.ppeCapLevel) }
+                        onCheckedChange = { enabled -> onSetPpe(enabled, uiState.ppeCapSlider) }
                     )
                     if (snapshot.ppeEnabled) {
                         Row(
@@ -296,14 +297,14 @@ fun SettingsScreen(
                         ) {
                             Text("PPE Cap", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(68.dp))
                             Slider(
-                                value = snapshot.ppeCapLevel.toFloat(),
-                                onValueChange = { onSetPpe(true, it.roundToInt()) },
+                                value = uiState.ppeCapSlider.toFloat(),
+                                onValueChange = { onPpeCapChanged(it.roundToInt()) },
                                 valueRange = 0f..100f,
                                 enabled = isReady,
                                 modifier = Modifier.weight(1f)
                             )
                             Text(
-                                text = "${snapshot.ppeCapLevel}%",
+                                text = "${uiState.ppeCapSlider}%",
                                 style = MaterialTheme.typography.labelMedium.tabular(),
                                 modifier = Modifier.width(40.dp)
                             )

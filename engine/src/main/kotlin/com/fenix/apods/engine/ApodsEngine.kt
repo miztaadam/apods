@@ -133,6 +133,7 @@ class ApodsEngine private constructor(
     val events: SharedFlow<AacpEvent> = stateMachine.events
     val effects: SharedFlow<ReconcilerEffect> = reconciler.effects
     val diagnostics: StateFlow<List<PacketLogEntry>> = stateMachine.diagnostics
+    val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = stateMachine.confirmedControls
 
     @Volatile
     var mediaSessionInspector: MediaSessionInspector? = null
@@ -231,13 +232,16 @@ class ApodsEngine private constructor(
 
     suspend fun setPpe(enabled: Boolean, capLevel: Int = snapshot.value.ppeCapLevel): CommandResult {
         val toggleResult = setVerifiedBoolControl("Hearing Protection", ControlId.PPE_TOGGLE_CONFIG, enabled)
-        if (toggleResult !is CommandResult.Confirmed) return toggleResult
-        return if (capLevel > 0) {
-            setVerifiedIntControl("Hearing Protection limit", ControlId.PPE_CAP_LEVEL_CONFIG, capLevel.coerceIn(0, 100))
-        } else {
-            toggleResult
-        }
+        if (toggleResult !is CommandResult.Confirmed || !enabled) return toggleResult
+        return setPpeCapLevel(capLevel)
     }
+
+    suspend fun setPpeCapLevel(capLevel: Int): CommandResult =
+        setVerifiedIntControl(
+            label = "Hearing Protection limit",
+            id = ControlId.PPE_CAP_LEVEL_CONFIG,
+            value = capLevel.coerceIn(0, 100)
+        )
 
     suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult =
         setVerifiedBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, enabled)

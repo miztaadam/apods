@@ -1,6 +1,7 @@
 package com.fenix.apods.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.vector.ImageVector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +23,7 @@ enum class ExtraSlotId {
     FIND_MY
 }
 
+@Immutable
 data class ExtraToolDestination(
     val id: ExtraSlotId,
     val title: String,
@@ -31,6 +33,7 @@ data class ExtraToolDestination(
     val content: @Composable (onBack: () -> Unit) -> Unit
 )
 
+@Immutable
 data class ExtraInlineSlot(
     val id: ExtraSlotId,
     val content: @Composable () -> Unit

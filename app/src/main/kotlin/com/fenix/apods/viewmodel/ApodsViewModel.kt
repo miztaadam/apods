@@ -3,6 +3,7 @@ package com.fenix.apods.viewmodel
 import android.annotation.SuppressLint
 import android.app.Application
 import android.bluetooth.BluetoothDevice
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -70,11 +71,13 @@ enum class CustomEqPreset(
     TREBLE("Treble", 45, 54, 80)
 }
 
+@Immutable
 data class BondedDeviceItem(
     val mac: String,
     val name: String
 )
 
+@Immutable
 data class StemAndSettingsState(
     val listeningModeCycleMask: Int = MASK_ANC or MASK_TRANSPARENCY or MASK_ADAPTIVE,
     val pressSpeed: StemPressSpeed = StemPressSpeed.DEFAULT,
@@ -124,6 +127,7 @@ data class ApodsUiState(
     val snapshot: ApodsSnapshot = ApodsSnapshot(),
     val pendingListeningMode: ListeningMode? = null,
     val adaptiveStrengthSlider: Int = 50,
+    val ppeCapSlider: Int = 0,
     val customEqDraft: CustomEq = CustomEq(enabled = false, low = 50, mid = 50, high = 50),
     val accommodationDraft: HeadphoneAccommodation = HeadphoneAccommodation(
         eq = FloatArray(HeadphoneAccommodation.BAND_COUNT) { 50f },
@@ -144,6 +148,7 @@ interface ApodsActions {
     val snapshot: StateFlow<ApodsSnapshot>
     val diagnostics: StateFlow<List<PacketLogEntry>>
     val events: SharedFlow<AacpEvent>
+    val confirmedControls: StateFlow<Map<ControlId, ByteArray>>
     var earDetectionPolicy: EarDetectionPolicy
     var autoConnectEnabled: Boolean
     var shizukuFallbackEnabled: Boolean
@@ -161,6 +166,7 @@ interface ApodsActions {
     suspend fun setAllowOffMode(enabled: Boolean): CommandResult
     suspend fun setSleepDetection(enabled: Boolean): CommandResult
     suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult
+    suspend fun setPpeCapLevel(capLevel: Int): CommandResult
     suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult
     suspend fun setCustomEq(eq: CustomEq): Boolean
     suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean
@@ -178,6 +184,7 @@ class EngineApodsActions(
     override val snapshot: StateFlow<ApodsSnapshot> = engine.snapshot
     override val diagnostics: StateFlow<List<PacketLogEntry>> = engine.diagnostics
     override val events: SharedFlow<AacpEvent> = engine.events
+    override val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = engine.confirmedControls
 
     override var earDetectionPolicy: EarDetectionPolicy
         get() = engine.earDetectionPolicy
@@ -213,6 +220,7 @@ class EngineApodsActions(
     override suspend fun setAllowOffMode(enabled: Boolean): CommandResult = engine.setAllowOffMode(enabled)
     override suspend fun setSleepDetection(enabled: Boolean): CommandResult = engine.setSleepDetection(enabled)
     override suspend fun setPpe(enabled: Boolean, capLevel: Int): CommandResult = engine.setPpe(enabled, capLevel)
+    override suspend fun setPpeCapLevel(capLevel: Int): CommandResult = engine.setPpeCapLevel(capLevel)
     override suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult = engine.setDynamicEndOfCharge(enabled)
     override suspend fun setCustomEq(eq: CustomEq): Boolean = engine.setCustomEq(eq)
     override suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean =
@@ -243,10 +251,16 @@ class ApodsViewModel(
 
     val diagnostics: StateFlow<List<PacketLogEntry>> = actions.diagnostics
 
+    private var lastObservedHardwareCustomEq: CustomEq = actions.snapshot.value.customEq
+    private var lastObservedHardwareAccommodation: HeadphoneAccommodation? =
+        actions.snapshot.value.headphoneAccommodation
+    private var accommodationDirty: Boolean = false
+
     private val _uiState = MutableStateFlow(
         ApodsUiState(
             snapshot = actions.snapshot.value,
             adaptiveStrengthSlider = actions.snapshot.value.adaptiveStrength,
+            ppeCapSlider = actions.snapshot.value.ppeCapLevel,
             customEqDraft = actions.snapshot.value.customEq,
             accommodationDraft = actions.snapshot.value.headphoneAccommodation
                 ?: HeadphoneAccommodation(
@@ -254,11 +268,14 @@ class ApodsViewModel(
                     mediaEnabled = false,
                     phoneEnabled = false
                 ),
-            stemAndSettings = StemAndSettingsState(
-                earDetectionPolicy = actions.earDetectionPolicy,
-                autoConnectEnabled = actions.autoConnectEnabled,
-                shizukuFallbackEnabled = actions.shizukuFallbackEnabled,
-                qsTileOpensSheet = actions.qsTileOpensSheet
+            stemAndSettings = applyConfirmedControlsMap(
+                StemAndSettingsState(
+                    earDetectionPolicy = actions.earDetectionPolicy,
+                    autoConnectEnabled = actions.autoConnectEnabled,
+                    shizukuFallbackEnabled = actions.shizukuFallbackEnabled,
+                    qsTileOpensSheet = actions.qsTileOpensSheet
+                ),
+                actions.confirmedControls.value
             ),
             bondedDevices = actions.listBondedAirPodsDevices()
         )
@@ -269,12 +286,14 @@ class ApodsViewModel(
     private var localPendingListeningMode: ListeningMode? = null
     private var localErrorBanner: String? = null
     private var adaptiveDebounceJob: Job? = null
+    private var ppeCapDebounceJob: Job? = null
     private var customEqDebounceJob: Job? = null
     private var chimeVolumeDebounceJob: Job? = null
     private var inCaseToneVolumeDebounceJob: Job? = null
 
     init {
         observeSnapshot()
+        observeConfirmedControls()
         observeEvents()
     }
 
@@ -288,20 +307,54 @@ class ApodsViewModel(
                     } else {
                         snap.adaptiveStrength
                     }
-                    val resolvedCustomEq = if (customEqDebounceJob?.isActive == true) {
-                        current.customEqDraft
+                    val resolvedPpeCap = if (ppeCapDebounceJob?.isActive == true) {
+                        current.ppeCapSlider
                     } else {
-                        snap.customEq
+                        snap.ppeCapLevel
                     }
-                    val resolvedAccommodation = snap.headphoneAccommodation ?: current.accommodationDraft
+
+                    val hwCustomEqChanged = snap.customEq != lastObservedHardwareCustomEq
+                    if (hwCustomEqChanged) {
+                        lastObservedHardwareCustomEq = snap.customEq
+                    }
+                    val resolvedCustomEq = if (hwCustomEqChanged && customEqDebounceJob?.isActive != true) {
+                        snap.customEq
+                    } else {
+                        current.customEqDraft
+                    }
+
+                    val incomingAcc = snap.headphoneAccommodation
+                    val hwAccChanged = incomingAcc != null && incomingAcc != lastObservedHardwareAccommodation
+                    if (hwAccChanged) {
+                        lastObservedHardwareAccommodation = incomingAcc
+                    }
+                    val resolvedAccommodation = if (hwAccChanged && !accommodationDirty) {
+                        incomingAcc
+                    } else {
+                        current.accommodationDraft
+                    }
+
                     current.copy(
                         snapshot = snap,
                         pendingListeningMode = resolvedPending,
                         adaptiveStrengthSlider = resolvedAdaptive,
+                        ppeCapSlider = resolvedPpeCap,
                         customEqDraft = resolvedCustomEq,
                         accommodationDraft = resolvedAccommodation,
                         errorBanner = localErrorBanner ?: snap.lastErrorBanner
                     )
+                }
+            }
+        }
+    }
+
+    private fun observeConfirmedControls() {
+        viewModelScope.launch {
+            actions.confirmedControls.collect { controls ->
+                if (controls.isEmpty()) return@collect
+                _uiState.update { state ->
+                    val hydrated = applyConfirmedControlsMap(state.stemAndSettings, controls)
+                    if (hydrated === state.stemAndSettings) state else state.copy(stemAndSettings = hydrated)
                 }
             }
         }
@@ -428,10 +481,33 @@ class ApodsViewModel(
         actions.setSleepDetection(enabled)
     }
 
-    fun setPpe(enabled: Boolean, capLevel: Int = uiState.value.snapshot.ppeCapLevel) =
+    fun setPpe(enabled: Boolean, capLevel: Int = uiState.value.ppeCapSlider) =
         launchVerifiedToggle("Hearing Protection") {
             actions.setPpe(enabled, capLevel.coerceIn(0, 100))
         }
+
+    fun onPpeCapLevelChanged(capLevel: Int) {
+        val clamped = capLevel.coerceIn(0, 100)
+        _uiState.update { it.copy(ppeCapSlider = clamped) }
+        ppeCapDebounceJob?.cancel()
+        ppeCapDebounceJob = viewModelScope.launch {
+            delay(SLIDER_DEBOUNCE_MS)
+            val result = if (actions.snapshot.value.ppeEnabled) {
+                actions.setPpeCapLevel(clamped)
+            } else {
+                actions.setPpe(true, clamped)
+            }
+            if (result !is CommandResult.Confirmed) {
+                localErrorBanner = formatCommandFailure("Hearing Protection limit", result)
+                _uiState.update { state ->
+                    state.copy(
+                        ppeCapSlider = state.snapshot.ppeCapLevel,
+                        errorBanner = localErrorBanner ?: state.snapshot.lastErrorBanner
+                    )
+                }
+            }
+        }
+    }
 
     fun setDynamicEndOfCharge(enabled: Boolean) = launchVerifiedToggle("Optimized Battery Charging") {
         actions.setDynamicEndOfCharge(enabled)
@@ -485,6 +561,7 @@ class ApodsViewModel(
     }
 
     fun updateAccommodationToggles(mediaEnabled: Boolean, phoneEnabled: Boolean) {
+        accommodationDirty = true
         _uiState.update { state ->
             state.copy(
                 accommodationDraft = state.accommodationDraft.copy(
@@ -497,6 +574,7 @@ class ApodsViewModel(
 
     fun updateAccommodationBand(index: Int, value: Float) {
         if (index !in 0 until HeadphoneAccommodation.BAND_COUNT) return
+        accommodationDirty = true
         val clamped = value.coerceIn(0f, 100f)
         _uiState.update { state ->
             val copy = state.accommodationDraft.eq.copyOf()
@@ -508,6 +586,7 @@ class ApodsViewModel(
     }
 
     fun resetAccommodationFlat() {
+        accommodationDirty = false
         _uiState.update { state ->
             state.copy(
                 accommodationDraft = state.accommodationDraft.copy(
@@ -532,6 +611,7 @@ class ApodsViewModel(
             if (!sent) {
                 setLocalError("Connect AirPods before applying Headphone Accommodation")
             } else {
+                accommodationDirty = false
                 clearLocalError()
                 _uiState.update { it.copy(statusNotice = "Headphone Accommodation sent to AirPods") }
             }
@@ -729,51 +809,70 @@ class ApodsViewModel(
     }
 
     private fun applyHardwareControlEcho(id: ControlId, value: ByteArray) {
-        if (value.isEmpty()) return
-        val first = value[0]
         _uiState.update { state ->
             val current = state.stemAndSettings
-            val next = when (id) {
-                ControlId.LISTENING_MODE_CONFIGS -> {
-                    val mask = first.toInt() and 0x0F
-                    if (Integer.bitCount(mask) >= 2) {
-                        current.copy(listeningModeCycleMask = mask)
-                    } else {
-                        current
-                    }
-                }
-                ControlId.DOUBLE_CLICK_INTERVAL -> {
-                    StemPressSpeed.fromWireByte(first)?.let { current.copy(pressSpeed = it) } ?: current
-                }
-                ControlId.CLICK_HOLD_INTERVAL -> {
-                    StemHoldDuration.fromWireByte(first)?.let { current.copy(holdDuration = it) } ?: current
-                }
-                ControlId.VOLUME_SWIPE_MODE -> {
-                    current.copy(swipeVolumeEnabled = first == 0x01.toByte())
-                }
-                ControlId.VOLUME_SWIPE_INTERVAL -> {
-                    StemPressSpeed.fromWireByte(first)?.let { current.copy(swipeVolumeSpeed = it) } ?: current
-                }
-                ControlId.CALL_MANAGEMENT_CONFIG -> {
-                    val muteTwice = first == 0x03.toByte()
-                    val endTwice = value.getOrElse(1) { 0x03 } == 0x03.toByte()
-                    current.copy(callMutePressTwice = muteTwice, callEndPressTwice = endTwice)
-                }
-                ControlId.MIC_MODE -> {
-                    MicModeOption.fromWireByte(first)?.let { current.copy(micMode = it) } ?: current
-                }
-                ControlId.CHIME_VOLUME -> {
-                    current.copy(chimeVolume = decodeLeInt(value).coerceIn(0, 100))
-                }
-                ControlId.IN_CASE_TONE_CONFIG -> {
-                    current.copy(inCaseToneEnabled = first == 0x01.toByte())
-                }
-                ControlId.IN_CASE_TONE_VOLUME -> {
-                    current.copy(inCaseToneVolume = decodeLeInt(value).coerceIn(0, 100))
-                }
-                else -> current
-            }
+            val next = reduceStemControl(current, id, value)
             if (next === current) state else state.copy(stemAndSettings = next)
+        }
+    }
+
+    private fun applyConfirmedControlsMap(
+        base: StemAndSettingsState,
+        controls: Map<ControlId, ByteArray>
+    ): StemAndSettingsState {
+        var acc = base
+        for ((id, value) in controls) {
+            acc = reduceStemControl(acc, id, value)
+        }
+        return acc
+    }
+
+    private fun reduceStemControl(
+        current: StemAndSettingsState,
+        id: ControlId,
+        value: ByteArray
+    ): StemAndSettingsState {
+        if (value.isEmpty()) return current
+        val first = value[0]
+        return when (id) {
+            ControlId.LISTENING_MODE_CONFIGS -> {
+                val mask = first.toInt() and 0x0F
+                if (Integer.bitCount(mask) >= 2) {
+                    current.copy(listeningModeCycleMask = mask)
+                } else {
+                    current
+                }
+            }
+            ControlId.DOUBLE_CLICK_INTERVAL -> {
+                StemPressSpeed.fromWireByte(first)?.let { current.copy(pressSpeed = it) } ?: current
+            }
+            ControlId.CLICK_HOLD_INTERVAL -> {
+                StemHoldDuration.fromWireByte(first)?.let { current.copy(holdDuration = it) } ?: current
+            }
+            ControlId.VOLUME_SWIPE_MODE -> {
+                current.copy(swipeVolumeEnabled = first == 0x01.toByte())
+            }
+            ControlId.VOLUME_SWIPE_INTERVAL -> {
+                StemPressSpeed.fromWireByte(first)?.let { current.copy(swipeVolumeSpeed = it) } ?: current
+            }
+            ControlId.CALL_MANAGEMENT_CONFIG -> {
+                val muteTwice = first == 0x03.toByte()
+                val endTwice = value.getOrElse(1) { 0x03 } == 0x03.toByte()
+                current.copy(callMutePressTwice = muteTwice, callEndPressTwice = endTwice)
+            }
+            ControlId.MIC_MODE -> {
+                MicModeOption.fromWireByte(first)?.let { current.copy(micMode = it) } ?: current
+            }
+            ControlId.CHIME_VOLUME -> {
+                current.copy(chimeVolume = decodeLeInt(value).coerceIn(0, 100))
+            }
+            ControlId.IN_CASE_TONE_CONFIG -> {
+                current.copy(inCaseToneEnabled = first == 0x01.toByte())
+            }
+            ControlId.IN_CASE_TONE_VOLUME -> {
+                current.copy(inCaseToneVolume = decodeLeInt(value).coerceIn(0, 100))
+            }
+            else -> current
         }
     }
 
