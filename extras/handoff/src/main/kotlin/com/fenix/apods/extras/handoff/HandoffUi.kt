@@ -4,8 +4,13 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.os.PersistableBundle
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,6 +38,7 @@ import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -43,6 +50,7 @@ import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -57,24 +65,42 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.net.InetSocketAddress
+import java.net.Socket
 
 private val HandoffOnlineGreen = Color(0xFF30D158)
 private val HandoffAccentBlue = Color(0xFF0A84FF)
+private val HandoffCyan = Color(0xFF5AC8FA)
 private val HandoffAmber = Color(0xFFFF9F0A)
 
+private sealed interface PeerPingState {
+    data object Idle : PeerPingState
+    data object Probing : PeerPingState
+    data class Reachable(val rttMs: Long) : PeerPingState
+    data class Unreachable(val reason: String) : PeerPingState
+}
+
 /**
- * Compact status & quick action pill shown inline at the top of `PodsScreen` (`ExtraSlotId.PEER_HANDOFF_STATUS`).
+ * Ultra-compact ambient presence bar shown inline at the top of `PodsScreen` (`ExtraSlotId.PEER_HANDOFF_STATUS`).
  */
 @Composable
 fun PeerHandoffStatusPill(
@@ -82,6 +108,7 @@ fun PeerHandoffStatusPill(
     modifier: Modifier = Modifier
 ) {
     val state by coordinator.uiState.collectAsStateWithLifecycle()
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     val primaryPeer = state.peers.firstOrNull()
@@ -89,10 +116,15 @@ fun PeerHandoffStatusPill(
     val activeHolderPeer = state.peers.firstOrNull { state.peerStatuses[it.deviceId]?.holdsAudio == true }
     val activePeerPresence = (activeHolderPeer ?: onlinePeer ?: primaryPeer)?.let { state.peerStatuses[it.deviceId] }
 
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val onlineGreen = if (isDark) HandoffOnlineGreen else Color(0xFF157A34)
+    val offlineAmber = if (isDark) HandoffAmber else Color(0xFFB25E00)
+    val accentCyan = if (isDark) HandoffAccentBlue else Color(0xFF006788)
+
     val dotColor = when {
-        state.peers.isEmpty() -> HandoffAccentBlue
-        onlinePeer != null -> HandoffOnlineGreen
-        else -> HandoffAmber
+        state.peers.isEmpty() -> accentCyan
+        onlinePeer != null -> onlineGreen
+        else -> offlineAmber
     }
 
     val headline = when {
@@ -109,7 +141,7 @@ fun PeerHandoffStatusPill(
         primaryPeer != null ->
             "${primaryPeer.displayName} · Offline"
         else ->
-            "Dual-OPPO Auto-Handoff"
+            "Seamless Audio Handoff"
     }
 
     val subline = when {
@@ -118,24 +150,32 @@ fun PeerHandoffStatusPill(
         activePeerPresence?.inVoiceCall == true ->
             "Peer in voice call · media auto-grab paused"
         state.peers.isEmpty() ->
-            "Pair CPH2841 ↔ CPH2913 in Settings"
+            "Pair second phone in Settings"
         !state.statusMessage.isNullOrBlank() ->
             state.statusMessage.orEmpty()
         state.handoffEnabled ->
-            "Auto-switches on >1.5s media or incoming call"
+            "Auto-switches on >1.5s media or calls"
         else ->
-            "Auto-handoff paused · manual Move Here ready"
+            "Auto-handoff paused · Pull Here ready"
+    }
+
+    val topSpecular = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.11f)
+    val bottomBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+    val borderBrush = remember(topSpecular, bottomBorder) {
+        Brush.verticalGradient(listOf(topSpecular, bottomBorder))
     }
 
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, borderBrush),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -145,33 +185,46 @@ fun PeerHandoffStatusPill(
                     .padding(end = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    modifier = Modifier.size(9.dp),
-                    shape = CircleShape,
-                    color = dotColor
-                ) {}
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .drawWithCache {
+                            val haloColor = dotColor.copy(alpha = 0.28f)
+                            val haloRadius = size.minDimension * 0.5f
+                            val coreRadius = 4.dp.toPx()
+                            onDrawBehind {
+                                drawCircle(color = haloColor, radius = haloRadius)
+                                drawCircle(color = dotColor, radius = coreRadius)
+                            }
+                        }
+                )
                 Spacer(modifier = Modifier.width(10.dp))
                 Column {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = headline,
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         if (activePeerPresence?.inVoiceCall == true) {
                             Spacer(modifier = Modifier.width(6.dp))
                             Icon(
                                 imageVector = Icons.Rounded.PhoneInTalk,
                                 contentDescription = "Peer in call",
-                                tint = HandoffAmber,
-                                modifier = Modifier.size(15.dp)
+                                tint = offlineAmber,
+                                modifier = Modifier.size(14.dp)
                             )
                         }
                     }
                     Text(
                         text = subline,
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFeatureSettings = "tnum"
+                        ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -181,29 +234,39 @@ fun PeerHandoffStatusPill(
 
             if (state.canUndo) {
                 FilledTonalButton(
-                    onClick = { scope.launch { coordinator.undoLastHandoff() } },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch { coordinator.undoLastHandoff() }
+                    },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Undo,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text("Move Back", style = MaterialTheme.typography.labelMedium)
                 }
             } else if (!state.localHoldsAudio && state.peers.isNotEmpty()) {
                 FilledTonalButton(
-                    onClick = { scope.launch { coordinator.grabManually() } },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch { coordinator.grabManually() }
+                    },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 34.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SwapHoriz,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Move Here", style = MaterialTheme.typography.labelMedium)
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("Pull Here", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -222,6 +285,7 @@ fun HandoffSettingsScreen(
 ) {
     val state by coordinator.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
 
     var localNameDraft by remember(state.localDeviceName) { mutableStateOf(state.localDeviceName) }
@@ -248,10 +312,13 @@ fun HandoffSettingsScreen(
         }
     }
 
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val onlineGreen = if (isDark) HandoffOnlineGreen else Color(0xFF157A34)
+    val pairedAmber = if (isDark) HandoffAmber else Color(0xFFB25E00)
     val hasOnlinePeer = state.peerStatuses.values.any { it.isOnline }
     val badgeColor = when {
-        hasOnlinePeer -> HandoffOnlineGreen
-        state.peers.isNotEmpty() -> HandoffAmber
+        hasOnlinePeer -> onlineGreen
+        state.peers.isNotEmpty() -> pairedAmber
         else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val badgeText = when {
@@ -260,12 +327,36 @@ fun HandoffSettingsScreen(
         else -> "Unpaired"
     }
 
+    val topSpecular = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.11f)
+    val bottomBorder = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+    val borderBrush = remember(topSpecular, bottomBorder) {
+        Brush.verticalGradient(listOf(topSpecular, bottomBorder))
+    }
+
+    val textFieldColors = OutlinedTextFieldDefaults.colors(
+        focusedBorderColor = MaterialTheme.colorScheme.primary,
+        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    )
+
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, borderBrush),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Text(
+                text = "CONTINUITY",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.10.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -273,40 +364,62 @@ fun HandoffSettingsScreen(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Devices,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.28f)
+                        ),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Devices,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = "Dual-OPPO Auto-Handoff",
-                        style = MaterialTheme.typography.titleMedium
+                        text = "Seamless Audio Handoff",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 Surface(
                     shape = CircleShape,
-                    color = badgeColor.copy(alpha = 0.16f)
+                    color = badgeColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.30f))
                 ) {
-                    Text(
-                        text = badgeText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badgeColor,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = badgeColor,
+                            modifier = Modifier.size(6.dp)
+                        ) {}
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = badgeColor
+                        )
+                    }
                 }
             }
-
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "HMAC-SHA256 authenticated LAN & Tailscale handoff (${PeerPairingStore.HANDOFF_PORT}) between CPH2841 & CPH2913.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
 
             Spacer(modifier = Modifier.height(8.dp))
             Row(
@@ -314,14 +427,51 @@ fun HandoffSettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Text(
+                    text = "Encrypted LAN & Tailscale handoff across paired devices.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
+                )
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh
+                ) {
+                    Text(
+                        text = "Port ${PeerPairingStore.HANDOFF_PORT}",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
                     Text(
                         text = "Seamless Media & Call Handoff",
-                        style = MaterialTheme.typography.bodyMedium
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Medium
+                        )
                     )
                     Text(
-                        text = "Grabs after 1.5s unmuted media or 0ms on calls; active calls never interrupted",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "Grabs after 1.5 s unmuted media or 0 ms on calls; active calls protected",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFeatureSettings = "tnum"
+                        ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -332,14 +482,21 @@ fun HandoffSettingsScreen(
             }
 
             if (!state.localHoldsAudio || state.canUndo) {
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
-                        onClick = { scope.launch { coordinator.grabManually() } },
-                        modifier = Modifier.weight(1f)
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            scope.launch { coordinator.grabManually() }
+                        },
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SwapHoriz,
@@ -347,12 +504,19 @@ fun HandoffSettingsScreen(
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Move Here")
+                        Text("Pull Here", style = MaterialTheme.typography.labelLarge)
                     }
                     if (state.canUndo) {
                         OutlinedButton(
-                            onClick = { scope.launch { coordinator.undoLastHandoff() } },
-                            modifier = Modifier.weight(1f)
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                scope.launch { coordinator.undoLastHandoff() }
+                            },
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 44.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.Undo,
@@ -360,19 +524,28 @@ fun HandoffSettingsScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Move Back")
+                            Text("Move Back", style = MaterialTheme.typography.labelLarge)
                         }
                     }
                 }
             }
 
             HorizontalDivider(
-                modifier = Modifier.padding(vertical = 12.dp),
-                color = MaterialTheme.colorScheme.outlineVariant
+                modifier = Modifier.padding(vertical = 14.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
             )
 
-            Text("This Device Identity", style = MaterialTheme.typography.labelLarge)
-            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "THIS DEVICE IDENTITY",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.10.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -382,18 +555,24 @@ fun HandoffSettingsScreen(
                     value = localNameDraft,
                     onValueChange = { localNameDraft = it },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = textFieldColors,
                     label = { Text("Device Label") },
                     modifier = Modifier.weight(1f)
                 )
                 FilledTonalButton(
                     onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         coordinator.setLocalDeviceName(localNameDraft)
                         scope.launch {
                             coordinator.refreshPairingUri()
                         }
-                    }
+                    },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.heightIn(min = 44.dp)
                 ) {
-                    Text("Save")
+                    Text("Save", style = MaterialTheme.typography.labelLarge)
                 }
             }
 
@@ -407,35 +586,46 @@ fun HandoffSettingsScreen(
                     value = advertiseIpDraft,
                     onValueChange = { advertiseIpDraft = it },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = textFieldColors,
                     label = { Text("Tailscale / LAN IP for QR") },
                     placeholder = { Text("100.x.y.z or LAN IP") },
                     modifier = Modifier.weight(1f)
                 )
                 FilledTonalButton(
                     onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         coordinator.setCustomAdvertiseIp(advertiseIpDraft)
                         scope.launch {
                             coordinator.refreshPairingUri()
                         }
-                    }
+                    },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier.heightIn(min = 44.dp)
                 ) {
-                    Text("Apply")
+                    Text("Apply", style = MaterialTheme.typography.labelLarge)
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 FilledTonalButton(
                     onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         showQrCode = !showQrCode
                         if (showQrCode) {
                             scope.launch { coordinator.refreshPairingUri() }
                         }
                     },
-                    modifier = Modifier.weight(1f)
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.QrCode2,
@@ -443,10 +633,14 @@ fun HandoffSettingsScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (showQrCode) "Hide QR" else "Show QR")
+                    Text(
+                        text = if (showQrCode) "Hide QR" else "Show QR",
+                        style = MaterialTheme.typography.labelLarge
+                    )
                 }
                 OutlinedButton(
                     onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         scope.launch {
                             coordinator.refreshPairingUri()
                             val uri = coordinator.uiState.value.pairingUri
@@ -462,7 +656,11 @@ fun HandoffSettingsScreen(
                             }
                         }
                     },
-                    modifier = Modifier.weight(1f)
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ContentCopy,
@@ -470,64 +668,101 @@ fun HandoffSettingsScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Copy URI")
+                    Text("Copy URI", style = MaterialTheme.typography.labelLarge)
                 }
             }
 
-            if (showQrCode) {
-                Spacer(modifier = Modifier.height(10.dp))
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally
+            AnimatedVisibility(
+                visible = showQrCode,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
                 ) {
-                    val bmp = qrBitmap
-                    if (bmp != null) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(Color.White)
-                                .padding(10.dp)
-                        ) {
-                            Image(
-                                bitmap = bmp.asImageBitmap(),
-                                contentDescription = "Peer pairing QR code",
-                                modifier = Modifier.size(190.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text(
-                            text = "ID: ${state.localDeviceId.take(8)}…",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        TextButton(
-                            onClick = { scope.launch { coordinator.rotatePairingSecret() } }
+                        val bmp = qrBitmap
+                        if (bmp != null) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = Color.White,
+                                border = BorderStroke(1.dp, Color(0xFFE3E8F0))
+                            ) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "Peer pairing QR code",
+                                    modifier = Modifier
+                                        .padding(12.dp)
+                                        .size(190.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Rotate Key")
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh
+                            ) {
+                                Text(
+                                    text = "ID: ${state.localDeviceId.take(8)}…",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontFeatureSettings = "tnum"
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    scope.launch { coordinator.rotatePairingSecret() }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Rotate Key")
+                            }
                         }
                     }
                 }
             }
 
             HorizontalDivider(
-                modifier = Modifier.padding(vertical = 12.dp),
-                color = MaterialTheme.colorScheme.outlineVariant
+                modifier = Modifier.padding(vertical = 14.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
             )
 
-            Text("Pair Second Phone", style = MaterialTheme.typography.labelLarge)
-            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "PAIR SECOND PHONE",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.10.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -537,6 +772,8 @@ fun HandoffSettingsScreen(
                     value = importUriDraft,
                     onValueChange = { importUriDraft = it },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = textFieldColors,
                     label = { Text("Paste apods-pair://v1?...") },
                     modifier = Modifier.weight(1f)
                 )
@@ -544,6 +781,7 @@ fun HandoffSettingsScreen(
                     onClick = {
                         val raw = importUriDraft.trim()
                         if (raw.isEmpty()) return@Button
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         scope.launch {
                             val res = withContext(Dispatchers.IO) {
                                 coordinator.importPairingUri(raw)
@@ -553,25 +791,41 @@ fun HandoffSettingsScreen(
                             }
                         }
                     },
-                    enabled = importUriDraft.isNotBlank()
+                    enabled = importUriDraft.isNotBlank(),
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                    modifier = Modifier.heightIn(min = 44.dp)
                 ) {
-                    Text("Pair")
+                    Text("Pair", style = MaterialTheme.typography.labelLarge)
                 }
             }
 
             if (state.peers.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Text("Paired Peers", style = MaterialTheme.typography.labelLarge)
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(14.dp))
+                Text(
+                    text = "PAIRED DEVICES",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.10.em
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 state.peers.forEach { peer ->
                     val presence = state.peerStatuses[peer.deviceId]
                     PeerRow(
                         peer = peer,
                         presence = presence,
                         onSaveEndpoint = { newEndpoint ->
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch { coordinator.updatePeerTailscaleIp(peer.deviceId, newEndpoint) }
                         },
+                        onPingTap = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        },
                         onRemove = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             scope.launch { coordinator.removePeer(peer.deviceId) }
                         }
                     )
@@ -580,18 +834,26 @@ fun HandoffSettingsScreen(
             }
 
             HorizontalDivider(
-                modifier = Modifier.padding(vertical = 12.dp),
-                color = MaterialTheme.colorScheme.outlineVariant
+                modifier = Modifier.padding(vertical = 14.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
             )
 
-            Text("Ignored Short-Clip Apps", style = MaterialTheme.typography.labelLarge)
+            Text(
+                text = "IGNORED SHORT-CLIP APPS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.10.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "Audio from these package names will never auto-grab AirPods.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -602,6 +864,8 @@ fun HandoffSettingsScreen(
                     value = ignoredPkgDraft,
                     onValueChange = { ignoredPkgDraft = it },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = textFieldColors,
                     label = { Text("Package name (e.g. com.instagram.android)") },
                     modifier = Modifier.weight(1f)
                 )
@@ -609,11 +873,14 @@ fun HandoffSettingsScreen(
                     onClick = {
                         val pkg = ignoredPkgDraft.trim()
                         if (pkg.isNotEmpty()) {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             coordinator.addIgnoredPackage(pkg)
                             ignoredPkgDraft = ""
                         }
                     },
-                    enabled = ignoredPkgDraft.isNotBlank()
+                    enabled = ignoredPkgDraft.isNotBlank(),
+                    shape = CircleShape,
+                    modifier = Modifier.heightIn(min = 44.dp)
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = "Add ignored package")
                 }
@@ -623,7 +890,7 @@ fun HandoffSettingsScreen(
                 SHORT_CLIP_PRESETS.filter { (_, pkg) -> pkg !in state.ignoredPackages }
             }
             if (suggestions.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -631,7 +898,8 @@ fun HandoffSettingsScreen(
                     suggestions.forEach { (label, pkg) ->
                         OutlinedButton(
                             onClick = { coordinator.addIgnoredPackage(pkg) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                         ) {
                             Text("+ $label", style = MaterialTheme.typography.labelSmall)
                         }
@@ -640,7 +908,7 @@ fun HandoffSettingsScreen(
             }
 
             if (state.ignoredPackages.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -649,6 +917,7 @@ fun HandoffSettingsScreen(
                         InputChip(
                             selected = true,
                             onClick = { coordinator.removeIgnoredPackage(pkg) },
+                            shape = CircleShape,
                             label = { Text(pkg, style = MaterialTheme.typography.labelSmall) },
                             trailingIcon = {
                                 Icon(
@@ -663,38 +932,59 @@ fun HandoffSettingsScreen(
             }
 
             val displayStatus = state.statusMessage
-            if (!displayStatus.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
+            AnimatedVisibility(
+                visible = !displayStatus.isNullOrBlank(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
                 Text(
-                    text = displayStatus,
+                    text = displayStatus.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
+                    color = if (isDark) MaterialTheme.colorScheme.primary else Color(0xFF006788),
+                    modifier = Modifier.padding(top = 10.dp)
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PeerRow(
     peer: PairedPeer,
     presence: PeerPresence?,
     onSaveEndpoint: (String) -> Unit,
+    onPingTap: () -> Unit,
     onRemove: () -> Unit
 ) {
-    val initialEndpoint = remember(peer) {
+    val scope = rememberCoroutineScope()
+    val initialEndpoint = remember(peer.tailscaleIp, peer.lanHost) {
         peer.tailscaleIp.ifBlank { peer.lanHost }
     }
     var endpointDraft by remember(peer.deviceId, initialEndpoint) {
         mutableStateOf(initialEndpoint)
     }
+    var pingState by remember(peer.deviceId) { mutableStateOf<PeerPingState>(PeerPingState.Idle) }
     val online = presence?.isOnline == true
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val cyanChipTint = if (isDark) HandoffCyan else Color(0xFF006788)
+    val greenChipTint = if (isDark) HandoffOnlineGreen else Color(0xFF157A34)
+    val amberChipTint = if (isDark) HandoffAmber else Color(0xFFB25E00)
+    val statusDotColor = if (online) greenChipTint else amberChipTint
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(
+            1.dp,
+            if (online) {
+                greenChipTint.copy(alpha = 0.28f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+            }
+        )
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -702,16 +992,33 @@ private fun PeerRow(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 6.dp)
                 ) {
-                    Surface(
-                        modifier = Modifier.size(8.dp),
-                        shape = CircleShape,
-                        color = if (online) HandoffOnlineGreen else HandoffAmber
-                    ) {}
+                    Box(
+                        modifier = Modifier
+                            .size(12.dp)
+                            .drawWithCache {
+                                val haloColor = statusDotColor.copy(alpha = 0.28f)
+                                val haloRadius = size.minDimension * 0.5f
+                                val coreRadius = 3.5.dp.toPx()
+                                onDrawBehind {
+                                    drawCircle(color = haloColor, radius = haloRadius)
+                                    drawCircle(color = statusDotColor, radius = coreRadius)
+                                }
+                            }
+                    )
                     Spacer(modifier = Modifier.width(8.dp))
                     Column {
-                        Text(peer.displayName, style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = peer.displayName,
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                         Text(
                             text = buildString {
                                 append(if (online) "Online" else "Offline")
@@ -723,15 +1030,110 @@ private fun PeerRow(
                         )
                     }
                 }
-                IconButton(onClick = onRemove) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Remove ${peer.displayName}"
-                    )
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    FilledTonalButton(
+                        onClick = {
+                            if (pingState == PeerPingState.Probing) return@FilledTonalButton
+                            onPingTap()
+                            val targetHost = endpointDraft.trim()
+                                .ifBlank { presence?.activeAddress.orEmpty() }
+                                .ifBlank { peer.tailscaleIp.ifBlank { peer.lanHost } }
+                            if (targetHost.isBlank()) {
+                                pingState = PeerPingState.Unreachable("No IP")
+                                return@FilledTonalButton
+                            }
+                            pingState = PeerPingState.Probing
+                            scope.launch {
+                                pingState = probePeerTcp(targetHost, peer.port)
+                            }
+                        },
+                        enabled = pingState != PeerPingState.Probing,
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.heightIn(min = 32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WifiTethering,
+                            contentDescription = "Test ping ${peer.displayName}",
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = when (val p = pingState) {
+                                PeerPingState.Idle -> "Ping"
+                                PeerPingState.Probing -> "…"
+                                is PeerPingState.Reachable -> "${p.rttMs} ms"
+                                is PeerPingState.Unreachable -> p.reason
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            )
+                        )
+                    }
+
+                    IconButton(onClick = onRemove) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Remove ${peer.displayName}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            val tailscaleAddr = peer.tailscaleIp
+            val lanAddr = peer.lanHost
+            val activeAddr = presence?.activeAddress.orEmpty()
+            val showAnyTelemetry = tailscaleAddr.isNotBlank() ||
+                lanAddr.isNotBlank() ||
+                activeAddr.isNotBlank() ||
+                pingState != PeerPingState.Idle
+
+            if (showAnyTelemetry) {
+                Spacer(modifier = Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (tailscaleAddr.isNotBlank()) {
+                        EndpointStatusChip(
+                            label = "Tailscale · $tailscaleAddr:${peer.port}",
+                            tint = cyanChipTint
+                        )
+                    }
+                    if (lanAddr.isNotBlank()) {
+                        EndpointStatusChip(
+                            label = "LAN · $lanAddr:${peer.port}",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (activeAddr.isNotBlank() && activeAddr != tailscaleAddr && activeAddr != lanAddr) {
+                        EndpointStatusChip(
+                            label = "Live · $activeAddr",
+                            tint = greenChipTint
+                        )
+                    }
+                    when (val p = pingState) {
+                        is PeerPingState.Reachable -> EndpointStatusChip(
+                            label = "Ping · ${p.rttMs} ms",
+                            tint = greenChipTint
+                        )
+                        is PeerPingState.Unreachable -> EndpointStatusChip(
+                            label = "Ping · ${p.reason}",
+                            tint = amberChipTint
+                        )
+                        PeerPingState.Probing -> EndpointStatusChip(
+                            label = "Pinging…",
+                            tint = if (isDark) HandoffAccentBlue else Color(0xFF006788)
+                        )
+                        PeerPingState.Idle -> Unit
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -741,14 +1143,63 @@ private fun PeerRow(
                     value = endpointDraft,
                     onValueChange = { endpointDraft = it },
                     singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                    ),
                     label = { Text("Tailscale / LAN IP") },
                     modifier = Modifier.weight(1f)
                 )
-                FilledTonalButton(onClick = { onSaveEndpoint(endpointDraft) }) {
-                    Text("Save IP")
+                FilledTonalButton(
+                    onClick = { onSaveEndpoint(endpointDraft) },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.heightIn(min = 44.dp)
+                ) {
+                    Text("Save IP", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun EndpointStatusChip(
+    label: String,
+    tint: Color
+) {
+    Surface(
+        shape = CircleShape,
+        color = tint.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.28f))
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontFeatureSettings = "tnum"
+            ),
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+private suspend fun probePeerTcp(host: String, port: Int): PeerPingState = withContext(Dispatchers.IO) {
+    val startedNs = System.nanoTime()
+    try {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, port), 1_500)
+        }
+        val rttMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+        PeerPingState.Reachable(rttMs)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        PeerPingState.Unreachable("No reply")
     }
 }
 

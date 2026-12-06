@@ -4,11 +4,11 @@ import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
-import androidx.glance.GlanceTheme
 import androidx.glance.action.ActionParameters
 import androidx.glance.action.actionParametersOf
 import androidx.glance.action.actionStartActivity
@@ -34,6 +34,7 @@ import androidx.glance.layout.width
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
 import com.fenix.apods.MainActivity
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
@@ -42,6 +43,15 @@ import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.ui.components.modeLabel
 
 private val PARAM_MODE_BYTE = ActionParameters.Key<Int>("mode_wire_byte")
+
+private val CtrlBorderColor = Color(0xFF283144)
+private val CtrlSurfaceColor = Color(0xFF0E1118)
+private val CtrlSurfaceElevated = Color(0xFF151A24)
+private val CtrlTextPrimary = Color(0xFFF5F7FA)
+private val CtrlTextMuted = Color(0xFF9BA5B6)
+private val CtrlAccentBlue = Color(0xFF0A84FF)
+private val CtrlPendingBg = Color(0xFF0D2E57)
+private val CtrlPendingFg = Color(0xFF5AC8FA)
 
 /**
  * 4x1 Glance Home Screen Control Widget displaying live L/R/Case 1% battery alongside 1-tap
@@ -52,9 +62,7 @@ class ControlWidget : GlanceAppWidget() {
         val engine = ApodsEngine.getInstance(context.applicationContext)
         provideContent {
             val snapshot by engine.snapshot.collectAsState()
-            GlanceTheme {
-                ControlWidgetContent(snapshot)
-            }
+            ControlWidgetContent(snapshot)
         }
     }
 }
@@ -95,118 +103,130 @@ class ConnectGlanceAction : ActionCallback {
 private fun ControlWidgetContent(snapshot: ApodsSnapshot) {
     val isReady = snapshot.connectionPhase == ConnectionPhase.READY
 
-    Column(
+    Box(
         modifier = GlanceModifier
             .fillMaxSize()
-            .background(GlanceTheme.colors.surface)
-            .cornerRadius(22.dp)
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .background(CtrlBorderColor)
+            .cornerRadius(24.dp)
+            .padding(1.dp)
     ) {
-        Row(
+        Column(
             modifier = GlanceModifier
-                .fillMaxWidth()
-                .clickable(actionStartActivity<MainActivity>()),
+                .fillMaxSize()
+                .background(CtrlSurfaceColor)
+                .cornerRadius(23.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = snapshot.targetName,
-                style = TextStyle(
-                    color = GlanceTheme.colors.onSurface,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                ),
-                maxLines = 1,
-                modifier = GlanceModifier.defaultWeight()
-            )
-            WidgetBatteryCell("L", snapshot.leftBattery)
-            Spacer(modifier = GlanceModifier.width(10.dp))
-            WidgetBatteryCell("R", snapshot.rightBattery)
-            Spacer(modifier = GlanceModifier.width(10.dp))
-            WidgetBatteryCell("Case", snapshot.caseBattery)
-        }
-
-        Spacer(modifier = GlanceModifier.height(8.dp))
-
-        if (isReady) {
-            val modes = buildList {
-                add(ListeningMode.ANC)
-                add(ListeningMode.TRANSPARENCY)
-                add(ListeningMode.ADAPTIVE)
-                if (snapshot.allowOffMode) add(ListeningMode.OFF)
-            }
             Row(
-                modifier = GlanceModifier.fillMaxWidth(),
+                modifier = GlanceModifier
+                    .fillMaxWidth()
+                    .clickable(actionStartActivity<MainActivity>()),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                modes.forEachIndexed { idx, mode ->
-                    val active = snapshot.listeningMode == mode
-                    val pending = snapshot.pendingListeningMode == mode
-                    val bg = when {
-                        active -> GlanceTheme.colors.primary
-                        pending -> GlanceTheme.colors.secondaryContainer
-                        else -> GlanceTheme.colors.surfaceVariant
+                Text(
+                    text = snapshot.targetName,
+                    style = TextStyle(
+                        color = ColorProvider(CtrlTextPrimary),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    maxLines = 1,
+                    modifier = GlanceModifier.defaultWeight()
+                )
+                WidgetBatteryCell("L", snapshot.leftBattery)
+                Spacer(modifier = GlanceModifier.width(10.dp))
+                WidgetBatteryCell("R", snapshot.rightBattery)
+                Spacer(modifier = GlanceModifier.width(10.dp))
+                WidgetBatteryCell("Case", snapshot.caseBattery)
+            }
+
+            Spacer(modifier = GlanceModifier.height(10.dp))
+
+            if (isReady) {
+                val modes = buildList {
+                    add(ListeningMode.ANC)
+                    add(ListeningMode.TRANSPARENCY)
+                    add(ListeningMode.ADAPTIVE)
+                    if (snapshot.allowOffMode) add(ListeningMode.OFF)
+                }
+                Row(
+                    modifier = GlanceModifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    modes.forEachIndexed { idx, mode ->
+                        val active = snapshot.listeningMode == mode
+                        val pending = snapshot.pendingListeningMode == mode
+                        val bg = when {
+                            active -> CtrlAccentBlue
+                            pending -> CtrlPendingBg
+                            else -> CtrlSurfaceElevated
+                        }
+                        val fg = when {
+                            active -> Color.White
+                            pending -> CtrlPendingFg
+                            else -> CtrlTextMuted
+                        }
+                        val label = if (modes.size >= 4 && mode == ListeningMode.TRANSPARENCY) {
+                            "Transp."
+                        } else {
+                            modeLabel(mode)
+                        }
+                        Box(
+                            modifier = GlanceModifier
+                                .defaultWeight()
+                                .background(bg)
+                                .cornerRadius(14.dp)
+                                .clickable(
+                                    actionRunCallback<SetListeningModeGlanceAction>(
+                                        actionParametersOf(PARAM_MODE_BYTE to mode.wireByte.toInt())
+                                    )
+                                )
+                                .padding(vertical = 8.dp, horizontal = 4.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (pending) "$label…" else label,
+                                style = TextStyle(
+                                    color = ColorProvider(fg),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                                ),
+                                maxLines = 1
+                            )
+                        }
+                        if (idx < modes.lastIndex) {
+                            Spacer(modifier = GlanceModifier.width(6.dp))
+                        }
                     }
-                    val fg = when {
-                        active -> GlanceTheme.colors.onPrimary
-                        pending -> GlanceTheme.colors.onSecondaryContainer
-                        else -> GlanceTheme.colors.onSurfaceVariant
-                    }
+                }
+            } else {
+                val isBusy = snapshot.connectionPhase == ConnectionPhase.CONNECTING_AUDIO ||
+                    snapshot.connectionPhase == ConnectionPhase.CONNECTING_AACP ||
+                    snapshot.connectionPhase == ConnectionPhase.HANDSHAKING ||
+                    snapshot.connectionPhase == ConnectionPhase.RECONNECTING
+                Row(
+                    modifier = GlanceModifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Box(
                         modifier = GlanceModifier
                             .defaultWeight()
-                            .background(bg)
-                            .cornerRadius(12.dp)
-                            .clickable(
-                                actionRunCallback<SetListeningModeGlanceAction>(
-                                    actionParametersOf(PARAM_MODE_BYTE to mode.wireByte.toInt())
-                                )
-                            )
-                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                            .background(if (isBusy) CtrlPendingBg else CtrlAccentBlue)
+                            .cornerRadius(14.dp)
+                            .clickable(actionRunCallback<ConnectGlanceAction>())
+                            .padding(vertical = 9.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = if (pending) "${modeLabel(mode)}…" else modeLabel(mode),
+                            text = if (isBusy) "Connecting…" else "Connect AirPods",
                             style = TextStyle(
-                                color = fg,
-                                fontSize = 11.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                            ),
-                            maxLines = 1
+                                color = ColorProvider(if (isBusy) CtrlPendingFg else Color.White),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         )
                     }
-                    if (idx < modes.lastIndex) {
-                        Spacer(modifier = GlanceModifier.width(6.dp))
-                    }
-                }
-            }
-        } else {
-            Row(
-                modifier = GlanceModifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(
-                    modifier = GlanceModifier
-                        .defaultWeight()
-                        .background(GlanceTheme.colors.primary)
-                        .cornerRadius(12.dp)
-                        .clickable(actionRunCallback<ConnectGlanceAction>())
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = when (snapshot.connectionPhase) {
-                            ConnectionPhase.CONNECTING_AUDIO,
-                            ConnectionPhase.CONNECTING_AACP,
-                            ConnectionPhase.HANDSHAKING -> "Connecting…"
-                            else -> "Connect AirPods"
-                        },
-                        style = TextStyle(
-                            color = GlanceTheme.colors.onPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    )
                 }
             }
         }

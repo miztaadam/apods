@@ -47,6 +47,16 @@ object ApodsMotion {
                 stiffness = Spring.StiffnessHigh
             )
         }
+
+    fun <T> pillSpring(reducedMotion: Boolean): AnimationSpec<T> =
+        if (reducedMotion) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioNoBouncy,
+                stiffness = Spring.StiffnessMedium
+            )
+        }
 }
 
 fun isReducedMotionEnabled(context: Context): Boolean = try {

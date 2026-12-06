@@ -13,28 +13,36 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -71,6 +79,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.State
@@ -85,10 +94,20 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -109,6 +128,10 @@ private val FindMyImmediateGreen = Color(0xFF30D158)
 private val FindMyNearBlue = Color(0xFF0A84FF)
 private val FindMyFarAmber = Color(0xFFFF9F0A)
 private val FindMyDangerRed = Color(0xFFFF453A)
+private val CardCornerShape = RoundedCornerShape(24.dp)
+
+// Hoisted outside composition, drawWithCache, and onDrawBehind for zero per-frame allocations.
+private val RadarRingFractions = floatArrayOf(0.52f, 0.75f, 0.98f)
 
 private val LOCATION_PERMISSIONS = arrayOf(
     Manifest.permission.ACCESS_FINE_LOCATION,
@@ -124,6 +147,7 @@ fun FindMyScreen(
 ) {
     val uiState by coordinator.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
@@ -131,6 +155,7 @@ fun FindMyScreen(
     val timeFormatter = remember {
         DateTimeFormatter.ofPattern("MMM d · HH:mm:ss", Locale.getDefault())
     }
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
     var showLocationRationale by remember { mutableStateOf(false) }
     var showLocationPermanentDenial by remember { mutableStateOf(false) }
@@ -204,19 +229,29 @@ fun FindMyScreen(
     }
 
     Scaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
-                title = { Text("Find My AirPods") },
+                title = {
+                    Text(
+                        text = "Find My AirPods",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
-                }
+                    StudioBackButton(onClick = onBack)
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surface
+                ),
+                scrollBehavior = scrollBehavior
             )
         }
     ) { innerPadding ->
@@ -251,6 +286,13 @@ fun FindMyScreen(
                 )
             }
 
+            item(key = "findmy_ping_header", contentType = "section_header") {
+                StudioSectionHeader(
+                    title = "Per-Bud Sound Ping",
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+
             item(key = "findmy_ping_controls", contentType = "ping_controls") {
                 BudPingControlsCard(
                     isAudioConnected = uiState.isAudioConnected,
@@ -258,12 +300,24 @@ fun FindMyScreen(
                     rightPlacement = uiState.rightPlacement,
                     isPinging = uiState.isPinging,
                     activePingTarget = uiState.activePingTarget,
+                    reducedMotion = reducedMotion,
                     onPlayPing = { target ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         scope.launch {
                             coordinator.playPing(target)
                         }
                     },
-                    onStopPing = coordinator::stopPing
+                    onStopPing = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coordinator.stopPing()
+                    }
+                )
+            }
+
+            item(key = "findmy_drop_header", contentType = "section_header") {
+                StudioSectionHeader(
+                    title = "Last-Known Drop Pin",
+                    modifier = Modifier.padding(top = 4.dp)
                 )
             }
 
@@ -273,8 +327,13 @@ fun FindMyScreen(
                     hasLocationPermission = uiState.hasLocationPermission,
                     timeFormatter = timeFormatter,
                     zoneId = zoneId,
-                    onRequestLocationPermission = { requestLocationPermission(captureAfterGrant = true) },
+                    reducedMotion = reducedMotion,
+                    onRequestLocationPermission = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        requestLocationPermission(captureAfterGrant = true)
+                    },
                     onCaptureNow = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         if (uiState.hasLocationPermission) {
                             scope.launch { coordinator.captureLocationNow() }
                         } else {
@@ -282,16 +341,23 @@ fun FindMyScreen(
                         }
                     },
                     onOpenMaps = { drop ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         val label = Uri.encode(drop.deviceName.ifBlank { "AirPods Pro 3" })
                         val geoUri =
                             "geo:${drop.latitude},${drop.longitude}?q=${drop.latitude},${drop.longitude}($label)"
                                 .toUri()
-                        val intent = Intent(Intent.ACTION_VIEW, geoUri)
-                        runCatching { context.startActivity(intent) }.onFailure {
+                        val activity = context.findActivity()
+                        val intent = Intent(Intent.ACTION_VIEW, geoUri).apply {
+                            if (activity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        runCatching { (activity ?: context).startActivity(intent) }.onFailure {
                             coordinator.setStatusMessage("No maps app installed to open coordinates")
                         }
                     },
-                    onClearPin = coordinator::clearDropPin
+                    onClearPin = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coordinator.clearDropPin()
+                    }
                 )
             }
         }
@@ -299,6 +365,8 @@ fun FindMyScreen(
 
     val blockedTarget = uiState.blockedInEarPrompt
     if (blockedTarget != null) {
+        val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+        val dangerRed = if (isDark) FindMyDangerRed else Color(0xFFC62828)
         val budLabel = when (blockedTarget) {
             PingTarget.LEFT -> "Left AirPod"
             PingTarget.RIGHT -> "Right AirPod"
@@ -310,7 +378,7 @@ fun FindMyScreen(
                 Icon(
                     imageVector = Icons.Rounded.WarningAmber,
                     contentDescription = null,
-                    tint = FindMyDangerRed
+                    tint = dangerRed
                 )
             },
             title = { Text("Eardrum Safety Warning") },
@@ -326,7 +394,7 @@ fun FindMyScreen(
                             coordinator.confirmInEarOverridePing()
                         }
                     },
-                    colors = ButtonDefaults.textButtonColors(contentColor = FindMyDangerRed)
+                    colors = ButtonDefaults.textButtonColors(contentColor = dangerRed)
                 ) {
                     Text("Play Anyway")
                 }
@@ -387,14 +455,14 @@ fun FindMyScreen(
                 TextButton(
                     onClick = {
                         showLocationPermanentDenial = false
-                        runCatching {
-                            context.startActivity(
-                                Intent(
-                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                    Uri.fromParts("package", context.packageName, null)
-                                )
-                            )
+                        val activity = context.findActivity()
+                        val intent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null)
+                        ).apply {
+                            if (activity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
+                        runCatching { (activity ?: context).startActivity(intent) }
                     }
                 ) {
                     Text("App Settings")
@@ -405,6 +473,62 @@ fun FindMyScreen(
                     Text("Cancel")
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun StudioBackButton(onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.padding(start = 4.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+            ),
+            modifier = Modifier.size(38.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier
+) {
+    Text(
+        text = title.uppercase(Locale.ROOT),
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.10.em
+        ),
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+        modifier = modifier.padding(horizontal = 4.dp)
+    )
+}
+
+@Composable
+private fun studioCardBorder(): BorderStroke {
+    val topColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.11f)
+    val bottomColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+    return remember(topColor, bottomColor) {
+        BorderStroke(
+            width = 1.dp,
+            brush = Brush.verticalGradient(listOf(topColor, bottomColor))
         )
     }
 }
@@ -422,8 +546,12 @@ private fun FindMyStatusBanner(
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = MaterialTheme.colorScheme.onSurface
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            )
         ) {
             Row(
                 modifier = Modifier
@@ -453,26 +581,31 @@ private fun ProximityRadarCard(
     bleRadarHighPriority: Boolean,
     reducedMotion: Boolean
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val immediateGreen = if (isDark) FindMyImmediateGreen else Color(0xFF157A34)
+    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val farAmber = if (isDark) FindMyFarAmber else Color(0xFFB25E00)
+
     val (bandLabel, bandColor, bandGuidance) = when (proximity.band) {
         ProximityBand.IMMEDIATE -> Triple(
             "IMMEDIATE",
-            FindMyImmediateGreen,
+            immediateGreen,
             "Right here · Signal is very strong"
         )
         ProximityBand.NEAR -> Triple(
             "NEAR",
-            FindMyNearBlue,
+            nearBlue,
             "Nearby · Move slowly to peak signal"
         )
         ProximityBand.FAR -> Triple(
             "FAR",
-            FindMyFarAmber,
+            farAmber,
             "Weak signal · Walk toward stronger dBm"
         )
         ProximityBand.UNKNOWN -> Triple(
             "SEARCHING",
             MaterialTheme.colorScheme.onSurfaceVariant,
-            "Listening for Apple Continuity BLE beacons"
+            "Scanning for nearby AirPods Bluetooth beacons"
         )
     }
 
@@ -482,7 +615,7 @@ private fun ProximityRadarCard(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 2_200, easing = LinearEasing),
+                animation = tween(durationMillis = 2_400, easing = LinearEasing),
                 repeatMode = RepeatMode.Restart
             ),
             label = "radar_wave"
@@ -493,7 +626,11 @@ private fun ProximityRadarCard(
 
     val strengthState: State<Float> = animateFloatAsState(
         targetValue = proximity.normalizedStrength,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 300f),
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(dampingRatio = 0.85f, stiffness = 300f)
+        },
         label = "radar_strength"
     )
 
@@ -501,8 +638,9 @@ private fun ProximityRadarCard(
     val rawText = rawRssiDbm?.let { "$it dBm" } ?: "—"
 
     Card(
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(
             modifier = Modifier
@@ -512,12 +650,14 @@ private fun ProximityRadarCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = bandColor.copy(alpha = 0.14f)
+                    color = bandColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, bandColor.copy(alpha = 0.28f)),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -532,14 +672,22 @@ private fun ProximityRadarCard(
                         Text(
                             text = bandLabel,
                             style = MaterialTheme.typography.labelMedium,
-                            color = bandColor
+                            color = bandColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
+                Spacer(modifier = Modifier.weight(1f))
+
                 Surface(
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceVariant
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -548,14 +696,15 @@ private fun ProximityRadarCard(
                         Icon(
                             imageVector = Icons.Rounded.Radar,
                             contentDescription = null,
-                            tint = if (bleRadarHighPriority) FindMyNearBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                            tint = if (bleRadarHighPriority) nearBlue else MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
                             text = if (bleRadarHighPriority) "High-Rate BLE" else "Standby BLE",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
                     }
                 }
@@ -568,33 +717,62 @@ private fun ProximityRadarCard(
                 ringTrackColor = MaterialTheme.colorScheme.outlineVariant,
                 pulseProgressState = pulseProgressState,
                 strengthState = strengthState,
-                modifier = Modifier.size(210.dp)
+                modifier = Modifier.size(228.dp)
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Rounded.Headphones,
-                        contentDescription = null,
-                        tint = bandColor,
-                        modifier = Modifier.size(26.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = smoothedText,
-                        style = MaterialTheme.typography.headlineMedium.copy(
-                            fontSize = 24.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                    border = BorderStroke(1.dp, bandColor.copy(alpha = 0.40f)),
+                    modifier = Modifier.size(106.dp)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Headphones,
+                            contentDescription = null,
+                            tint = bandColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = smoothedText,
+                            style = MaterialTheme.typography.titleLarge.copy(
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = bandColor.copy(alpha = 0.16f)
+                        ) {
+                            Text(
+                                text = bandLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.08.em
+                                ),
+                                color = bandColor,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Text(
                 text = targetName,
-                style = MaterialTheme.typography.titleMedium
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
@@ -606,23 +784,32 @@ private fun ProximityRadarCard(
             Spacer(modifier = Modifier.height(14.dp))
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 RadarStatPill(
                     label = "Smoothed",
                     value = smoothedText,
-                    modifier = Modifier.weight(1f)
+                    accentColor = bandColor,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
                 RadarStatPill(
                     label = "Latest BLE",
                     value = rawText,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
                 RadarStatPill(
                     label = "Signal",
                     value = "${(proximity.normalizedStrength * 100f).roundToInt()}%",
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
             }
         }
@@ -638,23 +825,40 @@ private fun RadarConcentricView(
     modifier: Modifier = Modifier,
     centerContent: @Composable () -> Unit
 ) {
+    val axisDash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
+
     Box(
         modifier = modifier.drawWithCache {
             val center = Offset(size.width * 0.5f, size.height * 0.5f)
             val maxRadius = size.minDimension * 0.47f
-            val innerCoreRadius = maxRadius * 0.40f
-            val ringStroke = Stroke(width = 1.5.dp.toPx())
+            val innerCoreRadius = maxRadius * 0.50f
+            val innerRingStroke = Stroke(width = 1.25.dp.toPx())
+            val outerRingStroke = Stroke(width = 1.75.dp.toPx())
             val waveStroke = Stroke(width = 2.dp.toPx())
-            val ringFractions = floatArrayOf(0.46f, 0.72f, 0.98f)
+            val axisStrokePx = 1.dp.toPx()
+
             val glowBrush = Brush.radialGradient(
                 colors = listOf(
-                    bandColor.copy(alpha = 0.24f),
-                    bandColor.copy(alpha = 0.06f),
+                    bandColor.copy(alpha = 0.28f),
+                    bandColor.copy(alpha = 0.11f),
+                    bandColor.copy(alpha = 0.03f),
                     Color.Transparent
                 ),
                 center = center,
                 radius = maxRadius
             )
+            val sweepBrush = Brush.sweepGradient(
+                colors = listOf(
+                    Color.Transparent,
+                    Color.Transparent,
+                    bandColor.copy(alpha = 0.06f),
+                    bandColor.copy(alpha = 0.28f)
+                ),
+                center = center
+            )
+            val axisColor = ringTrackColor.copy(alpha = 0.38f)
+            val trackColor = ringTrackColor.copy(alpha = 0.72f)
+            val activeRingColor = bandColor.copy(alpha = 0.78f)
 
             onDrawBehind {
                 drawCircle(
@@ -663,12 +867,40 @@ private fun RadarConcentricView(
                     center = center
                 )
 
-                for (fraction in ringFractions) {
+                val pulse = pulseProgressState?.value
+                if (pulse != null) {
+                    rotate(degrees = pulse * 360f, pivot = center) {
+                        drawCircle(
+                            brush = sweepBrush,
+                            radius = maxRadius * 0.98f,
+                            center = center
+                        )
+                    }
+                }
+
+                // Studio crosshair guidelines
+                drawLine(
+                    color = axisColor,
+                    start = Offset(center.x - maxRadius * 0.98f, center.y),
+                    end = Offset(center.x + maxRadius * 0.98f, center.y),
+                    strokeWidth = axisStrokePx,
+                    pathEffect = axisDash
+                )
+                drawLine(
+                    color = axisColor,
+                    start = Offset(center.x, center.y - maxRadius * 0.98f),
+                    end = Offset(center.x, center.y + maxRadius * 0.98f),
+                    strokeWidth = axisStrokePx,
+                    pathEffect = axisDash
+                )
+
+                for (i in RadarRingFractions.indices) {
+                    val fraction = RadarRingFractions[i]
                     drawCircle(
-                        color = ringTrackColor,
+                        color = trackColor,
                         radius = maxRadius * fraction,
                         center = center,
-                        style = ringStroke
+                        style = if (i == RadarRingFractions.lastIndex) outerRingStroke else innerRingStroke
                     )
                 }
 
@@ -676,19 +908,18 @@ private fun RadarConcentricView(
                 if (strength > 0.01f) {
                     val activeRadius = innerCoreRadius + (maxRadius - innerCoreRadius) * strength
                     drawCircle(
-                        color = bandColor.copy(alpha = 0.14f + 0.16f * strength),
+                        color = bandColor.copy(alpha = 0.12f + 0.16f * strength),
                         radius = activeRadius,
                         center = center
                     )
                     drawCircle(
-                        color = bandColor.copy(alpha = 0.75f),
+                        color = activeRingColor,
                         radius = activeRadius,
                         center = center,
                         style = waveStroke
                     )
                 }
 
-                val pulse = pulseProgressState?.value
                 if (pulse != null) {
                     val waveRadius = innerCoreRadius + (maxRadius - innerCoreRadius) * pulse
                     val waveAlpha = (1f - pulse).coerceIn(0f, 1f) * 0.55f
@@ -711,27 +942,48 @@ private fun RadarConcentricView(
 private fun RadarStatPill(
     label: String,
     value: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    accentColor: Color? = null
 ) {
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(
+            1.dp,
+            (accentColor ?: MaterialTheme.colorScheme.outlineVariant).copy(
+                alpha = if (accentColor != null) 0.28f else 0.42f
+            )
+        )
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = label.uppercase(Locale.ROOT),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.08.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
             )
-            Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.height(3.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurface
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = accentColor ?: MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -744,34 +996,74 @@ private fun BudPingControlsCard(
     rightPlacement: EarPlacement,
     isPinging: Boolean,
     activePingTarget: PingTarget?,
+    reducedMotion: Boolean,
     onPlayPing: (PingTarget) -> Unit,
     onStopPing: () -> Unit
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val dangerRed = if (isDark) FindMyDangerRed else Color(0xFFC62828)
+
+    val stopInteraction = remember { MutableInteractionSource() }
+    val isStopPressed by stopInteraction.collectIsPressedAsState()
+    val stopScaleState = animateFloatAsState(
+        targetValue = if (isStopPressed) 0.97f else 1f,
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
+        },
+        label = "stopPingScale"
+    )
+
     Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                                contentDescription = null,
+                                tint = nearBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Per-Bud Sound Ping",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Per-Bud Sound Ping", style = MaterialTheme.typography.titleMedium)
                 }
 
                 if (isPinging && activePingTarget != null) {
+                    val targetLabel = when (activePingTarget) {
+                        PingTarget.LEFT -> "Left"
+                        PingTarget.RIGHT -> "Right"
+                        PingTarget.BOTH -> "Both"
+                    }
                     Surface(
                         shape = CircleShape,
-                        color = FindMyNearBlue.copy(alpha = 0.14f)
+                        color = nearBlue.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, nearBlue.copy(alpha = 0.30f))
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -780,21 +1072,22 @@ private fun BudPingControlsCard(
                             Icon(
                                 imageVector = Icons.Rounded.GraphicEq,
                                 contentDescription = null,
-                                tint = FindMyNearBlue,
+                                tint = nearBlue,
                                 modifier = Modifier.size(14.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "Ringing ${activePingTarget.name}",
+                                text = "Ringing $targetLabel",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = FindMyNearBlue
+                                color = nearBlue,
+                                maxLines = 1
                             )
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = if (isAudioConnected) {
                     "Isolated 2.2–3.4 kHz stereo sweep. Buds currently in-ear are safety-blocked unless confirmed."
@@ -805,62 +1098,105 @@ private fun BudPingControlsCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 PlacementChip(
                     side = "Left",
                     placement = leftPlacement,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
                 PlacementChip(
                     side = "Right",
                     placement = rightPlacement,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
             }
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            val leftInEar = leftPlacement == EarPlacement.IN_EAR
+            val rightInEar = rightPlacement == EarPlacement.IN_EAR
+
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                PingTargetButton(
-                    label = "Ping Left",
-                    selected = isPinging && activePingTarget == PingTarget.LEFT,
-                    enabled = isAudioConnected,
-                    onClick = { onPlayPing(PingTarget.LEFT) },
-                    modifier = Modifier.weight(1f)
-                )
-                PingTargetButton(
-                    label = "Ping Right",
-                    selected = isPinging && activePingTarget == PingTarget.RIGHT,
-                    enabled = isAudioConnected,
-                    onClick = { onPlayPing(PingTarget.RIGHT) },
-                    modifier = Modifier.weight(1f)
-                )
-                PingTargetButton(
-                    label = "Ping Both",
-                    selected = isPinging && activePingTarget == PingTarget.BOTH,
-                    enabled = isAudioConnected,
-                    onClick = { onPlayPing(PingTarget.BOTH) },
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max)
+                        .padding(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    PingTargetPill(
+                        label = "Left",
+                        selected = isPinging && activePingTarget == PingTarget.LEFT,
+                        safetyGuarded = leftInEar,
+                        enabled = isAudioConnected,
+                        reducedMotion = reducedMotion,
+                        onClick = { onPlayPing(PingTarget.LEFT) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    PingTargetPill(
+                        label = "Right",
+                        selected = isPinging && activePingTarget == PingTarget.RIGHT,
+                        safetyGuarded = rightInEar,
+                        enabled = isAudioConnected,
+                        reducedMotion = reducedMotion,
+                        onClick = { onPlayPing(PingTarget.RIGHT) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    PingTargetPill(
+                        label = "Both",
+                        selected = isPinging && activePingTarget == PingTarget.BOTH,
+                        safetyGuarded = leftInEar || rightInEar,
+                        enabled = isAudioConnected,
+                        reducedMotion = reducedMotion,
+                        onClick = { onPlayPing(PingTarget.BOTH) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
             }
 
             if (isPinging) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 Button(
                     onClick = onStopPing,
+                    interactionSource = stopInteraction,
+                    shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = FindMyDangerRed,
+                        containerColor = dangerRed,
                         contentColor = Color.White
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .graphicsLayer {
+                            val s = stopScaleState.value
+                            scaleX = s
+                            scaleY = s
+                        }
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Stop,
@@ -881,20 +1217,28 @@ private fun PlacementChip(
     placement: EarPlacement,
     modifier: Modifier = Modifier
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val dangerRed = if (isDark) FindMyDangerRed else Color(0xFFC62828)
+    val immediateGreen = if (isDark) FindMyImmediateGreen else Color(0xFF157A34)
+    val farAmber = if (isDark) FindMyFarAmber else Color(0xFFB25E00)
+
     val (label, tint) = when (placement) {
-        EarPlacement.IN_EAR -> "In Ear (Guarded)" to FindMyDangerRed
-        EarPlacement.OUT_OF_EAR -> "Out of Ear" to FindMyImmediateGreen
-        EarPlacement.IN_CASE -> "In Case" to FindMyFarAmber
+        EarPlacement.IN_EAR -> "In Ear (Guarded)" to dangerRed
+        EarPlacement.OUT_OF_EAR -> "Out of Ear" to immediateGreen
+        EarPlacement.IN_CASE -> "In Case" to farAmber
     }
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = tint.copy(alpha = 0.12f)
+        shape = RoundedCornerShape(14.dp),
+        color = tint.copy(alpha = 0.11f),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.26f))
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
                 text = side,
@@ -904,43 +1248,102 @@ private fun PlacementChip(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = tint
+                color = tint,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f)
             )
         }
     }
 }
 
 @Composable
-private fun PingTargetButton(
+private fun PingTargetPill(
     label: String,
     selected: Boolean,
+    safetyGuarded: Boolean,
     enabled: Boolean,
+    reducedMotion: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (selected) {
-        Button(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = modifier,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val dangerRed = if (isDark) FindMyDangerRed else Color(0xFFC62828)
+    val immediateGreen = if (isDark) FindMyImmediateGreen else Color(0xFF157A34)
+
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scaleState = animateFloatAsState(
+        targetValue = if (isPressed && enabled) 0.97f else 1f,
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
+        },
+        label = "pingPillScale_$label"
+    )
+
+    val containerColor = when {
+        selected -> nearBlue
+        !enabled -> MaterialTheme.colorScheme.surfaceContainer
+        safetyGuarded -> dangerRed.copy(alpha = 0.12f)
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when {
+        selected -> Color.White
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+        safetyGuarded -> dangerRed
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val border = when {
+        selected -> BorderStroke(1.dp, nearBlue)
+        !enabled -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f))
+        safetyGuarded -> BorderStroke(1.dp, dangerRed.copy(alpha = 0.38f))
+        else -> BorderStroke(1.dp, immediateGreen.copy(alpha = 0.28f))
+    }
+
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        interactionSource = interactionSource,
+        shape = RoundedCornerShape(14.dp),
+        color = containerColor,
+        contentColor = contentColor,
+        border = border,
+        modifier = modifier
+            .heightIn(min = 52.dp)
+            .graphicsLayer {
+                val s = scaleState.value
+                scaleX = s
+                scaleY = s
+            }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             Icon(
-                imageVector = Icons.Rounded.NotificationsActive,
+                imageVector = when {
+                    selected -> Icons.Rounded.NotificationsActive
+                    safetyGuarded -> Icons.Rounded.WarningAmber
+                    else -> Icons.AutoMirrored.Rounded.VolumeUp
+                },
                 contentDescription = null,
-                modifier = Modifier.size(16.dp)
+                tint = contentColor,
+                modifier = Modifier.size(18.dp)
             )
-            Spacer(modifier = Modifier.width(4.dp))
-            Text(label, maxLines = 1)
-        }
-    } else {
-        FilledTonalButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = modifier,
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
-        ) {
-            Text(label, maxLines = 1)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = contentColor,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -951,14 +1354,30 @@ private fun LastKnownDropLocationCard(
     hasLocationPermission: Boolean,
     timeFormatter: DateTimeFormatter,
     zoneId: ZoneId,
+    reducedMotion: Boolean,
     onRequestLocationPermission: () -> Unit,
     onCaptureNow: () -> Unit,
     onOpenMaps: (DropLocation) -> Unit,
     onClearPin: () -> Unit
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val nearBlue = if (isDark) FindMyNearBlue else Color(0xFF005EC4)
+    val primaryInteraction = remember { MutableInteractionSource() }
+    val isPrimaryPressed by primaryInteraction.collectIsPressedAsState()
+    val primaryScaleState = animateFloatAsState(
+        targetValue = if (isPrimaryPressed) 0.97f else 1f,
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
+        },
+        label = "dropPrimaryScale"
+    )
+
     Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
@@ -966,14 +1385,25 @@ private fun LastKnownDropLocationCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.LocationOn,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = nearBlue.copy(alpha = 0.14f),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.LocationOn,
+                                contentDescription = null,
+                                tint = nearBlue,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text("Last-Known Drop Location", style = MaterialTheme.typography.titleMedium)
                 }
 
@@ -1003,20 +1433,24 @@ private fun LastKnownDropLocationCard(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = "${dropLocation.deviceName} · $formattedTime",
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurface
                 )
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
                         shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surfaceVariant
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
                     ) {
                         Text(
                             text = coordsText,
@@ -1026,25 +1460,38 @@ private fun LastKnownDropLocationCard(
                     }
                     Surface(
                         shape = CircleShape,
-                        color = FindMyNearBlue.copy(alpha = 0.14f)
+                        color = nearBlue.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, nearBlue.copy(alpha = 0.28f))
                     ) {
                         Text(
                             text = "±${dropLocation.accuracyMeters.roundToInt()} m",
                             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = FindMyNearBlue,
+                            color = nearBlue,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(14.dp))
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Max),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Button(
                         onClick = { onOpenMaps(dropLocation) },
-                        modifier = Modifier.weight(1f)
+                        interactionSource = primaryInteraction,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .heightIn(min = 46.dp)
+                            .graphicsLayer {
+                                val s = primaryScaleState.value
+                                scaleX = s
+                                scaleY = s
+                            }
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Map,
@@ -1056,7 +1503,11 @@ private fun LastKnownDropLocationCard(
                     }
                     OutlinedButton(
                         onClick = onCaptureNow,
-                        modifier = Modifier.weight(1f)
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .heightIn(min = 46.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MyLocation,
@@ -1068,7 +1519,7 @@ private fun LastKnownDropLocationCard(
                     }
                 }
             } else {
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = if (hasLocationPermission) {
                         "No drop location recorded yet. Apods automatically pins GPS coordinates when connected AirPods disconnect."
@@ -1078,11 +1529,14 @@ private fun LastKnownDropLocationCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(14.dp))
                 if (hasLocationPermission) {
                     FilledTonalButton(
                         onClick = onCaptureNow,
-                        modifier = Modifier.fillMaxWidth()
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 46.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MyLocation,
@@ -1095,7 +1549,16 @@ private fun LastKnownDropLocationCard(
                 } else {
                     Button(
                         onClick = onRequestLocationPermission,
-                        modifier = Modifier.fillMaxWidth()
+                        interactionSource = primaryInteraction,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .graphicsLayer {
+                                val s = primaryScaleState.value
+                                scaleX = s
+                                scaleY = s
+                            }
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.LocationOn,

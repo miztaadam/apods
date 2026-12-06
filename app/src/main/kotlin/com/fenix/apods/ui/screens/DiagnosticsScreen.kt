@@ -3,6 +3,7 @@ package com.fenix.apods.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -21,10 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -32,6 +30,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,11 +40,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.PacketDirection
 import com.fenix.apods.engine.transport.PacketLogEntry
+import com.fenix.apods.ui.components.ApodsCard
+import com.fenix.apods.ui.components.ApodsSegmentedControl
 import com.fenix.apods.ui.theme.ApodsColors
+import com.fenix.apods.ui.theme.apodsSemanticGreen
 import com.fenix.apods.ui.theme.tabular
 
 private enum class PacketFilter(val label: String) {
@@ -78,6 +81,10 @@ fun DiagnosticsScreen(
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surface
+                ),
                 title = { Text("AACP & BLE Diagnostics") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
@@ -113,13 +120,10 @@ fun DiagnosticsScreen(
                 top = innerPadding.calculateTopPadding() + 8.dp,
                 bottom = innerPadding.calculateBottomPadding() + 16.dp
             ),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item(key = "diag_summary", contentType = "summary") {
-                Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                ) {
+                ApodsCard(shape = RoundedCornerShape(20.dp)) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(
                             text = "Phase: ${snapshot.connectionPhase.name} · Driver: ${snapshot.profileDriverTier.name}",
@@ -136,23 +140,17 @@ fun DiagnosticsScreen(
             }
 
             item(key = "diag_filters", contentType = "filters") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PacketFilter.entries.forEach { option ->
-                        FilterChip(
-                            selected = filter == option,
-                            onClick = { filter = option },
-                            label = { Text(option.label) }
-                        )
-                    }
-                }
+                ApodsSegmentedControl(
+                    options = PacketFilter.entries,
+                    selected = filter,
+                    labelFor = { it.label },
+                    onSelect = { filter = it }
+                )
             }
 
             if (filteredPackets.isEmpty()) {
                 item(key = "diag_empty", contentType = "empty") {
-                    Card(
-                        shape = RoundedCornerShape(18.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                    ) {
+                    ApodsCard(shape = RoundedCornerShape(20.dp)) {
                         Text(
                             text = "No AACP packets captured yet. Connect AirPods to inspect live TX/RX traffic.",
                             style = MaterialTheme.typography.bodyMedium,
@@ -164,7 +162,10 @@ fun DiagnosticsScreen(
             } else {
                 itemsIndexed(
                     items = filteredPackets,
-                    key = { idx, item -> "${item.timestampElapsedMs}_${item.direction}_${item.opcodeHex}_$idx" },
+                    key = { idx, entry ->
+                        val ordinal = filteredPackets.size - 1 - idx
+                        "${entry.timestampElapsedMs}_${entry.direction}_${entry.rawHex.hashCode()}_$ordinal"
+                    },
                     contentType = { _, _ -> "packet_row" }
                 ) { _, entry ->
                     PacketRow(entry)
@@ -177,15 +178,13 @@ fun DiagnosticsScreen(
 @Composable
 private fun PacketRow(entry: PacketLogEntry) {
     val isTx = entry.direction == PacketDirection.TX
-    val badgeColor = if (isTx) ApodsColors.AccentBlue else ApodsColors.ReadyGreen
-    Card(
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
+    val rxGreen = apodsSemanticGreen()
+    val badgeColor = if (isTx) ApodsColors.AccentBlue else rxGreen
+    ApodsCard(shape = RoundedCornerShape(16.dp)) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 14.dp, vertical = 11.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -194,20 +193,24 @@ private fun PacketRow(entry: PacketLogEntry) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = badgeColor.copy(alpha = 0.16f)
+                        shape = RoundedCornerShape(999.dp),
+                        color = badgeColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.34f))
                     ) {
                         Text(
                             text = entry.direction.name,
                             style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
                             color = badgeColor,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = entry.opcodeHex,
-                        style = MaterialTheme.typography.labelMedium.tabular()
+                        style = MaterialTheme.typography.labelMedium.tabular(),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
                 Text(
@@ -216,7 +219,7 @@ private fun PacketRow(entry: PacketLogEntry) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = entry.rawHex.chunked(2).joinToString(" "),
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),

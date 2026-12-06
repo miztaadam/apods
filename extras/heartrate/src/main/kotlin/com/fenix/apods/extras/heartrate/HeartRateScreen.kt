@@ -6,26 +6,36 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -57,6 +67,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -78,9 +89,16 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -98,6 +116,7 @@ import kotlin.math.roundToInt
 private val HeartRed = Color(0xFFFF375F)
 private val ReadyGreen = Color(0xFF30D158)
 private val WarningAmber = Color(0xFFFF9F0A)
+private val CardCornerShape = RoundedCornerShape(24.dp)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -108,6 +127,7 @@ fun HeartRateScreen(
 ) {
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
@@ -115,6 +135,7 @@ fun HeartRateScreen(
     val sessionFormatter = remember {
         DateTimeFormatter.ofPattern("MMM d · HH:mm", Locale.getDefault())
     }
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
     var isActionBusy by remember { mutableStateOf(false) }
     var isSyncBusy by remember { mutableStateOf(false) }
@@ -160,19 +181,29 @@ fun HeartRateScreen(
     }
 
     Scaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
-                title = { Text("Heart Rate") },
+                title = {
+                    Text(
+                        text = "Heart Rate",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
-                }
+                    StudioBackButton(onClick = onBack)
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surface
+                ),
+                scrollBehavior = scrollBehavior
             )
         }
     ) { innerPadding ->
@@ -211,6 +242,7 @@ fun HeartRateScreen(
                     reducedMotion = reducedMotion,
                     onToggleMonitoring = {
                         if (isActionBusy) return@LiveHeartRateHeroCard
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         isActionBusy = true
                         scope.launch {
                             try {
@@ -227,6 +259,13 @@ fun HeartRateScreen(
                 )
             }
 
+            item(key = "hr_health_header", contentType = "section_header") {
+                StudioSectionHeader(
+                    title = "Health Connect",
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+
             item(key = "hr_health_connect", contentType = "health_connect") {
                 HealthConnectCard(
                     available = uiState.healthConnectAvailable,
@@ -235,6 +274,7 @@ fun HeartRateScreen(
                     isBusy = isSyncBusy,
                     onGrantOrSync = {
                         if (isSyncBusy) return@HealthConnectCard
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         when {
                             !uiState.healthConnectAvailable -> {
                                 runCatching {
@@ -264,44 +304,47 @@ fun HeartRateScreen(
             }
 
             item(key = "hr_sessions_header", contentType = "section_header") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp, start = 4.dp, end = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Recent Sessions",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = "${uiState.sessions.size}",
-                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
+                StudioSectionHeader(
+                    title = "Recent Sessions",
+                    trailing = "${uiState.sessions.size}",
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
 
             if (uiState.sessions.isEmpty()) {
                 item(key = "hr_sessions_empty", contentType = "empty_state") {
                     Card(
-                        shape = RoundedCornerShape(22.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        shape = CardCornerShape,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        border = studioCardBorder()
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(20.dp),
+                                .padding(22.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MonitorHeart,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(28.dp)
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                ),
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+                                    val heartAccent = if (isDark) HeartRed else Color(0xFFC91D42)
+                                    Icon(
+                                        imageVector = Icons.Rounded.MonitorHeart,
+                                        contentDescription = null,
+                                        tint = heartAccent.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
                             Text(
                                 text = "No heart rate sessions recorded yet",
                                 style = MaterialTheme.typography.titleSmall
@@ -333,6 +376,81 @@ fun HeartRateScreen(
 }
 
 @Composable
+private fun StudioBackButton(onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.padding(start = 4.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+            ),
+            modifier = Modifier.size(38.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    trailing: String? = null
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title.uppercase(Locale.ROOT),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.10.em
+            ),
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+        )
+        if (!trailing.isNullOrBlank()) {
+            Text(
+                text = trailing,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun studioCardBorder(): BorderStroke {
+    val topColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.11f)
+    val bottomColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+    return remember(topColor, bottomColor) {
+        BorderStroke(
+            width = 1.dp,
+            brush = Brush.verticalGradient(listOf(topColor, bottomColor))
+        )
+    }
+}
+
+@Composable
 private fun HeartRateStatusBanner(
     message: String?,
     onDismiss: () -> Unit
@@ -345,8 +463,12 @@ private fun HeartRateStatusBanner(
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = MaterialTheme.colorScheme.onSurface
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            )
         ) {
             Row(
                 modifier = Modifier
@@ -382,16 +504,35 @@ private fun LiveHeartRateHeroCard(
     reducedMotion: Boolean,
     onToggleMonitoring: () -> Unit
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val heartAccent = if (isDark) HeartRed else Color(0xFFC91D42)
+    val readyGreen = if (isDark) ReadyGreen else Color(0xFF157A34)
+    val warningAmber = if (isDark) WarningAmber else Color(0xFFB25E00)
+
     val (statusLabel, statusTint) = when (status) {
-        HeartRateStatus.STREAMING -> "Live Optical HRM" to HeartRed
-        HeartRateStatus.WAITING_FOR_SENSOR -> "Waiting for Sensor" to WarningAmber
-        HeartRateStatus.IDLE -> "Ready" to ReadyGreen
+        HeartRateStatus.STREAMING -> "Live Optical HRM" to heartAccent
+        HeartRateStatus.WAITING_FOR_SENSOR -> "Waiting for Sensor" to warningAmber
+        HeartRateStatus.IDLE -> "Ready" to readyGreen
         HeartRateStatus.DISCONNECTED -> "AirPods Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+    val buttonEnabled = !isBusy && (isAirPodsReady || isMonitoring)
+    val buttonInteraction = remember { MutableInteractionSource() }
+    val isButtonPressed by buttonInteraction.collectIsPressedAsState()
+    val buttonScaleState = animateFloatAsState(
+        targetValue = if (isButtonPressed && buttonEnabled) 0.97f else 1f,
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
+        },
+        label = "hrHeroButtonScale"
+    )
+
     Card(
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(
             modifier = Modifier
@@ -400,12 +541,14 @@ private fun LiveHeartRateHeroCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = statusTint.copy(alpha = 0.14f)
+                    color = statusTint.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, statusTint.copy(alpha = 0.28f)),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -420,56 +563,78 @@ private fun LiveHeartRateHeroCard(
                         Text(
                             text = statusLabel,
                             style = MaterialTheme.typography.labelMedium,
-                            color = statusTint
+                            color = statusTint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                Text(
-                    text = "1 Hz · RTBuddy",
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Spacer(modifier = Modifier.weight(1f))
+
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                    )
+                ) {
+                    Text(
+                        text = "1 Hz · Optical",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(18.dp))
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 PulsingHeartBadge(
                     status = status,
                     bpm = currentBpm,
+                    heartColor = heartAccent,
                     reducedMotion = reducedMotion
                 )
 
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
                             text = currentBpm?.toString() ?: "—",
                             style = MaterialTheme.typography.displaySmall.copy(
-                                fontSize = 52.sp,
-                                lineHeight = 56.sp,
+                                fontSize = 56.sp,
+                                lineHeight = 60.sp,
                                 fontWeight = FontWeight.Bold,
-                                fontFeatureSettings = "tnum"
+                                fontFeatureSettings = "tnum",
+                                letterSpacing = (-0.03).em
                             ),
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.alignByBaseline()
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(7.dp))
                         Text(
                             text = "BPM",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = HeartRed,
-                            modifier = Modifier.padding(bottom = 8.dp)
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.06.em
+                            ),
+                            color = heartAccent,
+                            modifier = Modifier.alignByBaseline()
                         )
                     }
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = when (status) {
                             HeartRateStatus.STREAMING -> "Reading from AirPods optical sensor"
                             HeartRateStatus.WAITING_FOR_SENSOR -> "Keep earbuds snug in ear to lock pulse"
                             HeartRateStatus.IDLE -> "Tap Start for spot check or workout tracking"
-                            HeartRateStatus.DISCONNECTED -> "Connect AirPods Pro 3 over AACP to measure"
+                            HeartRateStatus.DISCONNECTED -> "Connect AirPods Pro 3 to measure"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -481,33 +646,42 @@ private fun LiveHeartRateHeroCard(
 
             HeartRateSparkline(
                 samples = samples,
-                lineColor = HeartRed,
+                lineColor = heartAccent,
                 gridColor = MaterialTheme.colorScheme.outlineVariant,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(120.dp)
+                    .height(126.dp)
             )
 
             Spacer(modifier = Modifier.height(16.dp))
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 SessionMetricPill(
                     label = "Min",
                     value = sessionMinBpm?.toString() ?: "—",
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
                 SessionMetricPill(
                     label = "Avg",
                     value = sessionAvgBpm?.toString() ?: "—",
-                    modifier = Modifier.weight(1f)
+                    accentColor = if (sessionAvgBpm != null) heartAccent else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
                 SessionMetricPill(
                     label = "Max",
                     value = sessionMaxBpm?.toString() ?: "—",
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
             }
 
@@ -515,16 +689,25 @@ private fun LiveHeartRateHeroCard(
 
             Button(
                 onClick = onToggleMonitoring,
-                enabled = !isBusy && (isAirPodsReady || isMonitoring),
+                enabled = buttonEnabled,
+                interactionSource = buttonInteraction,
+                shape = RoundedCornerShape(16.dp),
                 colors = if (isMonitoring) {
                     ButtonDefaults.buttonColors(
-                        containerColor = HeartRed,
+                        containerColor = heartAccent,
                         contentColor = Color.White
                     )
                 } else {
                     ButtonDefaults.buttonColors()
                 },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 50.dp)
+                    .graphicsLayer {
+                        val s = buttonScaleState.value
+                        scaleX = s
+                        scaleY = s
+                    }
             ) {
                 Icon(
                     imageVector = if (isMonitoring) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
@@ -537,7 +720,8 @@ private fun LiveHeartRateHeroCard(
                         "Stop & Save Session"
                     } else {
                         "Start Spot Check / Workout"
-                    }
+                    },
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }
@@ -548,6 +732,7 @@ private fun LiveHeartRateHeroCard(
 private fun PulsingHeartBadge(
     status: HeartRateStatus,
     bpm: Int?,
+    heartColor: Color,
     reducedMotion: Boolean
 ) {
     val shouldAnimate = !reducedMotion &&
@@ -573,24 +758,60 @@ private fun PulsingHeartBadge(
         null
     }
 
-    Surface(
-        shape = CircleShape,
-        color = HeartRed.copy(alpha = 0.14f),
-        modifier = Modifier.size(60.dp)
+    val isStreaming = status == HeartRateStatus.STREAMING
+    val glowAlphaBase = when {
+        isStreaming -> 0.42f
+        status == HeartRateStatus.WAITING_FOR_SENSOR -> 0.28f
+        else -> 0.20f
+    }
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(76.dp)
+            .drawWithCache {
+                val center = Offset(size.width * 0.5f, size.height * 0.5f)
+                val maxRadius = size.minDimension * 0.5f
+                val ambientGlowBrush = Brush.radialGradient(
+                    colors = listOf(
+                        heartColor.copy(alpha = glowAlphaBase),
+                        heartColor.copy(alpha = glowAlphaBase * 0.35f),
+                        Color.Transparent
+                    ),
+                    center = center,
+                    radius = maxRadius
+                )
+                onDrawBehind {
+                    val pulseNormalized = ((pulseScaleState?.value ?: 1f) - 0.94f) / 0.22f
+                    val haloRadius = maxRadius * (0.86f + 0.14f * pulseNormalized.coerceIn(0f, 1f))
+                    drawCircle(
+                        brush = ambientGlowBrush,
+                        radius = haloRadius,
+                        center = center
+                    )
+                }
+            }
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = Icons.Rounded.Favorite,
-                contentDescription = "Heart Rate",
-                tint = HeartRed,
-                modifier = Modifier
-                    .size(30.dp)
-                    .graphicsLayer {
-                        val scale = pulseScaleState?.value ?: 1.0f
-                        scaleX = scale
-                        scaleY = scale
-                    }
-            )
+        Surface(
+            shape = CircleShape,
+            color = heartColor.copy(alpha = 0.15f),
+            border = BorderStroke(1.dp, heartColor.copy(alpha = 0.35f)),
+            modifier = Modifier.size(58.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.Favorite,
+                    contentDescription = "Heart Rate",
+                    tint = heartColor,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .graphicsLayer {
+                            val scale = pulseScaleState?.value ?: 1.0f
+                            scaleX = scale
+                            scaleY = scale
+                        }
+                )
+            }
         }
     }
 }
@@ -607,14 +828,18 @@ private fun HeartRateSparkline(
     val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 8f), 0f) }
 
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+        ),
         modifier = modifier
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 10.dp, vertical = 12.dp)
+                .padding(horizontal = 12.dp, vertical = 14.dp)
                 .drawWithCache {
                     linePath.rewind()
                     fillPath.rewind()
@@ -625,11 +850,17 @@ private fun HeartRateSparkline(
 
                     val fillBrush = Brush.verticalGradient(
                         colors = listOf(
-                            lineColor.copy(alpha = 0.30f),
-                            lineColor.copy(alpha = 0.02f)
+                            lineColor.copy(alpha = 0.36f),
+                            lineColor.copy(alpha = 0.12f),
+                            Color.Transparent
                         ),
                         startY = 0f,
                         endY = height
+                    )
+                    val glowStroke = Stroke(
+                        width = 7.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round
                     )
                     val strokeStyle = Stroke(
                         width = 2.5.dp.toPx(),
@@ -685,10 +916,25 @@ private fun HeartRateSparkline(
                         }
                     }
 
+                    val dotHaloRadius = 11.dp.toPx()
+                    val dotHaloBrush = if (hasPoints) {
+                        Brush.radialGradient(
+                            colors = listOf(
+                                lineColor.copy(alpha = 0.50f),
+                                lineColor.copy(alpha = 0.14f),
+                                Color.Transparent
+                            ),
+                            center = lastPoint,
+                            radius = dotHaloRadius
+                        )
+                    } else {
+                        null
+                    }
+
                     onDrawBehind {
                         val midY = size.height * 0.5f
                         drawLine(
-                            color = gridColor,
+                            color = gridColor.copy(alpha = 0.55f),
                             start = Offset(0f, midY),
                             end = Offset(size.width, midY),
                             strokeWidth = 1.dp.toPx(),
@@ -699,15 +945,27 @@ private fun HeartRateSparkline(
                             if (count > 1) {
                                 drawPath(path = fillPath, brush = fillBrush)
                             }
+                            drawPath(
+                                path = linePath,
+                                color = lineColor.copy(alpha = 0.22f),
+                                style = glowStroke
+                            )
                             drawPath(path = linePath, color = lineColor, style = strokeStyle)
+                            if (dotHaloBrush != null) {
+                                drawCircle(
+                                    brush = dotHaloBrush,
+                                    radius = dotHaloRadius,
+                                    center = lastPoint
+                                )
+                            }
                             drawCircle(
-                                color = lineColor.copy(alpha = 0.28f),
-                                radius = 7.dp.toPx(),
+                                color = lineColor,
+                                radius = 4.dp.toPx(),
                                 center = lastPoint
                             )
                             drawCircle(
-                                color = lineColor,
-                                radius = 3.5.dp.toPx(),
+                                color = Color.White.copy(alpha = 0.90f),
+                                radius = 1.75.dp.toPx(),
                                 center = lastPoint
                             )
                         }
@@ -730,27 +988,46 @@ private fun HeartRateSparkline(
 private fun SessionMetricPill(
     label: String,
     value: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    accentColor: Color? = null
 ) {
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(
+            1.dp,
+            (accentColor ?: MaterialTheme.colorScheme.outlineVariant).copy(
+                alpha = if (accentColor != null) 0.28f else 0.42f
+            )
+        )
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = label.uppercase(Locale.ROOT),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.08.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
             )
-            Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.height(3.dp))
             Text(
                 text = if (value == "—") "—" else "$value bpm",
-                style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurface
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = accentColor ?: MaterialTheme.colorScheme.onSurface,
+                textAlign = TextAlign.Center
             )
         }
     }
@@ -764,27 +1041,39 @@ private fun HealthConnectCard(
     isBusy: Boolean,
     onGrantOrSync: () -> Unit
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val readyGreen = if (isDark) ReadyGreen else Color(0xFF157A34)
+    val warningAmber = if (isDark) WarningAmber else Color(0xFFB25E00)
+    val pendingAccent = if (isDark) MaterialTheme.colorScheme.primary else Color(0xFF006788)
+
     val (statusIcon, statusTint, statusText) = when {
         !available -> Triple(
             Icons.Rounded.WarningAmber,
-            WarningAmber,
+            warningAmber,
             "Health Connect unavailable or update needed"
         )
         !granted -> Triple(
             Icons.Rounded.WarningAmber,
-            WarningAmber,
+            warningAmber,
             "Write permission needed to sync BPM sessions"
         )
         else -> Triple(
             Icons.Rounded.CheckCircle,
-            ReadyGreen,
-            "Connected · Ready to sync HeartRateRecord"
+            readyGreen,
+            "Connected · Ready to sync heart rate data"
         )
     }
 
+    val badgeTint = when {
+        !available || !granted -> warningAmber
+        unsyncedCount == 0 -> readyGreen
+        else -> pendingAccent
+    }
+
     Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(
             modifier = Modifier
@@ -796,14 +1085,25 @@ private fun HealthConnectCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = statusIcon,
-                        contentDescription = null,
-                        tint = statusTint,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = statusTint.copy(alpha = 0.14f),
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = statusIcon,
+                                contentDescription = null,
+                                tint = statusTint,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = "Health Connect Sync",
                         style = MaterialTheme.typography.titleMedium
@@ -812,25 +1112,26 @@ private fun HealthConnectCard(
 
                 Surface(
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceVariant
+                    color = badgeTint.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, badgeTint.copy(alpha = 0.28f))
                 ) {
                     Text(
                         text = if (unsyncedCount == 0) "Synced" else "$unsyncedCount pending",
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = badgeTint,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = statusText,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             val buttonLabel = when {
                 !available -> "Open Health Connect"
@@ -842,7 +1143,10 @@ private fun HealthConnectCard(
             FilledTonalButton(
                 onClick = onGrantOrSync,
                 enabled = !isBusy && (!available || !granted || unsyncedCount > 0),
-                modifier = Modifier.fillMaxWidth()
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 46.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Sync,
@@ -862,9 +1166,12 @@ private fun HeartRateSessionCard(
     formatter: DateTimeFormatter,
     zoneId: ZoneId
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val heartAccent = if (isDark) HeartRed else Color(0xFFC91D42)
     val startedLabel = remember(session.startedAtEpochMs, formatter, zoneId) {
         formatter.format(Instant.ofEpochMilli(session.startedAtEpochMs).atZone(zoneId))
     }
+    val isActiveSession = session.endedAtEpochMs == null
     val durationLabel = remember(session.startedAtEpochMs, session.endedAtEpochMs) {
         val end = session.endedAtEpochMs
         if (end == null) {
@@ -882,8 +1189,9 @@ private fun HeartRateSessionCard(
     }
 
     Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(
             modifier = Modifier
@@ -897,35 +1205,70 @@ private fun HeartRateSessionCard(
             ) {
                 Text(
                     text = startedLabel,
-                    style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum")
+                    style = MaterialTheme.typography.titleSmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 )
-                Text(
-                    text = "$durationLabel · ${session.sampleCount} samples",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = if (isActiveSession) {
+                        heartAccent.copy(alpha = 0.14f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (isActiveSession) {
+                            heartAccent.copy(alpha = 0.30f)
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        }
+                    )
+                ) {
+                    Text(
+                        text = "$durationLabel · ${session.sampleCount} samples",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = if (isActiveSession) heartAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Max),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SessionMetricPill(
                     label = "Min",
                     value = if (session.sampleCount > 0) session.minBpm.toString() else "—",
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
                 SessionMetricPill(
                     label = "Avg",
                     value = if (session.sampleCount > 0) session.avgBpm.toString() else "—",
-                    modifier = Modifier.weight(1f)
+                    accentColor = if (session.sampleCount > 0) heartAccent else null,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
                 SessionMetricPill(
                     label = "Max",
                     value = if (session.sampleCount > 0) session.maxBpm.toString() else "—",
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
                 )
             }
         }

@@ -1,10 +1,16 @@
 package com.fenix.apods.extras.audiopro
 
+import android.content.Context
+import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +22,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -45,32 +52,51 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlin.math.abs
 
 private val RecorderActiveRed = Color(0xFFFF453A)
+private val RecorderCyanGlow = Color(0xFF5AC8FA)
 private val RecorderReadyGreen = Color(0xFF30D158)
 
+private const val WAVEFORM_SLOT_COUNT = 32
+
 /**
- * Inline 64 kHz AAC-ELD Hi-Res Mic Recorder card embedded on `AudioScreen`.
+ * Inline 64 kHz Studio Mic Recorder card embedded on `AudioScreen`.
  */
 @Composable
 fun HiResRecorderCard(
@@ -79,42 +105,88 @@ fun HiResRecorderCard(
 ) {
     val uiState by recorder.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val reducedMotion = remember(context) { isRecorderReducedMotionEnabled(context) }
     val scope = rememberCoroutineScope()
     var isActionBusy by remember { mutableStateOf(false) }
 
+    val topEdgeColor = if (uiState.isRecording) {
+        RecorderActiveRed.copy(alpha = 0.44f)
+    } else {
+        MaterialTheme.colorScheme.onSurface.copy(alpha = 0.11f)
+    }
+    val bottomEdgeColor = if (uiState.isRecording) {
+        RecorderCyanGlow.copy(alpha = 0.28f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+    }
+    val borderBrush = remember(topEdgeColor, bottomEdgeColor) {
+        Brush.verticalGradient(listOf(topEdgeColor, bottomEdgeColor))
+    }
+
+    val ambientAlphaState = animateFloatAsState(
+        targetValue = when {
+            uiState.isRecording -> 1f
+            uiState.isAirPodsReady -> 0.4f
+            else -> 0f
+        },
+        animationSpec = if (reducedMotion) snap() else tween(durationMillis = 360),
+        label = "recorderAmbientGlow"
+    )
+
     Card(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, borderBrush),
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
-        HiResRecorderContent(
-            uiState = uiState,
-            isActionBusy = isActionBusy,
-            onToggleRecord = {
-                if (isActionBusy) return@HiResRecorderContent
-                isActionBusy = true
-                scope.launch {
-                    try {
-                        if (uiState.isRecording) {
-                            recorder.stopRecording()
-                        } else {
-                            recorder.startRecording()
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .recorderAmbientGlow(
+                    isRecording = uiState.isRecording,
+                    alphaState = ambientAlphaState
+                )
+        ) {
+            HiResRecorderContent(
+                uiState = uiState,
+                isActionBusy = isActionBusy,
+                reducedMotion = reducedMotion,
+                onToggleRecord = {
+                    if (isActionBusy) return@HiResRecorderContent
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    isActionBusy = true
+                    scope.launch {
+                        try {
+                            if (uiState.isRecording) {
+                                recorder.stopRecording()
+                            } else {
+                                recorder.startRecording()
+                            }
+                        } finally {
+                            isActionBusy = false
                         }
-                    } finally {
-                        isActionBusy = false
                     }
-                }
-            },
-            onTogglePlayback = recorder::togglePlayback,
-            onShare = { rec ->
-                runCatching {
-                    context.startActivity(WavRecorder.createShareIntent(context, rec))
-                }
-            },
-            onDelete = recorder::deleteRecording,
-            onDismissStatus = recorder::clearStatusMessage,
-            modifier = Modifier.padding(16.dp)
-        )
+                },
+                onTogglePlayback = { rec ->
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    recorder.togglePlayback(rec)
+                },
+                onShare = { rec ->
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    runCatching {
+                        context.startActivity(WavRecorder.createShareIntent(context, rec))
+                    }
+                },
+                onDelete = { rec ->
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    recorder.deleteRecording(rec)
+                },
+                onDismissStatus = recorder::clearStatusMessage,
+                modifier = Modifier.padding(18.dp)
+            )
+        }
     }
 }
 
@@ -126,20 +198,49 @@ fun HiResRecorderScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+
     Scaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
-                title = { Text("64 kHz Hi-Res Recorder") },
+                title = {
+                    Text(
+                        text = "64 kHz Studio Recorder",
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back"
-                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                            border = BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.09f)
+                            ),
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                    contentDescription = "Back",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surface
+                ),
+                scrollBehavior = scrollBehavior
             )
         }
     ) { innerPadding ->
@@ -154,7 +255,7 @@ fun HiResRecorderScreen(
                 bottom = innerPadding.calculateBottomPadding() + 24.dp
             )
         ) {
-            item(key = "hi_res_recorder_card") {
+            item(key = "hi_res_recorder_card", contentType = "recorder_card") {
                 HiResRecorderCard(recorder = recorder)
             }
         }
@@ -165,6 +266,7 @@ fun HiResRecorderScreen(
 private fun HiResRecorderContent(
     uiState: WavRecorderUiState,
     isActionBusy: Boolean,
+    reducedMotion: Boolean,
     onToggleRecord: () -> Unit,
     onTogglePlayback: (SavedRecording) -> Unit,
     onShare: (SavedRecording) -> Unit,
@@ -172,13 +274,28 @@ private fun HiResRecorderContent(
     onDismissStatus: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val studioCyan = if (isDark) RecorderCyanGlow else MaterialTheme.colorScheme.secondary
+    val readyGreen = if (isDark) RecorderReadyGreen else Color(0xFF1B8A3A)
+
     val (statusLabel, statusTint) = when {
-        uiState.isRecording -> "Recording 64 kHz" to RecorderActiveRed
-        uiState.isAirPodsReady -> "A2DP Intact" to RecorderReadyGreen
+        uiState.isRecording -> "Live · 64 kHz" to RecorderActiveRed
+        uiState.isAirPodsReady -> "A2DP Intact" to readyGreen
         else -> "Standby" to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Column(modifier = modifier.fillMaxWidth()) {
+        Text(
+            text = "STUDIO CAPTURE",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.10.em
+            ),
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -186,34 +303,78 @@ private fun HiResRecorderContent(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.GraphicEq,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = if (uiState.isRecording) {
+                        RecorderActiveRed.copy(alpha = 0.18f)
+                    } else {
+                        studioCyan.copy(alpha = 0.14f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (uiState.isRecording) {
+                            RecorderActiveRed.copy(alpha = 0.42f)
+                        } else {
+                            studioCyan.copy(alpha = 0.32f)
+                        }
+                    ),
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = if (uiState.isRecording) RecorderActiveRed else studioCyan,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(12.dp))
                 Column {
-                    Text("64 kHz Hi-Res Mic Recorder", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "AAC-ELD (0x58) · No 16 kHz HFP fallback",
+                        text = "64 kHz Studio Mic Recorder",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Lossless mono PCM · Full stereo A2DP",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
+
             Surface(
                 shape = CircleShape,
-                color = statusTint.copy(alpha = 0.14f)
+                color = statusTint.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, statusTint.copy(alpha = 0.30f))
             ) {
-                Text(
-                    text = statusLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = statusTint,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = statusTint,
+                        modifier = Modifier.size(6.dp)
+                    ) {}
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = statusTint
+                    )
+                }
             }
         }
 
@@ -225,9 +386,13 @@ private fun HiResRecorderContent(
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp),
+                    .padding(top = 12.dp),
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                )
             ) {
                 Row(
                     modifier = Modifier
@@ -250,51 +415,120 @@ private fun HiResRecorderContent(
 
         Spacer(modifier = Modifier.height(14.dp))
 
+        // Studio telemetry & glowing live waveform deck
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.85f),
+            border = BorderStroke(
+                1.dp,
+                if (uiState.isRecording) {
+                    RecorderActiveRed.copy(alpha = 0.32f)
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+                }
+            ),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 14.dp, vertical = 14.dp)
             ) {
-                WaveformMeter(
-                    bars = uiState.waveformBars,
-                    activeColor = if (uiState.isRecording) RecorderActiveRed else MaterialTheme.colorScheme.primary,
-                    idleColor = MaterialTheme.colorScheme.outlineVariant,
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(36.dp)
-                )
-                Text(
-                    text = formatElapsedTimer(uiState.elapsedMs),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        fontFeatureSettings = "tnum"
-                    ),
-                    color = if (uiState.isRecording) RecorderActiveRed else MaterialTheme.colorScheme.onSurface
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (uiState.isRecording) {
+                            RecorderActiveRed.copy(alpha = 0.16f)
+                        } else {
+                            studioCyan.copy(alpha = 0.12f)
+                        }
+                    ) {
+                        Text(
+                            text = "64 kHz · 16-bit WAV",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = if (uiState.isRecording) {
+                                RecorderActiveRed
+                            } else {
+                                studioCyan
+                            },
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    Text(
+                        text = "1,024 kbps · Mono",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    WaveformMeter(
+                        bars = uiState.waveformBars,
+                        currentLevel = uiState.currentLevel,
+                        isRecording = uiState.isRecording,
+                        reducedMotion = reducedMotion,
+                        topColor = if (uiState.isRecording) RecorderCyanGlow else MaterialTheme.colorScheme.primary,
+                        bottomColor = if (uiState.isRecording) RecorderActiveRed else RecorderCyanGlow,
+                        glowColor = if (uiState.isRecording) RecorderActiveRed else RecorderCyanGlow,
+                        idleColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                    )
+
+                    Text(
+                        text = formatRecorderTimer(uiState.elapsedMs),
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum"
+                        ),
+                        color = if (uiState.isRecording) {
+                            RecorderActiveRed
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(14.dp))
 
         Button(
             onClick = onToggleRecord,
             enabled = !isActionBusy && (uiState.isAirPodsReady || uiState.isRecording),
+            shape = CircleShape,
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
             colors = if (uiState.isRecording) {
                 ButtonDefaults.buttonColors(
                     containerColor = RecorderActiveRed,
                     contentColor = Color.White
                 )
             } else {
-                ButtonDefaults.buttonColors()
+                ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
             },
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 50.dp)
         ) {
             Icon(
                 imageVector = if (uiState.isRecording) Icons.Rounded.Stop else Icons.Rounded.Mic,
@@ -303,13 +537,14 @@ private fun HiResRecorderContent(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = if (uiState.isRecording) "Stop & Save 64 kHz WAV" else "Record 64 kHz WAV"
+                text = if (uiState.isRecording) "Stop & Save 64 kHz WAV" else "Record 64 kHz WAV",
+                style = MaterialTheme.typography.labelLarge
             )
         }
 
-        Spacer(modifier = Modifier.height(14.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(16.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+        Spacer(modifier = Modifier.height(12.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -317,21 +552,35 @@ private fun HiResRecorderContent(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Saved Recordings",
-                style = MaterialTheme.typography.labelLarge
-            )
-            Text(
-                text = "${uiState.recordings.size}",
-                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                text = "SAVED RECORDINGS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.10.em
+                ),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh
+            ) {
+                Text(
+                    text = "${uiState.recordings.size}",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+            }
         }
 
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(8.dp))
 
         if (uiState.recordings.isEmpty()) {
             Text(
-                text = "No WAV clips yet. Connect AirPods Pro 3 and tap Record to capture 64 kHz mono PCM.",
+                text = "No studio clips yet. Connect AirPods Pro 3 and tap Record to capture lossless 64 kHz WAV.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -351,35 +600,140 @@ private fun HiResRecorderContent(
     }
 }
 
+private fun Modifier.recorderAmbientGlow(
+    isRecording: Boolean,
+    alphaState: State<Float>
+): Modifier = drawWithCache {
+    val crimsonBrush = Brush.radialGradient(
+        colors = listOf(RecorderActiveRed.copy(alpha = 0.16f), Color.Transparent),
+        center = Offset(size.width * 0.86f, size.height * 0.08f),
+        radius = size.maxDimension * 0.72f
+    )
+    val cyanBrush = Brush.radialGradient(
+        colors = listOf(RecorderCyanGlow.copy(alpha = 0.11f), Color.Transparent),
+        center = Offset(size.width * 0.14f, size.height * 0.18f),
+        radius = size.maxDimension * 0.65f
+    )
+    onDrawBehind {
+        val alpha = alphaState.value
+        if (alpha > 0.005f) {
+            drawRect(brush = cyanBrush, alpha = alpha)
+            if (isRecording) {
+                drawRect(brush = crimsonBrush, alpha = alpha)
+            }
+        }
+    }
+}
+
 @Composable
 private fun WaveformMeter(
     bars: List<Float>,
-    activeColor: Color,
+    currentLevel: Float,
+    isRecording: Boolean,
+    reducedMotion: Boolean,
+    topColor: Color,
+    bottomColor: Color,
+    glowColor: Color,
     idleColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val slotCount = 32
+    val targetBars = remember { FloatArray(WAVEFORM_SLOT_COUNT) }
+    val smoothedBars = remember { FloatArray(WAVEFORM_SLOT_COUNT) }
+    val frameTick = remember { mutableLongStateOf(0L) }
+
+    SideEffect {
+        var changed = false
+        for (i in 0 until WAVEFORM_SLOT_COUNT) {
+            val sampleIdx = i - (WAVEFORM_SLOT_COUNT - bars.size)
+            val raw = when {
+                !isRecording -> 0f
+                sampleIdx in bars.indices -> bars[sampleIdx]
+                i == WAVEFORM_SLOT_COUNT - 1 -> currentLevel
+                else -> 0f
+            }
+            targetBars[i] = raw.coerceIn(0f, 1f)
+            if (reducedMotion && smoothedBars[i] != targetBars[i]) {
+                smoothedBars[i] = targetBars[i]
+                changed = true
+            }
+        }
+        if (reducedMotion && changed) {
+            frameTick.longValue = frameTick.longValue + 1L
+        }
+    }
+
+    LaunchedEffect(isRecording, reducedMotion) {
+        if (reducedMotion) return@LaunchedEffect
+        while (isActive) {
+            var anyMoving = false
+            withFrameNanos {
+                for (i in 0 until WAVEFORM_SLOT_COUNT) {
+                    val diff = targetBars[i] - smoothedBars[i]
+                    if (abs(diff) > 0.002f) {
+                        smoothedBars[i] = smoothedBars[i] + diff * 0.28f
+                        anyMoving = true
+                    } else if (smoothedBars[i] != targetBars[i]) {
+                        smoothedBars[i] = targetBars[i]
+                        anyMoving = true
+                    }
+                }
+                if (anyMoving) {
+                    frameTick.longValue = frameTick.longValue + 1L
+                }
+            }
+            if (!isRecording && !anyMoving) {
+                break
+            }
+        }
+    }
+
     Box(
         modifier = modifier.drawWithCache {
-            val slotWidth = size.width / slotCount.toFloat()
+            val slotWidth = size.width / WAVEFORM_SLOT_COUNT.toFloat()
             val barWidth = (slotWidth * 0.56f).coerceAtLeast(2.dp.toPx())
+            val glowWidth = barWidth * 1.55f
             val corner = CornerRadius(barWidth * 0.5f, barWidth * 0.5f)
+            val glowCorner = CornerRadius(glowWidth * 0.5f, glowWidth * 0.5f)
             val maxHeight = size.height
             val minHeight = 4.dp.toPx().coerceAtMost(maxHeight)
+            val activeBrush = Brush.verticalGradient(listOf(topColor, bottomColor))
+            val haloColor = glowColor.copy(alpha = 0.24f)
+            val glowVerticalPad = 3.dp.toPx()
 
             onDrawBehind {
-                for (i in 0 until slotCount) {
-                    val sampleIdx = i - (slotCount - bars.size)
-                    val level = if (sampleIdx in bars.indices) bars[sampleIdx].coerceIn(0f, 1f) else 0f
-                    val barHeight = (minHeight + (maxHeight - minHeight) * level).coerceIn(minHeight, maxHeight)
+                // Subscribe draw phase to smoothed frame updates without recomposing.
+                if (frameTick.longValue < 0L) return@onDrawBehind
+
+                for (i in 0 until WAVEFORM_SLOT_COUNT) {
+                    val level = smoothedBars[i].coerceIn(0f, 1f)
+                    val barHeight = (minHeight + (maxHeight - minHeight) * level)
+                        .coerceIn(minHeight, maxHeight)
                     val x = i * slotWidth + (slotWidth - barWidth) * 0.5f
                     val y = (maxHeight - barHeight) * 0.5f
-                    drawRoundRect(
-                        color = if (level > 0.01f) activeColor else idleColor,
-                        topLeft = Offset(x, y),
-                        size = Size(barWidth, barHeight),
-                        cornerRadius = corner
-                    )
+                    if (level > 0.03f) {
+                        val glowHeight = (barHeight + glowVerticalPad).coerceAtMost(maxHeight)
+                        val glowX = x - (glowWidth - barWidth) * 0.5f
+                        val glowY = (maxHeight - glowHeight) * 0.5f
+                        drawRoundRect(
+                            color = haloColor,
+                            topLeft = Offset(glowX, glowY),
+                            size = Size(glowWidth, glowHeight),
+                            cornerRadius = glowCorner
+                        )
+                        drawRoundRect(
+                            brush = activeBrush,
+                            topLeft = Offset(x, y),
+                            size = Size(barWidth, barHeight),
+                            cornerRadius = corner
+                        )
+                    } else {
+                        drawRoundRect(
+                            color = idleColor,
+                            topLeft = Offset(x, y),
+                            size = Size(barWidth, barHeight),
+                            cornerRadius = corner
+                        )
+                    }
                 }
             }
         }
@@ -394,55 +748,117 @@ private fun SavedRecordingRow(
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val playingAccent = if (isDark) RecorderCyanGlow else MaterialTheme.colorScheme.primary
+
     Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(
+            1.dp,
+            if (isPlaying) {
+                playingAccent.copy(alpha = 0.42f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.32f)
+            }
+        )
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onTogglePlay) {
-                Icon(
-                    imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                    contentDescription = if (isPlaying) "Stop playback" else "Play recording",
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = if (isPlaying) {
+                        playingAccent.copy(alpha = 0.20f)
+                    } else {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                    },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "Stop playback" else "Play recording",
+                            tint = if (isPlaying) playingAccent else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
-            Column(modifier = Modifier.weight(1f)) {
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp)
+            ) {
                 Text(
                     text = recording.fileName,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "${formatElapsedTimer(recording.durationMs)} · ${formatByteSize(recording.sizeBytes)} · 64 kHz WAV",
+                    text = "${formatShortDuration(recording.durationMs)} · ${formatByteSize(recording.sizeBytes)} · 64 kHz WAV",
                     style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onShare) {
+
+            RowIconPill(
+                icon = Icons.Rounded.Share,
+                contentDescription = "Share ${recording.fileName}",
+                onClick = onShare
+            )
+            RowIconPill(
+                icon = Icons.Rounded.DeleteOutline,
+                contentDescription = "Delete ${recording.fileName}",
+                onClick = onDelete
+            )
+        }
+    }
+}
+
+@Composable
+private fun RowIconPill(
+    icon: ImageVector,
+    contentDescription: String,
+    onClick: () -> Unit
+) {
+    IconButton(onClick = onClick) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.size(34.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
                 Icon(
-                    imageVector = Icons.Rounded.Share,
-                    contentDescription = "Share ${recording.fileName}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            IconButton(onClick = onDelete) {
-                Icon(
-                    imageVector = Icons.Rounded.DeleteOutline,
-                    contentDescription = "Delete ${recording.fileName}",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
     }
 }
 
-private fun formatElapsedTimer(elapsedMs: Long): String {
+private fun formatRecorderTimer(elapsedMs: Long): String {
+    val safeMs = elapsedMs.coerceAtLeast(0L)
+    val totalSeconds = safeMs / 1_000L
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    val tenths = (safeMs % 1_000L) / 100L
+    return String.format(Locale.US, "%02d:%02d.%d", minutes, seconds, tenths)
+}
+
+private fun formatShortDuration(elapsedMs: Long): String {
     val totalSeconds = (elapsedMs / 1_000L).coerceAtLeast(0L)
     val minutes = totalSeconds / 60L
     val seconds = totalSeconds % 60L
@@ -453,4 +869,14 @@ private fun formatByteSize(bytes: Long): String = when {
     bytes >= 1_048_576L -> String.format(Locale.US, "%.1f MB", bytes / 1_048_576.0)
     bytes >= 1_024L -> String.format(Locale.US, "%d KB", bytes / 1_024L)
     else -> "$bytes B"
+}
+
+private fun isRecorderReducedMotionEnabled(context: Context): Boolean = try {
+    Settings.Global.getFloat(
+        context.contentResolver,
+        Settings.Global.ANIMATOR_DURATION_SCALE,
+        1.0f
+    ) <= 0f
+} catch (_: Throwable) {
+    false
 }

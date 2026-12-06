@@ -9,11 +9,34 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Equalizer
@@ -21,18 +44,36 @@ import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -54,7 +95,11 @@ import com.fenix.apods.ui.screens.SettingsScreen
 import com.fenix.apods.ui.screens.ToolsScreen
 import com.fenix.apods.ui.screens.openAppDetails
 import com.fenix.apods.ui.screens.readSetupChecklistStatus
+import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.ApodsTheme
+import com.fenix.apods.ui.theme.LocalApodsDarkTheme
+import com.fenix.apods.ui.theme.LocalReducedMotion
+import com.fenix.apods.ui.theme.rememberSpecularBorderBrush
 import com.fenix.apods.viewmodel.ApodsViewModel
 
 private enum class TopTab(
@@ -69,6 +114,7 @@ private enum class TopTab(
 }
 
 private const val ROUTE_DIAGNOSTICS = "diagnostics"
+private const val KEY_SHOW_ONBOARDING = "apods_show_onboarding"
 
 class MainActivity : ComponentActivity() {
 
@@ -116,7 +162,9 @@ class MainActivity : ComponentActivity() {
         val initialChecklist = readSetupChecklistStatus(this)
         setupComplete = initialChecklist.coreComplete
         pendingExtraRoute = extractOpenRoute(intent)
-        if (isHealthConnectRationaleIntent(intent)) {
+        if (savedInstanceState != null) {
+            showOnboarding = savedInstanceState.getBoolean(KEY_SHOW_ONBOARDING, false)
+        } else if (isHealthConnectRationaleIntent(intent)) {
             showHealthConnectRationale = true
         } else if (!initialChecklist.bluetoothGranted || !initialChecklist.notificationsGranted) {
             showOnboarding = true
@@ -245,6 +293,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_SHOW_ONBOARDING, showOnboarding)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -342,6 +395,7 @@ private fun ApodsRoot(
     val packets by viewModel.diagnostics.collectAsStateWithLifecycle()
     val registeredTools by ExtraToolRegistry.toolDestinations.collectAsStateWithLifecycle()
     val inlineSlots by ExtraToolRegistry.inlineSlots.collectAsStateWithLifecycle()
+    val reducedMotion = LocalReducedMotion.current
 
     LaunchedEffect(pendingExtraRoute, registeredTools) {
         val targetRoute = pendingExtraRoute ?: return@LaunchedEffect
@@ -355,147 +409,281 @@ private fun ApodsRoot(
 
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
-    val isTopTab = TopTab.entries.any { tab ->
+    val selectedTabIndex = TopTab.entries.indexOfFirst { tab ->
         currentDestination?.hierarchy?.any { it.route == tab.route } == true
     }
+    val isTopTab = selectedTabIndex >= 0
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = if (isTopTab || currentDestination == null) {
-            WindowInsets.safeDrawing
-        } else {
-            WindowInsets(0, 0, 0, 0)
-        },
-        bottomBar = {
-            if (isTopTab || currentDestination == null) {
-                NavigationBar {
-                    TopTab.entries.forEach { tab ->
-                        val selected = currentDestination?.hierarchy?.any { it.route == tab.route } == true
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = {
-                                navController.navigate(tab.route) {
-                                    popUpTo(navController.graph.findStartDestination().id) {
-                                        saveState = true
-                                    }
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            },
-                            icon = { Icon(tab.icon, contentDescription = tab.label) },
-                            label = { Text(tab.label) }
-                        )
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = if (isTopTab || currentDestination == null) {
+                WindowInsets.safeDrawing
+            } else {
+                WindowInsets(0, 0, 0, 0)
+            }
+        ) { innerPadding ->
+            val layoutDirection = LocalLayoutDirection.current
+            val listContentPadding = PaddingValues(
+                start = innerPadding.calculateStartPadding(layoutDirection) + 16.dp,
+                end = innerPadding.calculateEndPadding(layoutDirection) + 16.dp,
+                top = innerPadding.calculateTopPadding() + 10.dp,
+                bottom = innerPadding.calculateBottomPadding() + 92.dp
+            )
+
+            NavHost(
+                navController = navController,
+                startDestination = TopTab.PODS.route,
+                enterTransition = {
+                    fadeIn(tween(durationMillis = if (reducedMotion) 0 else 180))
+                },
+                exitTransition = {
+                    fadeOut(tween(durationMillis = if (reducedMotion) 0 else 140))
+                },
+                popEnterTransition = {
+                    fadeIn(tween(durationMillis = if (reducedMotion) 0 else 180))
+                },
+                popExitTransition = {
+                    fadeOut(tween(durationMillis = if (reducedMotion) 0 else 140))
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .consumeWindowInsets(innerPadding)
+            ) {
+                composable(TopTab.PODS.route) {
+                    PodsScreen(
+                        uiState = uiState,
+                        inlineSlots = inlineSlots,
+                        setupComplete = setupComplete,
+                        contentPadding = listContentPadding,
+                        onConnect = viewModel::connect,
+                        onDisconnect = viewModel::disconnect,
+                        onSelectBondedDevice = viewModel::selectTargetDevice,
+                        onSelectListeningMode = viewModel::selectListeningMode,
+                        onAdaptiveStrengthChanged = viewModel::onAdaptiveStrengthChanged,
+                        onConversationAwarenessChanged = viewModel::setConversationAwareness,
+                        onPersonalizedVolumeChanged = viewModel::setPersonalizedVolume,
+                        onOneBudAncChanged = viewModel::setOneBudAnc,
+                        onEarDetectionPolicyChanged = viewModel::setEarDetectionPolicy,
+                        onDismissError = viewModel::dismissErrorBanner,
+                        onDismissNotice = viewModel::dismissStatusNotice,
+                        onOpenOnboarding = onOpenOnboarding
+                    )
+                }
+
+                composable(TopTab.AUDIO.route) {
+                    AudioScreen(
+                        uiState = uiState,
+                        inlineSlots = inlineSlots,
+                        contentPadding = listContentPadding,
+                        onCustomEqEnabledChanged = viewModel::setCustomEqEnabled,
+                        onApplyCustomEqPreset = viewModel::applyCustomEqPreset,
+                        onCustomEqBandsChanged = viewModel::onCustomEqBandsChanged,
+                        onAccommodationTogglesChanged = viewModel::updateAccommodationToggles,
+                        onAccommodationBandChanged = viewModel::updateAccommodationBand,
+                        onResetAccommodationFlat = viewModel::resetAccommodationFlat,
+                        onApplyAccommodation = viewModel::applyHeadphoneAccommodation,
+                        onDismissError = viewModel::dismissErrorBanner,
+                        onDismissNotice = viewModel::dismissStatusNotice
+                    )
+                }
+
+                composable(TopTab.TOOLS.route) {
+                    ToolsScreen(
+                        uiState = uiState,
+                        packetCount = packets.size,
+                        registeredTools = registeredTools,
+                        contentPadding = listContentPadding,
+                        onRenameAirPods = viewModel::renameAirPods,
+                        onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
+                        onOpenExtraTool = { tool -> navController.navigate(tool.route) },
+                        onDismissError = viewModel::dismissErrorBanner,
+                        onDismissNotice = viewModel::dismissStatusNotice
+                    )
+                }
+
+                composable(TopTab.SETTINGS.route) {
+                    SettingsScreen(
+                        uiState = uiState,
+                        inlineSlots = inlineSlots,
+                        contentPadding = listContentPadding,
+                        onSetListeningModeCycle = viewModel::setListeningModeCycle,
+                        onSetPressSpeed = viewModel::setPressSpeed,
+                        onSetHoldDuration = viewModel::setHoldDuration,
+                        onSetSwipeVolumeEnabled = viewModel::setSwipeVolumeEnabled,
+                        onSetSwipeVolumeSpeed = viewModel::setSwipeVolumeSpeed,
+                        onSetCallControls = viewModel::setCallControls,
+                        onSetMicMode = viewModel::setMicMode,
+                        onSetSleepDetection = viewModel::setSleepDetection,
+                        onSetPpe = viewModel::setPpe,
+                        onPpeCapChanged = viewModel::onPpeCapLevelChanged,
+                        onSetDynamicEndOfCharge = viewModel::setDynamicEndOfCharge,
+                        onSetAllowOffMode = viewModel::setAllowOffMode,
+                        onChimeVolumeChanged = viewModel::onChimeVolumeChanged,
+                        onSetInCaseToneEnabled = viewModel::setInCaseToneEnabled,
+                        onInCaseToneVolumeChanged = viewModel::onInCaseToneVolumeChanged,
+                        onSetAutoConnectEnabled = viewModel::setAutoConnectEnabled,
+                        onSetQsTileOpensSheet = viewModel::setQsTileOpensSheet,
+                        onSetShizukuFallbackEnabled = viewModel::setShizukuFallbackEnabled,
+                        onOpenOnboarding = onOpenOnboarding,
+                        onDismissError = viewModel::dismissErrorBanner,
+                        onDismissNotice = viewModel::dismissStatusNotice
+                    )
+                }
+
+                composable(ROUTE_DIAGNOSTICS) {
+                    DiagnosticsScreen(
+                        snapshot = uiState.snapshot,
+                        packets = packets,
+                        onBack = { navController.popBackStack() }
+                    )
+                }
+
+                registeredTools.values.forEach { destination ->
+                    composable(destination.route) {
+                        destination.content { navController.popBackStack() }
                     }
                 }
             }
         }
-    ) { innerPadding ->
-        val listContentPadding = PaddingValues(
-            start = 16.dp,
-            end = 16.dp,
-            top = innerPadding.calculateTopPadding() + 12.dp,
-            bottom = innerPadding.calculateBottomPadding() + 16.dp
-        )
 
-        NavHost(
-            navController = navController,
-            startDestination = TopTab.PODS.route,
+        if (isTopTab || currentDestination == null) {
+            FloatingPillDock(
+                selectedIndex = selectedTabIndex.coerceAtLeast(0),
+                onSelectTab = { tab ->
+                    navController.navigate(tab.route) {
+                        popUpTo(navController.graph.findStartDestination().id) {
+                            saveState = true
+                        }
+                        launchSingleTop = true
+                        restoreState = true
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp, vertical = 10.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun FloatingPillDock(
+    selectedIndex: Int,
+    onSelectTab: (TopTab) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val reducedMotion = LocalReducedMotion.current
+    val isDark = LocalApodsDarkTheme.current
+    val haptic = LocalHapticFeedback.current
+    val animatedIndex: State<Float> = animateFloatAsState(
+        targetValue = selectedIndex.toFloat(),
+        animationSpec = ApodsMotion.pillSpring(reducedMotion),
+        label = "floatingDockSlide"
+    )
+    val pillFill = MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.22f else 0.13f)
+    val pillBorder = MaterialTheme.colorScheme.primary.copy(alpha = if (isDark) 0.45f else 0.30f)
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(30.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        border = BorderStroke(1.dp, rememberSpecularBorderBrush()),
+        shadowElevation = 14.dp
+    ) {
+        Row(
             modifier = Modifier
-                .fillMaxSize()
-                .consumeWindowInsets(innerPadding)
+                .fillMaxWidth()
+                .padding(6.dp)
+                .drawWithCache {
+                    val corner = CornerRadius(24.dp.toPx(), 24.dp.toPx())
+                    val borderStroke = Stroke(width = 1.dp.toPx())
+                    onDrawBehind {
+                        val count = TopTab.entries.size
+                        val tabWidth = size.width / count
+                        val left = animatedIndex.value.coerceIn(0f, (count - 1).toFloat()) * tabWidth
+                        drawRoundRect(
+                            color = pillFill,
+                            topLeft = Offset(left, 0f),
+                            size = Size(tabWidth, size.height),
+                            cornerRadius = corner
+                        )
+                        drawRoundRect(
+                            color = pillBorder,
+                            topLeft = Offset(left, 0f),
+                            size = Size(tabWidth, size.height),
+                            cornerRadius = corner,
+                            style = borderStroke
+                        )
+                    }
+                },
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            composable(TopTab.PODS.route) {
-                PodsScreen(
-                    uiState = uiState,
-                    inlineSlots = inlineSlots,
-                    setupComplete = setupComplete,
-                    contentPadding = listContentPadding,
-                    onConnect = viewModel::connect,
-                    onDisconnect = viewModel::disconnect,
-                    onSelectBondedDevice = viewModel::selectTargetDevice,
-                    onSelectListeningMode = viewModel::selectListeningMode,
-                    onAdaptiveStrengthChanged = viewModel::onAdaptiveStrengthChanged,
-                    onConversationAwarenessChanged = viewModel::setConversationAwareness,
-                    onPersonalizedVolumeChanged = viewModel::setPersonalizedVolume,
-                    onOneBudAncChanged = viewModel::setOneBudAnc,
-                    onEarDetectionPolicyChanged = viewModel::setEarDetectionPolicy,
-                    onDismissError = viewModel::dismissErrorBanner,
-                    onDismissNotice = viewModel::dismissStatusNotice,
-                    onOpenOnboarding = onOpenOnboarding
+            TopTab.entries.forEachIndexed { idx, tab ->
+                val isSelected = idx == selectedIndex
+                val interactionSource = remember { MutableInteractionSource() }
+                val isPressed by interactionSource.collectIsPressedAsState()
+                val scale = animateFloatAsState(
+                    targetValue = if (isPressed) 0.95f else 1f,
+                    animationSpec = ApodsMotion.pressSpring(reducedMotion),
+                    label = "dockTabScale_${tab.name}"
                 )
-            }
-
-            composable(TopTab.AUDIO.route) {
-                AudioScreen(
-                    uiState = uiState,
-                    inlineSlots = inlineSlots,
-                    contentPadding = listContentPadding,
-                    onCustomEqEnabledChanged = viewModel::setCustomEqEnabled,
-                    onApplyCustomEqPreset = viewModel::applyCustomEqPreset,
-                    onCustomEqBandsChanged = viewModel::onCustomEqBandsChanged,
-                    onAccommodationTogglesChanged = viewModel::updateAccommodationToggles,
-                    onAccommodationBandChanged = viewModel::updateAccommodationBand,
-                    onResetAccommodationFlat = viewModel::resetAccommodationFlat,
-                    onApplyAccommodation = viewModel::applyHeadphoneAccommodation,
-                    onDismissError = viewModel::dismissErrorBanner,
-                    onDismissNotice = viewModel::dismissStatusNotice
+                val itemColor by animateColorAsState(
+                    targetValue = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    animationSpec = tween(durationMillis = if (reducedMotion) 0 else 150),
+                    label = "dockTabColor_${tab.name}"
                 )
-            }
 
-            composable(TopTab.TOOLS.route) {
-                ToolsScreen(
-                    uiState = uiState,
-                    packetCount = packets.size,
-                    registeredTools = registeredTools,
-                    contentPadding = listContentPadding,
-                    onRenameAirPods = viewModel::renameAirPods,
-                    onOpenDiagnostics = { navController.navigate(ROUTE_DIAGNOSTICS) },
-                    onOpenExtraTool = { tool -> navController.navigate(tool.route) },
-                    onDismissError = viewModel::dismissErrorBanner,
-                    onDismissNotice = viewModel::dismissStatusNotice
-                )
-            }
-
-            composable(TopTab.SETTINGS.route) {
-                SettingsScreen(
-                    uiState = uiState,
-                    inlineSlots = inlineSlots,
-                    contentPadding = listContentPadding,
-                    onSetListeningModeCycle = viewModel::setListeningModeCycle,
-                    onSetPressSpeed = viewModel::setPressSpeed,
-                    onSetHoldDuration = viewModel::setHoldDuration,
-                    onSetSwipeVolumeEnabled = viewModel::setSwipeVolumeEnabled,
-                    onSetSwipeVolumeSpeed = viewModel::setSwipeVolumeSpeed,
-                    onSetCallControls = viewModel::setCallControls,
-                    onSetMicMode = viewModel::setMicMode,
-                    onSetSleepDetection = viewModel::setSleepDetection,
-                    onSetPpe = viewModel::setPpe,
-                    onPpeCapChanged = viewModel::onPpeCapLevelChanged,
-                    onSetDynamicEndOfCharge = viewModel::setDynamicEndOfCharge,
-                    onSetAllowOffMode = viewModel::setAllowOffMode,
-                    onChimeVolumeChanged = viewModel::onChimeVolumeChanged,
-                    onSetInCaseToneEnabled = viewModel::setInCaseToneEnabled,
-                    onInCaseToneVolumeChanged = viewModel::onInCaseToneVolumeChanged,
-                    onSetAutoConnectEnabled = viewModel::setAutoConnectEnabled,
-                    onSetQsTileOpensSheet = viewModel::setQsTileOpensSheet,
-                    onSetShizukuFallbackEnabled = viewModel::setShizukuFallbackEnabled,
-                    onOpenOnboarding = onOpenOnboarding,
-                    onDismissError = viewModel::dismissErrorBanner,
-                    onDismissNotice = viewModel::dismissStatusNotice
-                )
-            }
-
-            composable(ROUTE_DIAGNOSTICS) {
-                DiagnosticsScreen(
-                    snapshot = uiState.snapshot,
-                    packets = packets,
-                    onBack = { navController.popBackStack() }
-                )
-            }
-
-            registeredTools.values.forEach { destination ->
-                composable(destination.route) {
-                    destination.content { navController.popBackStack() }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 52.dp)
+                        .graphicsLayer {
+                            val s = scale.value
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .clip(RoundedCornerShape(24.dp))
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                            role = Role.Tab
+                        ) {
+                            if (!isSelected) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                            onSelectTab(tab)
+                        }
+                        .semantics {
+                            this.selected = isSelected
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            imageVector = tab.icon,
+                            contentDescription = null,
+                            tint = itemColor,
+                            modifier = Modifier.size(21.dp)
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = tab.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = itemColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }

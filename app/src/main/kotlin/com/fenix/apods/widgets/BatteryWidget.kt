@@ -4,11 +4,11 @@ import android.content.Context
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
-import androidx.glance.GlanceTheme
 import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
@@ -17,6 +17,7 @@ import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
 import androidx.glance.layout.Alignment
+import androidx.glance.layout.Box
 import androidx.glance.layout.Column
 import androidx.glance.layout.Row
 import androidx.glance.layout.Spacer
@@ -27,6 +28,7 @@ import androidx.glance.layout.padding
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
 import com.fenix.apods.MainActivity
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
@@ -34,6 +36,15 @@ import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.BatteryReading
 import com.fenix.apods.protocol.model.ChargeStatus
 import com.fenix.apods.ui.components.modeLabel
+
+private val WidgetBorderColor = Color(0xFF283144)
+private val WidgetSurfaceColor = Color(0xFF0E1118)
+private val WidgetTextPrimary = Color(0xFFF5F7FA)
+private val WidgetTextMuted = Color(0xFF9BA5B6)
+private val WidgetAccentBlue = Color(0xFF0A84FF)
+private val WidgetReadyGreen = Color(0xFF30D158)
+private val WidgetWarningAmber = Color(0xFFFF9F0A)
+private val WidgetErrorRed = Color(0xFFFF453A)
 
 /**
  * 2x1 Glance Home Screen Battery Widget showing 1% Left / Right / Case telemetry and connection state.
@@ -43,9 +54,7 @@ class BatteryWidget : GlanceAppWidget() {
         val engine = ApodsEngine.getInstance(context.applicationContext)
         provideContent {
             val snapshot by engine.snapshot.collectAsState()
-            GlanceTheme {
-                BatteryWidgetContent(snapshot)
-            }
+            BatteryWidgetContent(snapshot)
         }
     }
 }
@@ -65,48 +74,65 @@ private fun BatteryWidgetContent(snapshot: ApodsSnapshot) {
         ConnectionPhase.RECONNECTING -> "Reconnecting"
         ConnectionPhase.DISCONNECTED -> "Standby"
     }
+    val statusColor = when (snapshot.connectionPhase) {
+        ConnectionPhase.READY -> WidgetReadyGreen
+        ConnectionPhase.BLE_NEARBY -> WidgetAccentBlue
+        ConnectionPhase.CONNECTING_AUDIO,
+        ConnectionPhase.CONNECTING_AACP,
+        ConnectionPhase.HANDSHAKING,
+        ConnectionPhase.RECONNECTING -> WidgetWarningAmber
+        ConnectionPhase.DISCONNECTED -> WidgetTextMuted
+    }
 
-    Column(
+    Box(
         modifier = GlanceModifier
             .fillMaxSize()
-            .background(GlanceTheme.colors.surface)
-            .cornerRadius(20.dp)
-            .clickable(actionStartActivity<MainActivity>())
-            .padding(12.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .background(WidgetBorderColor)
+            .cornerRadius(22.dp)
+            .padding(1.dp)
     ) {
-        Row(
-            modifier = GlanceModifier.fillMaxWidth(),
+        Column(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .background(WidgetSurfaceColor)
+                .cornerRadius(21.dp)
+                .clickable(actionStartActivity<MainActivity>())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = snapshot.targetName,
-                style = TextStyle(
-                    color = GlanceTheme.colors.onSurface,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold
-                ),
-                maxLines = 1,
-                modifier = GlanceModifier.defaultWeight()
-            )
-            Text(
-                text = statusText,
-                style = TextStyle(
-                    color = GlanceTheme.colors.primary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium
-                ),
-                maxLines = 1
-            )
-        }
-        Spacer(modifier = GlanceModifier.height(6.dp))
-        Row(
-            modifier = GlanceModifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            WidgetBatteryCell("L", snapshot.leftBattery, GlanceModifier.defaultWeight())
-            WidgetBatteryCell("R", snapshot.rightBattery, GlanceModifier.defaultWeight())
-            WidgetBatteryCell("Case", snapshot.caseBattery, GlanceModifier.defaultWeight())
+            Row(
+                modifier = GlanceModifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = snapshot.targetName,
+                    style = TextStyle(
+                        color = ColorProvider(WidgetTextPrimary),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    ),
+                    maxLines = 1,
+                    modifier = GlanceModifier.defaultWeight()
+                )
+                Text(
+                    text = statusText,
+                    style = TextStyle(
+                        color = ColorProvider(statusColor),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    ),
+                    maxLines = 1
+                )
+            }
+            Spacer(modifier = GlanceModifier.height(8.dp))
+            Row(
+                modifier = GlanceModifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                WidgetBatteryCell("L", snapshot.leftBattery, GlanceModifier.defaultWeight())
+                WidgetBatteryCell("R", snapshot.rightBattery, GlanceModifier.defaultWeight())
+                WidgetBatteryCell("Case", snapshot.caseBattery, GlanceModifier.defaultWeight())
+            }
         }
     }
 }
@@ -123,6 +149,14 @@ internal fun WidgetBatteryCell(
     } else {
         "—"
     }
+    val valueColor = when {
+        reading == null -> WidgetTextMuted
+        reading.status == ChargeStatus.CHARGING -> WidgetReadyGreen
+        reading.level <= 10 -> WidgetErrorRed
+        reading.level <= 25 -> WidgetWarningAmber
+        else -> WidgetTextPrimary
+    }
+
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally
@@ -130,7 +164,7 @@ internal fun WidgetBatteryCell(
         Text(
             text = label,
             style = TextStyle(
-                color = GlanceTheme.colors.onSurfaceVariant,
+                color = ColorProvider(WidgetTextMuted),
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Medium
             )
@@ -138,7 +172,7 @@ internal fun WidgetBatteryCell(
         Text(
             text = value,
             style = TextStyle(
-                color = GlanceTheme.colors.onSurface,
+                color = ColorProvider(valueColor),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold
             )

@@ -2,7 +2,6 @@ package com.fenix.apods.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -11,17 +10,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,6 +29,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -41,16 +38,19 @@ import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.ui.ExtraInlineSlot
 import com.fenix.apods.ui.ExtraSlotId
+import com.fenix.apods.ui.components.ApodsCard
+import com.fenix.apods.ui.components.ApodsScreenHeader
+import com.fenix.apods.ui.components.ApodsSectionLabel
+import com.fenix.apods.ui.components.ApodsSegmentedControl
+import com.fenix.apods.ui.components.ApodsStudioSlider
 import com.fenix.apods.ui.components.StatusBanner
 import com.fenix.apods.ui.components.modeLabel
-import com.fenix.apods.ui.theme.tabular
 import com.fenix.apods.viewmodel.ApodsUiState
 import com.fenix.apods.viewmodel.MicModeOption
 import com.fenix.apods.viewmodel.StemHoldDuration
 import com.fenix.apods.viewmodel.StemPressSpeed
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     uiState: ApodsUiState,
@@ -96,12 +96,21 @@ fun SettingsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val checklist = remember(context, resumeTick) { readSetupChecklistStatus(context) }
+    val handoffSettingsSlot = inlineSlots[ExtraSlotId.PEER_HANDOFF_SETTINGS]
+    val geminiKeySlot = inlineSlots[ExtraSlotId.GEMINI_API_KEY]
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        item(key = "settings_header", contentType = "screen_header") {
+            ApodsScreenHeader(
+                title = "Settings",
+                subtitle = "Controls, hearing safety & ColorOS"
+            )
+        }
+
         if (!uiState.errorBanner.isNullOrBlank()) {
             item(key = "settings_error", contentType = "banner") {
                 StatusBanner(
@@ -121,20 +130,24 @@ fun SettingsScreen(
             }
         }
 
-        item(key = "stem_controls", contentType = "settings_card") {
-            Card(
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Stem & Call Controls", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(10.dp))
+        item(key = "stem_section_label", contentType = "section_label") {
+            ApodsSectionLabel(text = "Stem & Call Controls")
+        }
 
+        item(key = "stem_controls", contentType = "settings_card") {
+            ApodsCard {
+                Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Press & Hold Listening Mode Cycle (select at least 2)",
-                        style = MaterialTheme.typography.labelLarge
+                        text = "Press & Hold Listening Mode Cycle",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Choose at least 2 modes to cycle when squeezing the stem",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -152,79 +165,97 @@ fun SettingsScreen(
                                     onSetListeningModeCycle(next)
                                 },
                                 enabled = isReady,
+                                shape = RoundedCornerShape(999.dp),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                ),
                                 label = { Text(modeLabel(mode)) }
                             )
                         }
                     }
 
                     HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 10.dp),
+                        modifier = Modifier.padding(vertical = 12.dp),
                         color = MaterialTheme.colorScheme.outlineVariant
                     )
 
-                    Text("Stem Press Speed (0x17)", style = MaterialTheme.typography.labelLarge)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StemPressSpeed.entries.forEach { speed ->
-                            FilterChip(
-                                selected = settings.pressSpeed == speed,
-                                onClick = { onSetPressSpeed(speed) },
-                                enabled = isReady,
-                                label = { Text(speed.label) }
-                            )
-                        }
-                    }
+                    Text(
+                        text = "Stem Press Speed",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ApodsSegmentedControl(
+                        options = StemPressSpeed.entries,
+                        selected = settings.pressSpeed,
+                        labelFor = { it.label },
+                        onSelect = onSetPressSpeed,
+                        enabled = isReady
+                    )
 
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text("Press & Hold Duration (0x18)", style = MaterialTheme.typography.labelLarge)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        StemHoldDuration.entries.forEach { dur ->
-                            FilterChip(
-                                selected = settings.holdDuration == dur,
-                                onClick = { onSetHoldDuration(dur) },
-                                enabled = isReady,
-                                label = { Text(dur.label) }
-                            )
-                        }
-                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "Press & Hold Duration",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ApodsSegmentedControl(
+                        options = StemHoldDuration.entries,
+                        selected = settings.holdDuration,
+                        labelFor = { it.label },
+                        onSelect = onSetHoldDuration,
+                        enabled = isReady
+                    )
 
                     HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 10.dp),
+                        modifier = Modifier.padding(vertical = 12.dp),
                         color = MaterialTheme.colorScheme.outlineVariant
                     )
 
                     SettingsSwitchRow(
-                        title = "Touch Swipe Volume (0x25)",
-                        subtitle = "Swipe up/down on stem to adjust volume",
+                        title = "Touch Swipe Volume",
+                        subtitle = "Swipe up or down on the stem to adjust volume",
                         checked = settings.swipeVolumeEnabled,
                         enabled = isReady,
                         onCheckedChange = onSetSwipeVolumeEnabled
                     )
                     if (settings.swipeVolumeEnabled) {
                         Spacer(modifier = Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            StemPressSpeed.entries.forEach { speed ->
-                                FilterChip(
-                                    selected = settings.swipeVolumeSpeed == speed,
-                                    onClick = { onSetSwipeVolumeSpeed(speed) },
-                                    enabled = isReady,
-                                    label = { Text("Swipe: ${speed.label}") }
-                                )
-                            }
-                        }
+                        Text(
+                            text = "Swipe Speed",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        ApodsSegmentedControl(
+                            options = StemPressSpeed.entries,
+                            selected = settings.swipeVolumeSpeed,
+                            labelFor = { it.label },
+                            onSelect = onSetSwipeVolumeSpeed,
+                            enabled = isReady
+                        )
                     }
 
                     HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 10.dp),
+                        modifier = Modifier.padding(vertical = 12.dp),
                         color = MaterialTheme.colorScheme.outlineVariant
                     )
 
-                    Text("Call Controls (0x24)", style = MaterialTheme.typography.labelLarge)
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Call Controls",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
                     SettingsSwitchRow(
                         title = "Mute & Unmute on Double Press",
-                        subtitle = if (settings.callMutePressTwice) "Press twice to mute/unmute" else "Press once to mute/unmute",
+                        subtitle = if (settings.callMutePressTwice) {
+                            "Press twice to mute/unmute"
+                        } else {
+                            "Press once to mute/unmute"
+                        },
                         checked = settings.callMutePressTwice,
                         enabled = isReady,
                         onCheckedChange = { muteTwice ->
@@ -233,7 +264,11 @@ fun SettingsScreen(
                     )
                     SettingsSwitchRow(
                         title = "End Call on Double Press",
-                        subtitle = if (settings.callEndPressTwice) "Press twice to end call" else "Press once to end call",
+                        subtitle = if (settings.callEndPressTwice) {
+                            "Press twice to end call"
+                        } else {
+                            "Press once to end call"
+                        },
                         checked = settings.callEndPressTwice,
                         enabled = isReady,
                         onCheckedChange = { endTwice ->
@@ -242,40 +277,36 @@ fun SettingsScreen(
                     )
 
                     HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 10.dp),
+                        modifier = Modifier.padding(vertical = 12.dp),
                         color = MaterialTheme.colorScheme.outlineVariant
                     )
 
-                    Text("Microphone Side (0x01)", style = MaterialTheme.typography.labelLarge)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        MicModeOption.entries.forEach { option ->
-                            FilterChip(
-                                selected = settings.micMode == option,
-                                onClick = { onSetMicMode(option) },
-                                enabled = isReady,
-                                label = { Text(option.label) }
-                            )
-                        }
-                    }
+                    Text(
+                        text = "Microphone Side",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ApodsSegmentedControl(
+                        options = MicModeOption.entries,
+                        selected = settings.micMode,
+                        labelFor = { it.label },
+                        onSelect = onSetMicMode,
+                        enabled = isReady
+                    )
                 }
             }
         }
 
-        item(key = "safety_and_sounds", contentType = "settings_card") {
-            Card(
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Safety, Sleep & Case Sounds", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(6.dp))
+        item(key = "safety_section_label", contentType = "section_label") {
+            ApodsSectionLabel(text = "Safety & Case Sounds")
+        }
 
+        item(key = "safety_and_sounds", contentType = "settings_card") {
+            ApodsCard {
+                Column(modifier = Modifier.padding(16.dp)) {
                     SettingsSwitchRow(
-                        title = "Pause Media When Falling Asleep (0x35)",
+                        title = "Pause Media When Falling Asleep",
                         subtitle = "Stops playback automatically when sleep is detected",
                         checked = snapshot.sleepDetectionEnabled,
                         enabled = isReady,
@@ -284,36 +315,26 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     SettingsSwitchRow(
-                        title = "Hearing Protection / PPE (0x37)",
+                        title = "Hearing Protection / PPE",
                         subtitle = "Cap maximum loudness (${uiState.ppeCapSlider}%)",
                         checked = snapshot.ppeEnabled,
                         enabled = isReady,
                         onCheckedChange = { enabled -> onSetPpe(enabled, uiState.ppeCapSlider) }
                     )
                     if (snapshot.ppeEnabled) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("PPE Cap", style = MaterialTheme.typography.bodySmall, modifier = Modifier.width(68.dp))
-                            Slider(
-                                value = uiState.ppeCapSlider.toFloat(),
-                                onValueChange = { onPpeCapChanged(it.roundToInt()) },
-                                valueRange = 0f..100f,
-                                enabled = isReady,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "${uiState.ppeCapSlider}%",
-                                style = MaterialTheme.typography.labelMedium.tabular(),
-                                modifier = Modifier.width(40.dp)
-                            )
-                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        ApodsStudioSlider(
+                            title = "Loudness Cap",
+                            value = uiState.ppeCapSlider.toFloat(),
+                            valueText = "${uiState.ppeCapSlider}%",
+                            onValueChange = { onPpeCapChanged(it.roundToInt()) },
+                            enabled = isReady
+                        )
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     SettingsSwitchRow(
-                        title = "Optimized Battery Charging (0x3B)",
+                        title = "Optimized Battery Charging",
                         subtitle = "Dynamic end-of-charge preservation",
                         checked = snapshot.dynamicEndOfCharge,
                         enabled = isReady,
@@ -322,7 +343,7 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     SettingsSwitchRow(
-                        title = "Allow Off Listening Mode (0x34)",
+                        title = "Allow Off Listening Mode",
                         subtitle = "Show 'Off' option in listening mode switchers",
                         checked = snapshot.allowOffMode,
                         enabled = isReady,
@@ -331,38 +352,40 @@ fun SettingsScreen(
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                     SettingsSwitchRow(
-                        title = "Charging Case Sounds (0x31)",
-                        subtitle = "Play case chimes on connect/charge",
+                        title = "Charging Case Sounds",
+                        subtitle = "Play case chimes on connect and charge",
                         checked = settings.inCaseToneEnabled,
                         enabled = isReady,
                         onCheckedChange = onSetInCaseToneEnabled
                     )
 
-                    Spacer(modifier = Modifier.height(6.dp))
-                    VolumeRow(
-                        label = "Chime Volume (0x1F)",
-                        value = settings.chimeVolume,
-                        enabled = isReady,
-                        onValueChange = onChimeVolumeChanged
+                    Spacer(modifier = Modifier.height(8.dp))
+                    ApodsStudioSlider(
+                        title = "Chime Volume",
+                        value = settings.chimeVolume.toFloat(),
+                        valueText = "${settings.chimeVolume}%",
+                        onValueChange = { onChimeVolumeChanged(it.roundToInt()) },
+                        enabled = isReady
                     )
-                    VolumeRow(
-                        label = "Case Tone Volume (0x40)",
-                        value = settings.inCaseToneVolume,
-                        enabled = isReady,
-                        onValueChange = onInCaseToneVolumeChanged
+                    Spacer(modifier = Modifier.height(6.dp))
+                    ApodsStudioSlider(
+                        title = "Case Tone Volume",
+                        value = settings.inCaseToneVolume.toFloat(),
+                        valueText = "${settings.inCaseToneVolume}%",
+                        onValueChange = { onInCaseToneVolumeChanged(it.roundToInt()) },
+                        enabled = isReady
                     )
                 }
             }
         }
 
+        item(key = "coloros_section_label", contentType = "section_label") {
+            ApodsSectionLabel(text = "ColorOS 17 Reliability")
+        }
+
         item(key = "coloros_reliability", contentType = "settings_card") {
-            Card(
-                shape = RoundedCornerShape(22.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
+            ApodsCard {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Text("ColorOS 17 & Automation", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(6.dp))
                     SettingsSwitchRow(
                         title = "Auto-Connect on Lid Open / In-Ear",
                         subtitle = "Connect A2DP + AACP automatically unless handoff-suppressed",
@@ -397,19 +420,21 @@ fun SettingsScreen(
                         onCheckedChange = onSetShizukuFallbackEnabled
                     )
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
                             onClick = onOpenOnboarding,
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Permissions & CDM")
                         }
                         OutlinedButton(
                             onClick = { openBatteryOptimizationSettings(context) },
+                            shape = RoundedCornerShape(999.dp),
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Battery Rules")
@@ -419,14 +444,18 @@ fun SettingsScreen(
             }
         }
 
-        val handoffSettingsSlot = inlineSlots[ExtraSlotId.PEER_HANDOFF_SETTINGS]
+        if (handoffSettingsSlot != null || geminiKeySlot != null) {
+            item(key = "ecosystem_section_label", contentType = "section_label") {
+                ApodsSectionLabel(text = "Ecosystem")
+            }
+        }
+
         if (handoffSettingsSlot != null) {
             item(key = "peer_handoff_settings_slot", contentType = "extra_slot") {
                 handoffSettingsSlot.content()
             }
         }
 
-        val geminiKeySlot = inlineSlots[ExtraSlotId.GEMINI_API_KEY]
         if (geminiKeySlot != null) {
             item(key = "gemini_api_key_slot", contentType = "extra_slot") {
                 geminiKeySlot.content()
@@ -450,7 +479,11 @@ private fun SettingsSwitchRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        ) {
             Text(text = title, style = MaterialTheme.typography.bodyMedium)
             Text(
                 text = subtitle,
@@ -461,34 +494,6 @@ private fun SettingsSwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            enabled = enabled
-        )
-    }
-}
-
-@Composable
-private fun VolumeRow(
-    label: String,
-    value: Int,
-    enabled: Boolean,
-    onValueChange: (Int) -> Unit
-) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(label, style = MaterialTheme.typography.bodySmall)
-            Text(
-                text = "$value%",
-                style = MaterialTheme.typography.labelMedium.tabular(),
-                color = MaterialTheme.colorScheme.primary
-            )
-        }
-        Slider(
-            value = value.toFloat(),
-            onValueChange = { onValueChange(it.roundToInt()) },
-            valueRange = 0f..100f,
             enabled = enabled
         )
     }

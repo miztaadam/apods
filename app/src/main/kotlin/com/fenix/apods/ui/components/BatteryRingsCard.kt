@@ -1,6 +1,7 @@
 package com.fenix.apods.ui.components
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,8 +14,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -24,6 +23,9 @@ import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -41,8 +43,8 @@ import com.fenix.apods.ui.theme.LocalReducedMotion
 import com.fenix.apods.ui.theme.tabular
 
 /**
- * 3-column animated 1% battery rings for Left bud, Right bud, and Charging Case with charging
- * indicator and placement badges.
+ * 3-column animated 1% battery rings wrapped in a specular-bordered studio card
+ * (used by CasePopupOverlay and QsDialogActivity).
  */
 @Composable
 fun BatteryRingsCard(
@@ -55,42 +57,63 @@ fun BatteryRingsCard(
     modifier: Modifier = Modifier,
     ringSize: Dp = 72.dp
 ) {
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
+    ApodsCard(modifier = modifier.fillMaxWidth()) {
+        BatteryRingsStrip(
+            leftBattery = leftBattery,
+            rightBattery = rightBattery,
+            caseBattery = caseBattery,
+            leftPlacement = leftPlacement,
+            rightPlacement = rightPlacement,
+            lidOpen = lidOpen,
+            ringSize = ringSize,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 16.dp)
         )
+    }
+}
+
+/**
+ * Transparent 3-column battery ring strip embedded cleanly inside the unified Hero Hardware Stage.
+ */
+@Composable
+fun BatteryRingsStrip(
+    leftBattery: BatteryReading?,
+    rightBattery: BatteryReading?,
+    caseBattery: BatteryReading?,
+    leftPlacement: EarPlacement,
+    rightPlacement: EarPlacement,
+    lidOpen: Boolean,
+    modifier: Modifier = Modifier,
+    ringSize: Dp = 68.dp
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.Top
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 18.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.Top
-        ) {
-            BatteryRingGauge(
-                label = "Left",
-                reading = leftBattery,
-                badge = placementLabel(leftPlacement),
-                ringSize = ringSize,
-                modifier = Modifier.weight(1f)
-            )
-            BatteryRingGauge(
-                label = "Right",
-                reading = rightBattery,
-                badge = placementLabel(rightPlacement),
-                ringSize = ringSize,
-                modifier = Modifier.weight(1f)
-            )
-            BatteryRingGauge(
-                label = "Case",
-                reading = caseBattery,
-                badge = if (lidOpen) "Lid Open" else "Closed",
-                ringSize = ringSize,
-                modifier = Modifier.weight(1f)
-            )
-        }
+        BatteryRingGauge(
+            label = "Left",
+            reading = leftBattery,
+            badge = placementLabel(leftPlacement),
+            isHighlightedBadge = leftPlacement == EarPlacement.IN_EAR,
+            ringSize = ringSize,
+            modifier = Modifier.weight(1f)
+        )
+        BatteryRingGauge(
+            label = "Right",
+            reading = rightBattery,
+            badge = placementLabel(rightPlacement),
+            isHighlightedBadge = rightPlacement == EarPlacement.IN_EAR,
+            ringSize = ringSize,
+            modifier = Modifier.weight(1f)
+        )
+        BatteryRingGauge(
+            label = "Case",
+            reading = caseBattery,
+            badge = if (lidOpen) "Lid Open" else "Closed",
+            isHighlightedBadge = lidOpen,
+            ringSize = ringSize,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -100,7 +123,8 @@ fun BatteryRingGauge(
     reading: BatteryReading?,
     badge: String,
     ringSize: Dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isHighlightedBadge: Boolean = false
 ) {
     val level = reading?.level?.coerceIn(0, 100)
     val isCharging = reading?.status == ChargeStatus.CHARGING
@@ -118,6 +142,13 @@ fun BatteryRingGauge(
         level <= 25 -> ApodsColors.WarningAmber
         else -> ApodsColors.ReadyGreen
     }
+    val ringHighlight = when {
+        level == null -> MaterialTheme.colorScheme.outline
+        isCharging -> ApodsColors.AccentCyan
+        level <= 10 -> Color(0xFFFF7870)
+        level <= 25 -> Color(0xFFFFCA5A)
+        else -> Color(0xFF6EF090)
+    }
     val trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
     val valueText = if (level != null) "$level%" else "—"
 
@@ -132,30 +163,49 @@ fun BatteryRingGauge(
                 .size(ringSize)
                 .drawWithCache {
                     val strokePx = 6.dp.toPx()
+                    val glowStrokePx = strokePx * 1.9f
                     val trackStroke = Stroke(width = strokePx, cap = StrokeCap.Round)
+                    val glowStroke = Stroke(width = glowStrokePx, cap = StrokeCap.Round)
+                    val inset = strokePx * 0.5f
+                    val arcTopLeft = Offset(inset, inset)
+                    val arcSize = Size(
+                        width = size.width - strokePx,
+                        height = size.height - strokePx
+                    )
+                    val ringBrush = Brush.linearGradient(
+                        colors = listOf(ringHighlight, ringColor),
+                        start = Offset.Zero,
+                        end = Offset(size.width, size.height)
+                    )
+                    val glowColor = ringColor.copy(alpha = 0.16f)
                     onDrawBehind {
-                        val inset = strokePx * 0.5f
-                        val arcSize = size.copy(
-                            width = size.width - strokePx,
-                            height = size.height - strokePx
-                        )
                         drawArc(
                             color = trackColor,
                             startAngle = -90f,
                             sweepAngle = 360f,
                             useCenter = false,
-                            topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                            topLeft = arcTopLeft,
                             size = arcSize,
                             style = trackStroke
                         )
                         val progress = animatedFraction.value
                         if (level != null && progress > 0f) {
+                            val sweep = 360f * progress
                             drawArc(
-                                color = ringColor,
+                                color = glowColor,
                                 startAngle = -90f,
-                                sweepAngle = 360f * progress,
+                                sweepAngle = sweep,
                                 useCenter = false,
-                                topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                                topLeft = arcTopLeft,
+                                size = arcSize,
+                                style = glowStroke
+                            )
+                            drawArc(
+                                brush = ringBrush,
+                                startAngle = -90f,
+                                sweepAngle = sweep,
+                                useCenter = false,
+                                topLeft = arcTopLeft,
                                 size = arcSize,
                                 style = trackStroke
                             )
@@ -168,7 +218,7 @@ fun BatteryRingGauge(
                 Text(
                     text = valueText,
                     style = MaterialTheme.typography.titleMedium.tabular(),
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 if (isCharging) {
@@ -182,7 +232,7 @@ fun BatteryRingGauge(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(7.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelLarge,
@@ -190,13 +240,26 @@ fun BatteryRingGauge(
         )
         Spacer(modifier = Modifier.height(4.dp))
         Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh
+            shape = RoundedCornerShape(999.dp),
+            color = if (isHighlightedBadge) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            border = if (isHighlightedBadge) {
+                BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+            } else {
+                null
+            }
         ) {
             Text(
                 text = badge,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (isHighlightedBadge) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
             )
         }

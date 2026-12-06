@@ -1,10 +1,12 @@
 package com.fenix.apods.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,16 +17,19 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.fenix.apods.ui.theme.ApodsColors
+import com.fenix.apods.ui.theme.LocalReducedMotion
 
 /**
  * Non-blocking status or error banner so failed hardware ACKs never silently disappear.
@@ -36,10 +41,11 @@ fun StatusBanner(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val reducedMotion = LocalReducedMotion.current
     AnimatedVisibility(
         visible = !message.isNullOrBlank(),
-        enter = expandVertically() + fadeIn(),
-        exit = shrinkVertically() + fadeOut(),
+        enter = if (reducedMotion) fadeIn(tween(150)) else expandVertically() + fadeIn(),
+        exit = if (reducedMotion) fadeOut(tween(120)) else shrinkVertically() + fadeOut(),
         modifier = modifier
     ) {
         val containerColor = if (isError) {
@@ -52,17 +58,19 @@ fun StatusBanner(
         } else {
             MaterialTheme.colorScheme.onTertiaryContainer
         }
+        val borderColor = (if (isError) ApodsColors.ErrorRed else ApodsColors.ReadyGreen).copy(alpha = 0.40f)
 
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
             color = containerColor,
-            contentColor = contentColor
+            contentColor = contentColor,
+            border = BorderStroke(1.dp, borderColor)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp),
+                    .padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -82,10 +90,13 @@ fun StatusBanner(
                         color = contentColor
                     )
                 }
-                TextButton(onClick = onDismiss) {
-                    Text(
-                        text = "Dismiss",
-                        color = contentColor
+                Spacer(modifier = Modifier.width(6.dp))
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss",
+                        tint = contentColor,
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }

@@ -16,7 +16,7 @@ import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
 import androidx.compose.animation.core.Animatable
-import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -26,16 +26,19 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,9 +52,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -72,13 +80,16 @@ import com.fenix.apods.R
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
+import com.fenix.apods.protocol.model.ListeningMode
 import com.fenix.apods.system.NotificationActionReceiver
 import com.fenix.apods.ui.components.AirPodsVectorArt
 import com.fenix.apods.ui.components.BatteryRingsCard
 import com.fenix.apods.ui.components.ListeningModeBar
+import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.ApodsTheme
 import com.fenix.apods.ui.theme.LocalReducedMotion
+import com.fenix.apods.ui.theme.rememberSpecularBorderBrush
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -256,7 +267,7 @@ object CasePopupOverlay {
 private fun CasePopupCard(
     snapshot: ApodsSnapshot,
     onConnect: () -> Unit,
-    onSelectMode: (com.fenix.apods.protocol.model.ListeningMode) -> Unit,
+    onSelectMode: (ListeningMode) -> Unit,
     onOpenApp: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -266,6 +277,20 @@ private fun CasePopupCard(
     val dismissThresholdPx = with(density) { 110.dp.toPx() }
     val dragY = remember { Animatable(initialOffsetPx) }
     val scope = rememberCoroutineScope()
+    val isReady = snapshot.connectionPhase == ConnectionPhase.READY
+    val isConnecting = snapshot.connectionPhase == ConnectionPhase.CONNECTING_AUDIO ||
+        snapshot.connectionPhase == ConnectionPhase.CONNECTING_AACP ||
+        snapshot.connectionPhase == ConnectionPhase.HANDSHAKING ||
+        snapshot.connectionPhase == ConnectionPhase.RECONNECTING
+    val glowAccent = when (snapshot.connectionPhase) {
+        ConnectionPhase.READY -> ApodsColors.ReadyGreen
+        ConnectionPhase.BLE_NEARBY -> ApodsColors.AccentBlue
+        ConnectionPhase.CONNECTING_AUDIO,
+        ConnectionPhase.CONNECTING_AACP,
+        ConnectionPhase.HANDSHAKING,
+        ConnectionPhase.RECONNECTING -> ApodsColors.WarningAmber
+        ConnectionPhase.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
 
     LaunchedEffect(Unit) {
         dragY.animateTo(0f, animationSpec = ApodsMotion.sheetSpring(reducedMotion))
@@ -282,12 +307,13 @@ private fun CasePopupCard(
         }
     }
 
-    val scrimAlpha = (1f - (dragY.value / initialOffsetPx).coerceIn(0f, 1f)) * 0.48f
-
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = scrimAlpha))
+            .drawBehind {
+                val scrimAlpha = (1f - (dragY.value / initialOffsetPx).coerceIn(0f, 1f)) * 0.52f
+                drawRect(Color.Black.copy(alpha = scrimAlpha))
+            }
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null
@@ -328,91 +354,123 @@ private fun CasePopupCard(
                     indication = null
                 ) { /* consume clicks inside card */ },
             shape = RoundedCornerShape(30.dp),
-            color = MaterialTheme.colorScheme.background,
-            tonalElevation = 8.dp
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, rememberSpecularBorderBrush()),
+            shadowElevation = 18.dp
         ) {
-            Column(
-                modifier = Modifier.padding(18.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Surface(
-                    modifier = Modifier.size(width = 38.dp, height = 4.dp),
-                    shape = RoundedCornerShape(999.dp),
-                    color = MaterialTheme.colorScheme.outline
-                ) {}
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = snapshot.targetName,
-                            style = MaterialTheme.typography.titleLarge
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .drawWithCache {
+                        val innerGlow = Brush.radialGradient(
+                            colors = listOf(glowAccent.copy(alpha = 0.14f), Color.Transparent),
+                            center = Offset(size.width * 0.5f, size.height * 0.28f),
+                            radius = size.width * 0.72f
                         )
-                        Text(
-                            text = if (snapshot.connectionPhase == ConnectionPhase.READY) {
-                                "Connected"
-                            } else {
-                                "Detected nearby"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    IconButton(onClick = { animateAndDismiss() }) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
-                    }
-                }
-
-                AirPodsVectorArt(
-                    lidOpen = snapshot.lidOpen,
-                    leftPlacement = snapshot.leftPlacement,
-                    rightPlacement = snapshot.rightPlacement,
-                    caseChargeStatus = snapshot.caseBattery?.status,
-                    connectionPhase = snapshot.connectionPhase,
-                    height = 112.dp
-                )
-
-                BatteryRingsCard(
-                    leftBattery = snapshot.leftBattery,
-                    rightBattery = snapshot.rightBattery,
-                    caseBattery = snapshot.caseBattery,
-                    leftPlacement = snapshot.leftPlacement,
-                    rightPlacement = snapshot.rightPlacement,
-                    lidOpen = snapshot.lidOpen,
-                    ringSize = 58.dp
-                )
-
-                if (snapshot.connectionPhase == ConnectionPhase.READY) {
-                    ListeningModeBar(
-                        currentMode = snapshot.listeningMode,
-                        pendingMode = snapshot.pendingListeningMode,
-                        allowOffMode = snapshot.allowOffMode,
-                        enabled = true,
-                        onSelectMode = onSelectMode
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (snapshot.connectionPhase != ConnectionPhase.READY) {
-                        Button(
-                            onClick = onConnect,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Connect")
+                        onDrawBehind {
+                            drawRect(brush = innerGlow)
                         }
                     }
-                    OutlinedButton(
-                        onClick = onOpenApp,
-                        modifier = Modifier.weight(1f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        modifier = Modifier.size(width = 38.dp, height = 4.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.outline
+                    ) {}
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Open Apods")
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = snapshot.targetName,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = when (snapshot.connectionPhase) {
+                                    ConnectionPhase.READY -> "Connected · Ready"
+                                    ConnectionPhase.BLE_NEARBY -> "Detected nearby"
+                                    ConnectionPhase.CONNECTING_AUDIO,
+                                    ConnectionPhase.CONNECTING_AACP,
+                                    ConnectionPhase.HANDSHAKING -> "Connecting…"
+                                    ConnectionPhase.RECONNECTING -> "Reconnecting…"
+                                    ConnectionPhase.DISCONNECTED -> "Standby"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { animateAndDismiss() }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Dismiss")
+                        }
+                    }
+
+                    AirPodsVectorArt(
+                        lidOpen = snapshot.lidOpen,
+                        leftPlacement = snapshot.leftPlacement,
+                        rightPlacement = snapshot.rightPlacement,
+                        caseChargeStatus = snapshot.caseBattery?.status,
+                        connectionPhase = snapshot.connectionPhase,
+                        height = 116.dp
+                    )
+
+                    BatteryRingsCard(
+                        leftBattery = snapshot.leftBattery,
+                        rightBattery = snapshot.rightBattery,
+                        caseBattery = snapshot.caseBattery,
+                        leftPlacement = snapshot.leftPlacement,
+                        rightPlacement = snapshot.rightPlacement,
+                        lidOpen = snapshot.lidOpen,
+                        ringSize = 64.dp
+                    )
+
+                    if (isReady) {
+                        ListeningModeBar(
+                            currentMode = snapshot.listeningMode,
+                            pendingMode = snapshot.pendingListeningMode,
+                            allowOffMode = snapshot.allowOffMode,
+                            enabled = true,
+                            onSelectMode = onSelectMode
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (!isReady) {
+                            Button(
+                                onClick = onConnect,
+                                enabled = !isConnecting,
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (isConnecting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(if (isConnecting) "Connecting…" else "Connect")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onOpenApp,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Open Apods")
+                        }
                     }
                 }
             }

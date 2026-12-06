@@ -5,13 +5,21 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +31,7 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -60,8 +69,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,14 +81,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -85,6 +109,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.fenix.apods.protocol.rtbuddy.RtBuddyEvent
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -94,6 +119,7 @@ private val GestureReadyGreen = Color(0xFF30D158)
 private val GestureWarningAmber = Color(0xFFFF9F0A)
 private val GestureAccentBlue = Color(0xFF0A84FF)
 private val GestureAlertRed = Color(0xFFFF453A)
+private val CardCornerShape = RoundedCornerShape(24.dp)
 
 private val PHONE_PERMISSIONS = arrayOf(
     Manifest.permission.READ_PHONE_STATE,
@@ -110,7 +136,10 @@ fun GesturesScreen(
     val uiState by coordinator.uiState.collectAsStateWithLifecycle()
     val listenerConnected by ApodsNotificationListener.isListenerConnected.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val reducedMotion = remember(context) { isReducedMotionEnabled(context) }
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
     var resumeTick by remember { mutableIntStateOf(0) }
     var showPhoneRationale by remember { mutableStateOf(false) }
@@ -172,19 +201,29 @@ fun GesturesScreen(
     }
 
     Scaffold(
-        modifier = modifier.fillMaxSize(),
+        modifier = modifier
+            .fillMaxSize()
+            .nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             TopAppBar(
-                title = { Text("Head Gestures & Posture") },
+                title = {
+                    Text(
+                        text = "Head Gestures & Posture",
+                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
-                }
+                    StudioBackButton(onClick = onBack)
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surface
+                ),
+                scrollBehavior = scrollBehavior
             )
         }
     ) { innerPadding ->
@@ -216,7 +255,15 @@ fun GesturesScreen(
                     reading = uiState.latestReading,
                     postureState = uiState.postureState,
                     postureThreshold = uiState.postureConfig.tiltThresholdUnits,
-                    lastDetectedGesture = uiState.lastDetectedGesture
+                    lastDetectedGesture = uiState.lastDetectedGesture,
+                    reducedMotion = reducedMotion
+                )
+            }
+
+            item(key = "gestures_controls_header", contentType = "section_header") {
+                StudioSectionHeader(
+                    title = "Head Gesture Controls",
+                    modifier = Modifier.padding(top = 4.dp)
                 )
             }
 
@@ -228,14 +275,28 @@ fun GesturesScreen(
                     listenerGranted = listenerGranted,
                     lastDetectedGesture = uiState.lastDetectedGesture,
                     onToggleCallGestures = { enabled ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         if (enabled && !hasAllPhonePermissions(context)) {
                             requestPhonePermissionsSafely()
                         } else {
                             coordinator.setCallGesturesEnabled(enabled)
                         }
                     },
-                    onToggleNotificationGestures = coordinator::setNotificationGesturesEnabled,
-                    onSimulateGesture = coordinator::simulateHeadGesture
+                    onToggleNotificationGestures = { enabled ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coordinator.setNotificationGesturesEnabled(enabled)
+                    },
+                    onSimulateGesture = { gesture ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coordinator.simulateHeadGesture(gesture)
+                    }
+                )
+            }
+
+            item(key = "gestures_posture_header", contentType = "section_header") {
+                StudioSectionHeader(
+                    title = "Neck Posture Monitor",
+                    modifier = Modifier.padding(top = 4.dp)
                 )
             }
 
@@ -244,9 +305,23 @@ fun GesturesScreen(
                     config = uiState.postureConfig,
                     state = uiState.postureState,
                     isAirPodsReady = uiState.isAirPodsReady,
-                    onToggleEnabled = coordinator::setPostureEnabled,
-                    onCalibrate = coordinator::calibratePosture,
+                    reducedMotion = reducedMotion,
+                    onToggleEnabled = { enabled ->
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coordinator.setPostureEnabled(enabled)
+                    },
+                    onCalibrate = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        coordinator.calibratePosture()
+                    },
                     onConfigChange = { next -> coordinator.updatePostureConfig { next } }
+                )
+            }
+
+            item(key = "gestures_permissions_header", contentType = "section_header") {
+                StudioSectionHeader(
+                    title = "Permissions & System Access",
+                    modifier = Modifier.padding(top = 4.dp)
                 )
             }
 
@@ -255,7 +330,10 @@ fun GesturesScreen(
                     phonePermissionsGranted = phonePermissionsGranted,
                     listenerConnected = listenerConnected,
                     listenerGranted = listenerGranted,
-                    onRequestPhonePermissions = ::requestPhonePermissionsSafely,
+                    onRequestPhonePermissions = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        requestPhonePermissionsSafely()
+                    },
                     onOpenNotificationListenerSettings = {
                         runCatching {
                             context.startActivity(
@@ -335,6 +413,62 @@ fun GesturesScreen(
 }
 
 @Composable
+private fun StudioBackButton(onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.padding(start = 4.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
+            ),
+            modifier = Modifier.size(38.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier
+) {
+    Text(
+        text = title.uppercase(Locale.ROOT),
+        style = MaterialTheme.typography.labelSmall.copy(
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.10.em
+        ),
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+        modifier = modifier.padding(horizontal = 4.dp)
+    )
+}
+
+@Composable
+private fun studioCardBorder(): BorderStroke {
+    val topColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.11f)
+    val bottomColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
+    return remember(topColor, bottomColor) {
+        BorderStroke(
+            width = 1.dp,
+            brush = Brush.verticalGradient(listOf(topColor, bottomColor))
+        )
+    }
+}
+
+@Composable
 private fun GesturesStatusBanner(
     message: String,
     onDismiss: () -> Unit
@@ -347,7 +481,11 @@ private fun GesturesStatusBanner(
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+            )
         ) {
             Row(
                 modifier = Modifier
@@ -376,18 +514,34 @@ private fun MotionTelemetryHeroCard(
     reading: RtBuddyEvent.MotionReading?,
     postureState: PostureState,
     postureThreshold: Int,
-    lastDetectedGesture: HeadGesture?
+    lastDetectedGesture: HeadGesture?,
+    reducedMotion: Boolean
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val readyGreen = if (isDark) GestureReadyGreen else Color(0xFF157A34)
+    val warningAmber = if (isDark) GestureWarningAmber else Color(0xFFB25E00)
+    val accentCyan = if (isDark) GestureAccentBlue else Color(0xFF006788)
+    val alertRed = if (isDark) GestureAlertRed else Color(0xFFC62828)
+
     val (statusLabel, statusTint) = when {
-        isMotionStreaming && reading != null -> "50 Hz · Live 6-DOF" to GestureReadyGreen
-        isMotionStreaming -> "50 Hz · Waiting IMU" to GestureWarningAmber
-        isAirPodsReady -> "Standby (Enable a Feature)" to GestureAccentBlue
+        isMotionStreaming && reading != null -> "50 Hz · Live 6-DOF" to readyGreen
+        isMotionStreaming -> "50 Hz · Waiting IMU" to warningAmber
+        isAirPodsReady -> "Standby · Enable a Feature" to accentCyan
         else -> "AirPods Disconnected" to MaterialTheme.colorScheme.onSurfaceVariant
     }
 
+    val safeThreshold = postureThreshold.coerceAtLeast(1).toFloat()
+    val pitchRatio = abs(postureState.currentRelativeTilt.toFloat()) / safeThreshold
+    val (zoneLabel, zoneTint) = when {
+        postureState.isSlouching || pitchRatio >= 1.0f -> "Slouch" to alertRed
+        pitchRatio >= 0.65f -> "Caution" to warningAmber
+        else -> "Upright" to readyGreen
+    }
+
     Card(
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(
             modifier = Modifier
@@ -396,12 +550,14 @@ private fun MotionTelemetryHeroCard(
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
                     shape = CircleShape,
-                    color = statusTint.copy(alpha = 0.14f)
+                    color = statusTint.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, statusTint.copy(alpha = 0.28f)),
+                    modifier = Modifier.weight(1f, fill = false)
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -416,53 +572,104 @@ private fun MotionTelemetryHeroCard(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = statusLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = statusTint
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = statusTint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
+                Spacer(modifier = Modifier.weight(1f))
+
                 if (lastDetectedGesture != null) {
                     Surface(
                         shape = CircleShape,
-                        color = GestureAccentBlue.copy(alpha = 0.14f)
+                        color = accentCyan.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, accentCyan.copy(alpha = 0.28f))
                     ) {
                         Text(
                             text = if (lastDetectedGesture == HeadGesture.NOD_YES) "Nod · Yes" else "Shake · No",
                             style = MaterialTheme.typography.labelSmall,
-                            color = GestureAccentBlue,
+                            color = accentCyan,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = CircleShape,
+                        color = zoneTint.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, zoneTint.copy(alpha = 0.28f))
+                    ) {
+                        Text(
+                            text = zoneLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = zoneTint,
+                            maxLines = 1,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                TiltHorizonGauge(
-                    relativePitch = postureState.currentRelativeTilt,
-                    roll = reading?.orientation2?.toInt() ?: 0,
-                    thresholdUnits = postureThreshold,
-                    isSlouching = postureState.isSlouching,
-                    accentColor = GestureAccentBlue,
-                    alertColor = GestureAlertRed,
-                    trackColor = MaterialTheme.colorScheme.outlineVariant,
-                    modifier = Modifier.size(120.dp)
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    TiltHorizonGauge(
+                        relativePitch = postureState.currentRelativeTilt,
+                        yaw = reading?.orientation3?.toInt() ?: 0,
+                        roll = reading?.orientation2?.toInt() ?: 0,
+                        thresholdUnits = postureThreshold,
+                        isSlouching = postureState.isSlouching,
+                        reducedMotion = reducedMotion,
+                        trackColor = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.size(134.dp)
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        )
+                    ) {
+                        Text(
+                            text = "Δ ${postureState.currentRelativeTilt} / ±$postureThreshold",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            color = zoneTint,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                        )
+                    }
+                }
 
                 Column(
                     modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    TelemetryRow("Pitch (Δ)", postureState.currentRelativeTilt.toString())
-                    TelemetryRow("Yaw / Roll", "${reading?.orientation3 ?: 0} / ${reading?.orientation2 ?: 0}")
-                    TelemetryRow("Vert Accel", "${reading?.vertAccel ?: 0}")
-                    TelemetryRow("Horiz Accel", "${reading?.horizAccel ?: 0}")
+                    TelemetryRow(
+                        label = "Pitch (Δ)",
+                        value = postureState.currentRelativeTilt.toString(),
+                        accentColor = zoneTint
+                    )
+                    TelemetryRow(
+                        label = "Yaw / Roll",
+                        value = "${reading?.orientation3 ?: 0} / ${reading?.orientation2 ?: 0}"
+                    )
+                    TelemetryRow(
+                        label = "Vert Accel",
+                        value = "${reading?.vertAccel ?: 0}"
+                    )
+                    TelemetryRow(
+                        label = "Horiz Accel",
+                        value = "${reading?.horizAccel ?: 0}"
+                    )
                 }
             }
         }
@@ -472,69 +679,252 @@ private fun MotionTelemetryHeroCard(
 @Composable
 private fun TiltHorizonGauge(
     relativePitch: Int,
+    yaw: Int,
     roll: Int,
     thresholdUnits: Int,
     isSlouching: Boolean,
-    accentColor: Color,
-    alertColor: Color,
+    reducedMotion: Boolean,
     trackColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val gaugeTint = if (isSlouching) alertColor else accentColor
-    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
+    val safeThreshold = thresholdUnits.coerceAtLeast(1).toFloat()
+    val targetPitchNorm = (relativePitch.toFloat() / safeThreshold).coerceIn(-1.45f, 1.45f)
+    val targetYawNorm = (yaw.toFloat() / 6_000f).coerceIn(-1f, 1f)
+    val targetRollRad = ((roll.toFloat() / 8_000f).coerceIn(-0.45f, 0.45f)) * 0.6f
+
+    val gaugeAnimSpec = remember(reducedMotion) {
+        if (reducedMotion) {
+            snap<Float>()
+        } else {
+            spring(dampingRatio = 0.85f, stiffness = 320f)
+        }
+    }
+    val pitchNormState: State<Float> = animateFloatAsState(
+        targetValue = targetPitchNorm,
+        animationSpec = gaugeAnimSpec,
+        label = "horizonPitch"
+    )
+    val yawNormState: State<Float> = animateFloatAsState(
+        targetValue = targetYawNorm,
+        animationSpec = gaugeAnimSpec,
+        label = "horizonYaw"
+    )
+    val rollRadState: State<Float> = animateFloatAsState(
+        targetValue = targetRollRad,
+        animationSpec = gaugeAnimSpec,
+        label = "horizonRoll"
+    )
+
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val readyGreen = if (isDark) GestureReadyGreen else Color(0xFF157A34)
+    val warningAmber = if (isDark) GestureWarningAmber else Color(0xFFB25E00)
+    val alertRed = if (isDark) GestureAlertRed else Color(0xFFC62828)
+
+    val absRatio = abs(targetPitchNorm)
+    val zoneLevel = when {
+        isSlouching || absRatio >= 1.0f -> 2
+        absRatio >= 0.65f -> 1
+        else -> 0
+    }
+    val activeZoneColor = when (zoneLevel) {
+        2 -> alertRed
+        1 -> warningAmber
+        else -> readyGreen
+    }
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f) }
 
     Box(
         modifier = modifier.drawWithCache {
-            val radius = size.minDimension * 0.44f
             val center = Offset(size.width * 0.5f, size.height * 0.5f)
-            val normPitch = (relativePitch.toFloat() / thresholdUnits.coerceAtLeast(1).toFloat())
-                .coerceIn(-1.4f, 1.4f)
-            val normYawRoll = (roll.toFloat() / 8_000f).coerceIn(-0.45f, 0.45f)
-            val rollRad = normYawRoll * 0.6f
-            val cosR = cos(rollRad)
-            val sinR = sin(rollRad)
-            val horizonHalf = radius * 0.78f
-            val pitchOffsetY = normPitch * (radius * 0.48f)
+            val outerRadius = size.minDimension * 0.46f
+            val arcRadius = size.minDimension * 0.425f
+            val innerRadius = size.minDimension * 0.32f
+            val arcTopLeft = Offset(center.x - arcRadius, center.y - arcRadius)
+            val arcSize = Size(arcRadius * 2f, arcRadius * 2f)
 
-            val p1 = Offset(
-                x = center.x - horizonHalf * cosR,
-                y = center.y + pitchOffsetY - horizonHalf * sinR
+            val outerStroke = Stroke(width = 1.5.dp.toPx())
+            val zoneArcStroke = Stroke(width = 4.5.dp.toPx(), cap = StrokeCap.Round)
+            val horizonStrokeWidth = 3.dp.toPx()
+            val guideStrokePx = 1.dp.toPx()
+
+            val ambientGlowBrush = Brush.radialGradient(
+                colors = listOf(
+                    activeZoneColor.copy(alpha = 0.24f),
+                    activeZoneColor.copy(alpha = 0.06f),
+                    Color.Transparent
+                ),
+                center = center,
+                radius = outerRadius
             )
-            val p2 = Offset(
-                x = center.x + horizonHalf * cosR,
-                y = center.y + pitchOffsetY + horizonHalf * sinR
-            )
+
+            val pitchTravel = innerRadius * 0.88f
+            val thresholdYOffset = (1.0f / 1.45f) * pitchTravel
+            val horizonHalf = innerRadius * 0.82f
+            val yawTravel = innerRadius * 0.66f
+
+            val greenAlpha = if (zoneLevel == 0) 0.95f else 0.28f
+            val amberAlpha = if (zoneLevel == 1) 0.95f else 0.28f
+            val redAlpha = if (zoneLevel == 2) 0.95f else 0.28f
+
+            val greenArcColor = readyGreen.copy(alpha = greenAlpha)
+            val amberArcColor = warningAmber.copy(alpha = amberAlpha)
+            val redArcColor = alertRed.copy(alpha = redAlpha)
+            val trackRingColor = trackColor.copy(alpha = 0.55f)
+            val thresholdRailColor = alertRed.copy(alpha = 0.32f)
+            val neutralRailColor = trackColor.copy(alpha = 0.65f)
+            val reticleHaloColor = activeZoneColor.copy(alpha = 0.26f)
+            val reticleCoreHighlight = Color.White.copy(alpha = 0.92f)
+            val haloRadiusPx = 10.dp.toPx()
+            val dotRadiusPx = 4.5.dp.toPx()
+            val corePinPx = 1.75.dp.toPx()
+            val arcPipRadiusPx = 3.5.dp.toPx()
 
             onDrawBehind {
                 drawCircle(
-                    color = trackColor,
-                    radius = radius,
-                    center = center,
-                    style = Stroke(width = 2.dp.toPx())
+                    brush = ambientGlowBrush,
+                    radius = outerRadius,
+                    center = center
                 )
+
+                // Outer precision bezel
+                drawCircle(
+                    color = trackRingColor,
+                    radius = outerRadius,
+                    center = center,
+                    style = outerStroke
+                )
+
+                // Top 156° Pitch Severity Arc: Red (Slouch) -> Amber (Caution) -> Emerald (Upright)
+                drawArc(
+                    color = redArcColor,
+                    startAngle = 192f,
+                    sweepAngle = 22f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = zoneArcStroke
+                )
+                drawArc(
+                    color = amberArcColor,
+                    startAngle = 219f,
+                    sweepAngle = 22f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = zoneArcStroke
+                )
+                drawArc(
+                    color = greenArcColor,
+                    startAngle = 246f,
+                    sweepAngle = 48f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = zoneArcStroke
+                )
+                drawArc(
+                    color = amberArcColor,
+                    startAngle = 299f,
+                    sweepAngle = 22f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = zoneArcStroke
+                )
+                drawArc(
+                    color = redArcColor,
+                    startAngle = 326f,
+                    sweepAngle = 22f,
+                    useCenter = false,
+                    topLeft = arcTopLeft,
+                    size = arcSize,
+                    style = zoneArcStroke
+                )
+
+                // Neutral upright center reference & slouch threshold rails
                 drawLine(
-                    color = trackColor,
-                    start = Offset(center.x - radius * 0.85f, center.y),
-                    end = Offset(center.x + radius * 0.85f, center.y),
-                    strokeWidth = 1.dp.toPx(),
+                    color = neutralRailColor,
+                    start = Offset(center.x - innerRadius, center.y),
+                    end = Offset(center.x + innerRadius, center.y),
+                    strokeWidth = guideStrokePx,
                     pathEffect = dashEffect
                 )
                 drawLine(
-                    color = gaugeTint,
+                    color = neutralRailColor,
+                    start = Offset(center.x, center.y - innerRadius * 0.72f),
+                    end = Offset(center.x, center.y + innerRadius * 0.72f),
+                    strokeWidth = guideStrokePx,
+                    pathEffect = dashEffect
+                )
+                drawLine(
+                    color = thresholdRailColor,
+                    start = Offset(center.x - innerRadius * 0.72f, center.y - thresholdYOffset),
+                    end = Offset(center.x + innerRadius * 0.72f, center.y - thresholdYOffset),
+                    strokeWidth = guideStrokePx,
+                    pathEffect = dashEffect
+                )
+                drawLine(
+                    color = thresholdRailColor,
+                    start = Offset(center.x - innerRadius * 0.72f, center.y + thresholdYOffset),
+                    end = Offset(center.x + innerRadius * 0.72f, center.y + thresholdYOffset),
+                    strokeWidth = guideStrokePx,
+                    pathEffect = dashEffect
+                )
+
+                // Dynamic horizon bar & yaw/pitch attitude reticle (0 heap allocations)
+                val pNorm = pitchNormState.value
+                val yNorm = yawNormState.value
+                val rRad = rollRadState.value
+
+                val cosR = cos(rRad)
+                val sinR = sin(rRad)
+                val pitchOffsetY = (pNorm / 1.45f) * pitchTravel
+                val yawOffsetX = yNorm * yawTravel
+                val horizonCenterY = center.y + pitchOffsetY
+
+                val p1 = Offset(
+                    x = center.x - horizonHalf * cosR,
+                    y = horizonCenterY - horizonHalf * sinR
+                )
+                val p2 = Offset(
+                    x = center.x + horizonHalf * cosR,
+                    y = horizonCenterY + horizonHalf * sinR
+                )
+                drawLine(
+                    color = activeZoneColor,
                     start = p1,
                     end = p2,
-                    strokeWidth = 3.dp.toPx(),
+                    strokeWidth = horizonStrokeWidth,
                     cap = StrokeCap.Round
                 )
-                drawCircle(
-                    color = gaugeTint.copy(alpha = 0.22f),
-                    radius = 10.dp.toPx(),
-                    center = Offset(center.x, center.y + pitchOffsetY)
+
+                // Top arc severity pip tracking pitch deflection
+                val arcAngleRad = Math.toRadians((270f + (pNorm / 1.45f) * 76f).toDouble()).toFloat()
+                val pipCenter = Offset(
+                    x = center.x + arcRadius * cos(arcAngleRad),
+                    y = center.y + arcRadius * sin(arcAngleRad)
                 )
                 drawCircle(
-                    color = gaugeTint,
-                    radius = 4.5.dp.toPx(),
-                    center = Offset(center.x, center.y + pitchOffsetY)
+                    color = activeZoneColor,
+                    radius = arcPipRadiusPx,
+                    center = pipCenter
+                )
+
+                val reticleCenter = Offset(center.x + yawOffsetX, horizonCenterY)
+                drawCircle(
+                    color = reticleHaloColor,
+                    radius = haloRadiusPx,
+                    center = reticleCenter
+                )
+                drawCircle(
+                    color = activeZoneColor,
+                    radius = dotRadiusPx,
+                    center = reticleCenter
+                )
+                drawCircle(
+                    color = reticleCoreHighlight,
+                    radius = corePinPx,
+                    center = reticleCenter
                 )
             }
         }
@@ -542,22 +932,46 @@ private fun TiltHorizonGauge(
 }
 
 @Composable
-private fun TelemetryRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
+private fun TelemetryRow(
+    label: String,
+    value: String,
+    accentColor: Color? = null
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(
+            1.dp,
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+        )
     ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-            color = MaterialTheme.colorScheme.onSurface
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(end = 6.dp)
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum"
+                ),
+                color = accentColor ?: MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+        }
     }
 }
 
@@ -573,14 +987,20 @@ private fun HeadGesturesCard(
     onSimulateGesture: (HeadGesture) -> Unit
 ) {
     Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text("6-DOF Head Gestures", style = MaterialTheme.typography.titleMedium)
-            Spacer(modifier = Modifier.height(6.dp))
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "6-DOF Head Gestures",
+                style = MaterialTheme.typography.titleMedium
+            )
 
-            GestureToggleRow(
+            GestureToggleSubCard(
                 icon = Icons.Rounded.Call,
                 title = "Answer / Decline Ringing Calls",
                 subtitle = if (phonePermissionsGranted) {
@@ -592,9 +1012,7 @@ private fun HeadGesturesCard(
                 onCheckedChange = onToggleCallGestures
             )
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-            GestureToggleRow(
+            GestureToggleSubCard(
                 icon = Icons.Rounded.NotificationsActive,
                 title = "Act on Priority Notifications",
                 subtitle = if (listenerGranted) {
@@ -607,15 +1025,19 @@ private fun HeadGesturesCard(
             )
 
             HorizontalDivider(
-                modifier = Modifier.padding(vertical = 8.dp),
-                color = MaterialTheme.colorScheme.outlineVariant
+                modifier = Modifier.padding(vertical = 2.dp),
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
             )
 
             Text(
-                text = "Live Gesture Test Pad",
-                style = MaterialTheme.typography.labelLarge
+                text = "LIVE GESTURE TEST PAD",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.10.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
             )
-            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = lastDetectedGesture?.let {
                     "Last gesture: ${if (it == HeadGesture.NOD_YES) "Nod (Accept)" else "Shake (Decline)"}"
@@ -623,7 +1045,6 @@ private fun HeadGesturesCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Spacer(modifier = Modifier.height(10.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -631,7 +1052,10 @@ private fun HeadGesturesCard(
             ) {
                 FilledTonalButton(
                     onClick = { onSimulateGesture(HeadGesture.NOD_YES) },
-                    modifier = Modifier.weight(1f)
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ThumbUp,
@@ -643,7 +1067,10 @@ private fun HeadGesturesCard(
                 }
                 OutlinedButton(
                     onClick = { onSimulateGesture(HeadGesture.SHAKE_NO) },
-                    modifier = Modifier.weight(1f)
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.ThumbDown,
@@ -659,10 +1086,75 @@ private fun HeadGesturesCard(
 }
 
 @Composable
+private fun GestureToggleSubCard(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val activeBorder = if (checked) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f)
+    }
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, activeBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = if (checked) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                modifier = Modifier.size(38.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (checked) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(checked = checked, onCheckedChange = onCheckedChange)
+        }
+    }
+}
+
+@Composable
 private fun PostureMonitorCard(
     config: PostureConfig,
     state: PostureState,
     isAirPodsReady: Boolean,
+    reducedMotion: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
     onCalibrate: () -> Unit,
     onConfigChange: (PostureConfig) -> Unit
@@ -676,10 +1168,27 @@ private fun PostureMonitorCard(
     var cooldownMinDraft by remember(config.alertCooldownMs) {
         mutableFloatStateOf((config.alertCooldownMs / 60_000L).toFloat())
     }
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val readyGreen = if (isDark) GestureReadyGreen else Color(0xFF157A34)
+    val warningAmber = if (isDark) GestureWarningAmber else Color(0xFFB25E00)
+
+    val calibrateEnabled = isAirPodsReady || state.calibratedBaselinePitch != 0 || config.enabled
+    val calibrateInteraction = remember { MutableInteractionSource() }
+    val isCalibratePressed by calibrateInteraction.collectIsPressedAsState()
+    val calibrateScaleState = animateFloatAsState(
+        targetValue = if (isCalibratePressed && calibrateEnabled) 0.97f else 1f,
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessHigh)
+        },
+        label = "calibrateButtonScale"
+    )
 
     Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
@@ -689,6 +1198,7 @@ private fun PostureMonitorCard(
             ) {
                 Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                     Text("Neck Posture Monitor", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = if (state.isSlouching) {
                             "Tilted ${abs(state.currentRelativeTilt)} units (${state.slouchElapsedMs / 1_000L}s)"
@@ -696,7 +1206,7 @@ private fun PostureMonitorCard(
                             "Baseline pitch ${state.calibratedBaselinePitch} · Upright"
                         },
                         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        color = if (state.isSlouching) GestureWarningAmber else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (state.isSlouching) warningAmber else MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Switch(
@@ -706,7 +1216,7 @@ private fun PostureMonitorCard(
             }
 
             if (config.enabled) {
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 val progress = if (config.sustainedDurationMs > 0L) {
                     (state.slouchElapsedMs.toFloat() / config.sustainedDurationMs.toFloat()).coerceIn(0f, 1f)
                 } else {
@@ -714,15 +1224,29 @@ private fun PostureMonitorCard(
                 }
                 LinearProgressIndicator(
                     progress = { progress },
-                    modifier = Modifier.fillMaxWidth()
+                    color = if (state.isSlouching) warningAmber else readyGreen,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape)
                 )
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
             Button(
                 onClick = onCalibrate,
-                enabled = isAirPodsReady || state.calibratedBaselinePitch != 0 || config.enabled,
-                modifier = Modifier.fillMaxWidth()
+                enabled = calibrateEnabled,
+                interactionSource = calibrateInteraction,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .graphicsLayer {
+                        val s = calibrateScaleState.value
+                        scaleX = s
+                        scaleY = s
+                    }
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
@@ -733,7 +1257,18 @@ private fun PostureMonitorCard(
                 Text("Calibrate Upright Baseline")
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "POSTURE THRESHOLDS",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.10.em
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
             SliderHeader(
                 label = "Tilt Threshold",
                 valueText = "${tiltDraft.roundToInt()} units"
@@ -786,35 +1321,36 @@ private fun GesturesPermissionsCard(
     onOpenRestrictedAppInfo: () -> Unit
 ) {
     Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = CardCornerShape,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = studioCardBorder()
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("Permissions & ColorOS Access", style = MaterialTheme.typography.titleMedium)
 
             PermissionStatusRow(
                 title = "Phone Call Control",
                 subtitle = if (phonePermissionsGranted) {
-                    "READ_PHONE_STATE & ANSWER_PHONE_CALLS granted"
+                    "Phone state & call control permissions granted"
                 } else {
-                    "Needed to answer/decline ringing calls by nodding or shaking"
+                    "Needed to answer or decline ringing calls by nodding or shaking"
                 },
                 granted = phonePermissionsGranted,
                 actionLabel = "Grant",
                 onAction = onRequestPhonePermissions
             )
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
             PermissionStatusRow(
                 title = "Notification & Media Listener",
                 subtitle = when {
-                    listenerConnected -> "Connected · Active media & alert tracking live"
-                    listenerGranted -> "Granted · Waiting for system binder"
-                    else -> "Powers MediaSession tracking and notification head gestures"
+                    listenerConnected -> "Connected · Media & alert tracking live"
+                    listenerGranted -> "Granted · Waiting for system service"
+                    else -> "Powers active media detection and notification head gestures"
                 },
                 granted = listenerGranted,
                 actionLabel = "Settings",
@@ -822,9 +1358,12 @@ private fun GesturesPermissionsCard(
             )
 
             if (!listenerGranted) {
+                val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+                val warningAmber = if (isDark) GestureWarningAmber else Color(0xFFB25E00)
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, warningAmber.copy(alpha = 0.30f))
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(
@@ -837,9 +1376,10 @@ private fun GesturesPermissionsCard(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
                         OutlinedButton(
                             onClick = onOpenRestrictedAppInfo,
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(
@@ -858,40 +1398,9 @@ private fun GesturesPermissionsCard(
 }
 
 @Composable
-private fun GestureToggleRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-            Text(text = title, style = MaterialTheme.typography.bodyMedium)
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
-    }
-}
-
-@Composable
 private fun SliderHeader(label: String, valueText: String) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val valueAccent = if (isDark) MaterialTheme.colorScheme.primary else Color(0xFF006788)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -900,8 +1409,11 @@ private fun SliderHeader(label: String, valueText: String) {
         Text(text = label, style = MaterialTheme.typography.bodySmall)
         Text(
             text = valueText,
-            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-            color = MaterialTheme.colorScheme.primary
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum"
+            ),
+            color = valueAccent
         )
     }
 }
@@ -914,6 +1426,12 @@ private fun PermissionStatusRow(
     actionLabel: String,
     onAction: () -> Unit
 ) {
+    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    val statusTint = if (granted) {
+        if (isDark) GestureReadyGreen else Color(0xFF157A34)
+    } else {
+        if (isDark) GestureWarningAmber else Color(0xFFB25E00)
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -923,12 +1441,20 @@ private fun PermissionStatusRow(
             modifier = Modifier.weight(1f).padding(end = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                imageVector = if (granted) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
-                contentDescription = null,
-                tint = if (granted) GestureReadyGreen else GestureWarningAmber,
-                modifier = Modifier.size(20.dp)
-            )
+            Surface(
+                shape = CircleShape,
+                color = statusTint.copy(alpha = 0.14f),
+                modifier = Modifier.size(34.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (granted) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = statusTint,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
             Spacer(modifier = Modifier.width(10.dp))
             Column {
                 Text(text = title, style = MaterialTheme.typography.titleSmall)
@@ -940,11 +1466,17 @@ private fun PermissionStatusRow(
             }
         }
         if (granted) {
-            OutlinedButton(onClick = onAction) {
+            OutlinedButton(
+                onClick = onAction,
+                shape = RoundedCornerShape(12.dp)
+            ) {
                 Text("Review")
             }
         } else {
-            FilledTonalButton(onClick = onAction) {
+            FilledTonalButton(
+                onClick = onAction,
+                shape = RoundedCornerShape(12.dp)
+            ) {
                 Text(actionLabel)
             }
         }
@@ -960,4 +1492,14 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null
+}
+
+private fun isReducedMotionEnabled(context: Context): Boolean = try {
+    Settings.Global.getFloat(
+        context.contentResolver,
+        Settings.Global.ANIMATOR_DURATION_SCALE,
+        1.0f
+    ) <= 0f
+} catch (_: Throwable) {
+    false
 }
