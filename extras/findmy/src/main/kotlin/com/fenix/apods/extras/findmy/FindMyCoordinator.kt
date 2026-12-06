@@ -108,25 +108,46 @@ class FindMyCoordinator(
             return failed
         }
 
+        val preflightBlocked = !allowInEarOverride && isTargetInEar(
+            target = target,
+            leftPlacement = snap.leftPlacement,
+            rightPlacement = snap.rightPlacement
+        )
         val result = pingPlayer.play(
             target = target,
             leftPlacement = snap.leftPlacement,
             rightPlacement = snap.rightPlacement,
-            allowInEarOverride = allowInEarOverride
+            allowInEarOverride = allowInEarOverride,
+            liveEarPlacements = {
+                val s = engineBridge.snapshot.value
+                s.leftPlacement to s.rightPlacement
+            }
         )
 
         when (result) {
             is PingResult.BlockedInEar -> {
                 _uiState.update {
-                    it.copy(
-                        blockedInEarPrompt = result.inEarTarget,
-                        pendingRequestedPingTarget = target
-                    )
+                    if (preflightBlocked) {
+                        it.copy(
+                            blockedInEarPrompt = result.inEarTarget,
+                            pendingRequestedPingTarget = target
+                        )
+                    } else {
+                        it.copy(
+                            isPinging = false,
+                            activePingTarget = null,
+                            blockedInEarPrompt = null,
+                            pendingRequestedPingTarget = null,
+                            statusMessage = "Ping stopped — AirPod detected in ear"
+                        )
+                    }
                 }
             }
             is PingResult.Failed -> {
                 _uiState.update {
                     it.copy(
+                        isPinging = false,
+                        activePingTarget = null,
                         blockedInEarPrompt = null,
                         pendingRequestedPingTarget = null,
                         statusMessage = result.reason
@@ -138,29 +159,40 @@ class FindMyCoordinator(
                 val stopNotice = enforceLiveEarSafety(latestSnap)
                 val stillPlaying = pingPlayer.isPlaying.value
                 val currentTarget = pingPlayer.activeTarget.value
-                _uiState.update {
-                    it.copy(
-                        isPinging = stillPlaying,
-                        activePingTarget = currentTarget,
-                        blockedInEarPrompt = null,
-                        pendingRequestedPingTarget = null,
-                        statusMessage = when (stopNotice) {
-                            EarStopNotice.IN_EAR -> "Ping stopped — AirPod detected in ear"
-                            EarStopNotice.DISCONNECTED -> "Connect AirPods over Bluetooth to chime"
-                            EarStopNotice.NONE -> null
-                        }
-                    )
-                }
-                when (stopNotice) {
-                    EarStopNotice.IN_EAR -> {
-                        return PingResult.BlockedInEar(
-                            resolveInEarTarget(target, latestSnap.leftPlacement, latestSnap.rightPlacement)
+                if (!stillPlaying) {
+                    val stoppedByInEar = stopNotice == EarStopNotice.IN_EAR ||
+                        (!allowInEarOverride && isTargetInEar(target, latestSnap.leftPlacement, latestSnap.rightPlacement))
+                    val stoppedByDisconnect = stopNotice == EarStopNotice.DISCONNECTED ||
+                        latestSnap.connectionPhase != ConnectionPhase.READY
+                    _uiState.update { current ->
+                        current.copy(
+                            isPinging = false,
+                            activePingTarget = null,
+                            blockedInEarPrompt = null,
+                            pendingRequestedPingTarget = null,
+                            statusMessage = when {
+                                stoppedByInEar -> "Ping stopped — AirPod detected in ear"
+                                stoppedByDisconnect -> "Connect AirPods over Bluetooth to chime"
+                                else -> current.statusMessage ?: "Ping stopped"
+                            }
                         )
                     }
-                    EarStopNotice.DISCONNECTED -> {
-                        return PingResult.Failed("Connect AirPods over Bluetooth to chime")
+                    return when {
+                        stoppedByInEar -> PingResult.BlockedInEar(
+                            resolveInEarTarget(target, latestSnap.leftPlacement, latestSnap.rightPlacement)
+                        )
+                        stoppedByDisconnect -> PingResult.Failed("Connect AirPods over Bluetooth to chime")
+                        else -> PingResult.Failed("Ping stopped")
                     }
-                    EarStopNotice.NONE -> Unit
+                }
+                _uiState.update {
+                    it.copy(
+                        isPinging = true,
+                        activePingTarget = currentTarget ?: target,
+                        blockedInEarPrompt = null,
+                        pendingRequestedPingTarget = null,
+                        statusMessage = null
+                    )
                 }
             }
         }
@@ -358,6 +390,17 @@ class FindMyCoordinator(
             dropLocation = locationStore.lastDropLocation.value,
             hasLocationPermission = locationStore.hasLocationPermission()
         )
+    }
+
+    private fun isTargetInEar(
+        target: PingTarget,
+        leftPlacement: EarPlacement,
+        rightPlacement: EarPlacement
+    ): Boolean = when (target) {
+        PingTarget.LEFT -> leftPlacement == EarPlacement.IN_EAR
+        PingTarget.RIGHT -> rightPlacement == EarPlacement.IN_EAR
+        PingTarget.BOTH ->
+            leftPlacement == EarPlacement.IN_EAR || rightPlacement == EarPlacement.IN_EAR
     }
 
     private fun resolveInEarTarget(

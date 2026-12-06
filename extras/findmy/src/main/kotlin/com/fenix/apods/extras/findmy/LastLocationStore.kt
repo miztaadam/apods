@@ -345,15 +345,21 @@ class LastLocationStore(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            if (captureGeneration.get() == myGen) {
-                _lastLocationError.value = "Location unavailable: ${t.message ?: "provider error"}"
+            synchronized(writeLock) {
+                if (captureGeneration.get() == myGen) {
+                    _lastLocationError.value = "Location unavailable: ${t.message ?: "provider error"}"
+                }
             }
             return null
         }
 
         if (fix == null) {
-            if (surfaceUnavailableNotice && captureGeneration.get() == myGen) {
-                _lastLocationError.value = "No recent GPS or network fix available yet"
+            if (surfaceUnavailableNotice) {
+                synchronized(writeLock) {
+                    if (captureGeneration.get() == myGen) {
+                        _lastLocationError.value = "No recent GPS or network fix available yet"
+                    }
+                }
             }
             return null
         }
@@ -361,8 +367,10 @@ class LastLocationStore(
         if (!fix.latitude.isFinite() || !fix.longitude.isFinite() ||
             fix.latitude !in -90.0..90.0 || fix.longitude !in -180.0..180.0
         ) {
-            if (captureGeneration.get() == myGen) {
-                _lastLocationError.value = "Discarded invalid location fix"
+            synchronized(writeLock) {
+                if (captureGeneration.get() == myGen) {
+                    _lastLocationError.value = "Discarded invalid location fix"
+                }
             }
             return null
         }
@@ -379,11 +387,14 @@ class LastLocationStore(
             if (captureGeneration.get() != myGen) {
                 return null
             }
-            runCatching { persistence.save(drop) }.onFailure { err ->
-                _lastLocationError.value = "Could not persist location pin: ${err.message ?: "storage error"}"
-            }
+            runCatching { persistence.save(drop) }
+                .onSuccess {
+                    _lastLocationError.value = null
+                }
+                .onFailure { err ->
+                    _lastLocationError.value = "Could not persist location pin: ${err.message ?: "storage error"}"
+                }
             _lastDropLocation.value = drop
-            _lastLocationError.value = null
             return drop
         }
     }

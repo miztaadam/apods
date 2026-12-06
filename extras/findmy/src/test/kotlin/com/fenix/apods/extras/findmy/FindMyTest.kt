@@ -4,7 +4,9 @@ import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.EarPlacement
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,6 +22,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FindMyTest {
@@ -417,14 +420,26 @@ class FindMyTest {
         }
 
     @Test
-    fun testAndroidStereoAudioSinkRapidInterruptDoesNotKillNewTrackAndCancellationReleasesTrack() =
-        runTest(StandardTestDispatcher()) {
+    fun testAndroidStereoAudioSinkRapidInterruptDoesNotKillNewTrackAndCancellationReleasesTrack() {
+        val dispatcher = StandardTestDispatcher()
+        runTest(dispatcher) {
             val createdTracks = mutableListOf<FakeStereoTrackHandle>()
             var onTrackCreated: ((FakeStereoTrackHandle) -> Unit)? = null
-            val dispatcher = StandardTestDispatcher(testScheduler)
+            var deferNextLaunch = false
+            val deferredTasks = ArrayDeque<Pair<CoroutineContext, Runnable>>()
+            val controllableDispatcher = object : CoroutineDispatcher() {
+                override fun dispatch(context: CoroutineContext, block: Runnable) {
+                    if (deferNextLaunch) {
+                        deferNextLaunch = false
+                        deferredTasks.addLast(context to block)
+                    } else {
+                        dispatcher.dispatch(context, block)
+                    }
+                }
+            }
             val sink = AndroidStereoAudioSink(
                 scope = backgroundScope,
-                ioDispatcher = dispatcher,
+                ioDispatcher = controllableDispatcher,
                 trackFactory = {
                     FakeStereoTrackHandle().also { handle ->
                         createdTracks += handle
@@ -433,21 +448,29 @@ class FindMyTest {
                 }
             )
 
-            // 1. Open track 1, trigger interruptAndCloseAsync() (stopGen=2), immediately open track 2 (myGen=3).
+            // 1. Open track 1 (activeTrackGeneration = 1).
             assertTrue(sink.open(44_100))
             assertEquals(1, createdTracks.size)
             val track1 = createdTracks[0]
-            assertTrue(track1.playCalls == 1)
+            assertEquals(1, track1.playCalls)
 
+            // Defer stopGen=2 cleanup coroutine so track 2 opens and sets activeTrackGeneration=3 FIRST.
+            deferNextLaunch = true
             sink.interruptAndCloseAsync()
+            assertEquals(1, deferredTasks.size)
+
             assertTrue(sink.open(44_100))
             assertEquals(2, createdTracks.size)
             val track2 = createdTracks[1]
             assertEquals(1, track2.playCalls)
+            assertTrue("Old track1 must be released when track2 opens", track1.released)
+            assertFalse("New track2 must be alive before stale cleanup runs", track2.released)
 
-            // Let background cleanup coroutine from stopGen=2 finish: track1 MUST be released, track2 MUST remain alive!
+            // Now dispatch and drain the stale stopGen=2 cleanup coroutine after track2 is already active.
+            val (staleCtx, staleBlock) = deferredTasks.removeFirst()
+            dispatcher.dispatch(staleCtx, staleBlock)
             runCurrent()
-            assertTrue("Old track1 must be released", track1.released)
+            assertEquals(0, deferredTasks.size)
             assertFalse("New track2 must NOT be killed by older interruptAndCloseAsync()", track2.released)
 
             // Subsequent interruptAndCloseAsync() (stopGen=4) MUST release track2.
@@ -469,6 +492,7 @@ class FindMyTest {
             assertEquals("Cancelled track must not call play()", 0, cancelledTrack.playCalls)
             assertTrue("Cancelled track must be released immediately without leaking", cancelledTrack.released)
         }
+    }
 
     @Test
     fun testBudPingConcurrentStopAndCancelDuringOpenOrWriteNeverLeaveIsPlayingTrue() =
@@ -566,6 +590,12 @@ class FindMyTest {
             runCurrent()
 
             assertTrue("Result must reflect in-ear safety stop", result is PingResult.BlockedInEar)
+            assertEquals(
+                "Zero audio frames may be written when bud enters ear mid-open",
+                0,
+                sink.totalSamplesWritten
+            )
+            assertTrue(sink.writtenChunks.isEmpty())
             assertFalse("isPinging must be false after mid-open IN_EAR stop", coordinator.uiState.value.isPinging)
             assertNull(coordinator.uiState.value.activePingTarget)
             assertTrue(sink.interruptCalls > 0)

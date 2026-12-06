@@ -422,7 +422,8 @@ class BudPingPlayer(
         target: PingTarget,
         leftPlacement: EarPlacement,
         rightPlacement: EarPlacement,
-        allowInEarOverride: Boolean = false
+        allowInEarOverride: Boolean = false,
+        liveEarPlacements: (() -> Pair<EarPlacement, EarPlacement>)? = null
     ): PingResult {
         if (!allowInEarOverride) {
             val inEarBlocked = detectInEarTarget(target, leftPlacement, rightPlacement)
@@ -457,6 +458,15 @@ class BudPingPlayer(
                 return@withLock PingResult.Failed("Ping stopped")
             }
 
+            if (!allowInEarOverride && liveEarPlacements != null) {
+                val (liveLeft, liveRight) = liveEarPlacements()
+                val midOpenInEar = detectInEarTarget(target, liveLeft, liveRight)
+                if (midOpenInEar != null) {
+                    audioSink.interruptAndCloseAsync()
+                    return@withLock PingResult.BlockedInEar(midOpenInEar)
+                }
+            }
+
             val initialFrame = synthesizeChimeFrame(
                 target = target,
                 sampleRateHz = sampleRateHz,
@@ -479,16 +489,29 @@ class BudPingPlayer(
             }
 
             val stillActiveAfterWrite = currentCoroutineContext().isActive
+            var blockedAfterWrite: PingTarget? = null
             val committed = synchronized(stateLock) {
                 if (sessionSeq.get() != mySeq || !stillActiveAfterWrite) {
                     false
                 } else {
-                    isOverrideActive = allowInEarOverride
-                    _activeTarget.value = target
-                    _isPlaying.value = true
-                    pulseJob = launchPulseLoop(target = target, mySeq = mySeq)
-                    true
+                    if (!allowInEarOverride && liveEarPlacements != null) {
+                        val (liveLeft, liveRight) = liveEarPlacements()
+                        blockedAfterWrite = detectInEarTarget(target, liveLeft, liveRight)
+                    }
+                    if (blockedAfterWrite != null) {
+                        false
+                    } else {
+                        isOverrideActive = allowInEarOverride
+                        _activeTarget.value = target
+                        _isPlaying.value = true
+                        pulseJob = launchPulseLoop(target = target, mySeq = mySeq)
+                        true
+                    }
                 }
+            }
+            blockedAfterWrite?.let { blocked ->
+                audioSink.interruptAndCloseAsync()
+                return@withLock PingResult.BlockedInEar(blocked)
             }
             if (!committed) {
                 audioSink.interruptAndCloseAsync()
