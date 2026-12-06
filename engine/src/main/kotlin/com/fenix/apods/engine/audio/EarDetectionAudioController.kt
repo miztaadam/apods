@@ -123,6 +123,7 @@ class EarDetectionAudioController(
     private var pausedByApods: Boolean = false
     private var pausedAtElapsedMs: Long = 0L
     private var resumeTargetInEarCount: Int = 2
+    private var allBudsOutAtElapsedMs: Long? = null
     private var deferredResumeJob: Job? = null
 
     private var routedCallToEarpieceByApods: Boolean = false
@@ -145,6 +146,7 @@ class EarDetectionAudioController(
                 deferredResumeJob?.cancel()
                 deferredResumeJob = null
                 pausedByApods = false
+                allBudsOutAtElapsedMs = null
                 routedCallToEarpieceByApods = false
                 return
             }
@@ -202,6 +204,7 @@ class EarDetectionAudioController(
             previousRight = null
             pausedByApods = false
             pausedAtElapsedMs = 0L
+            allBudsOutAtElapsedMs = null
             routedCallToEarpieceByApods = false
             val saved = savedPreDuckVolume
             val expected = duckedTargetVolume
@@ -232,6 +235,8 @@ class EarDetectionAudioController(
         newInEarCount: Int,
         policy: EarDetectionPolicy
     ) {
+        trackAllBudsOutWindowLocked(prevInEarCount, newInEarCount)
+
         val removed = newInEarCount < prevInEarCount
         val shouldPause = when (policy) {
             EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL -> removed
@@ -293,6 +298,26 @@ class EarDetectionAudioController(
             pausedByApods = false
             logEar("Auto-resuming playback ($prevInEarCount->$newInEarCount, elapsed=${elapsedSincePause}ms)")
             bridge.sendPlay()
+        }
+    }
+
+    /**
+     * Apple rule: once no bud is in an ear, playback auto-resumes only if one returns within
+     * [BOTH_REMOVED_RESUME_WINDOW_MS]; after that the Apods pause is forgotten.
+     */
+    private fun trackAllBudsOutWindowLocked(prevInEarCount: Int, newInEarCount: Int) {
+        val now = clock.elapsedRealtimeMs()
+        if (prevInEarCount > 0 && newInEarCount == 0) {
+            allBudsOutAtElapsedMs = now
+        } else if (prevInEarCount == 0 && newInEarCount > 0) {
+            val outSince = allBudsOutAtElapsedMs
+            allBudsOutAtElapsedMs = null
+            if (outSince != null && now - outSince > BOTH_REMOVED_RESUME_WINDOW_MS && pausedByApods) {
+                pausedByApods = false
+                deferredResumeJob?.cancel()
+                deferredResumeJob = null
+                logEar("Both buds out ${now - outSince}ms (> ${BOTH_REMOVED_RESUME_WINDOW_MS}ms) -> auto-resume cancelled")
+            }
         }
     }
 
@@ -370,6 +395,7 @@ class EarDetectionAudioController(
         const val DEFAULT_RESUME_WINDOW_MS: Long = 5 * 60_000L
         private const val EAR_LOG_TAG: String = "ApodsEar"
         private const val MIN_RESUME_DEBOUNCE_MS: Long = 350L
+        private const val BOTH_REMOVED_RESUME_WINDOW_MS: Long = 15_000L
         private const val DEFERRED_RESUME_DELAY_MS: Long = 450L
         private const val PAUSE_SETTLE_WINDOW_MS: Long = 1_500L
         private const val DUCK_RATIO: Float = 0.25f

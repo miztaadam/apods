@@ -370,4 +370,56 @@ class EarDetectionAudioControllerTest {
         runCurrent()
         assertEquals(1, bridge.playCount)
     }
+
+    @Test
+    fun testBothBudsOutLongerThan15SecondsDoesNotAutoResume() {
+        // Apple rule: with both buds removed, playback resumes only if one returns within 15s.
+        // Mirrors the 06:27 X10 trace: Left out (pause) -> Right out -> case -> back after ~16s.
+        val clock = FakeClock(elapsedMs = 1_000L)
+        val bridge = FakeMediaPlaybackBridge()
+        val controller = EarDetectionAudioController(bridge, clock, resumeWindowMs = 300_000L)
+        val policy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+
+        bridge.musicActive = true
+        controller.onEarPlacementChanged(EarPlacement.IN_EAR, EarPlacement.IN_EAR, policy)
+        clock.elapsedMs = 2_000L
+        controller.onEarPlacementChanged(EarPlacement.OUT_OF_EAR, EarPlacement.IN_EAR, policy)
+        assertEquals(1, bridge.pauseCount)
+
+        clock.elapsedMs = 4_000L
+        controller.onEarPlacementChanged(EarPlacement.IN_CASE, EarPlacement.OUT_OF_EAR, policy)
+        clock.elapsedMs = 5_000L
+        controller.onEarPlacementChanged(EarPlacement.IN_CASE, EarPlacement.IN_CASE, policy)
+
+        // First bud back in ear 16s after both left the ears -> window missed.
+        clock.elapsedMs = 20_001L
+        controller.onEarPlacementChanged(EarPlacement.IN_EAR, EarPlacement.OUT_OF_EAR, policy)
+        clock.elapsedMs = 22_000L
+        controller.onEarPlacementChanged(EarPlacement.IN_EAR, EarPlacement.IN_EAR, policy)
+
+        assertEquals(0, bridge.playCount)
+    }
+
+    @Test
+    fun testBothBudsOutButOneBackWithin15SecondsStillAutoResumes() {
+        val clock = FakeClock(elapsedMs = 1_000L)
+        val bridge = FakeMediaPlaybackBridge()
+        val controller = EarDetectionAudioController(bridge, clock, resumeWindowMs = 300_000L)
+        val policy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+
+        bridge.musicActive = true
+        controller.onEarPlacementChanged(EarPlacement.IN_EAR, EarPlacement.IN_EAR, policy)
+        clock.elapsedMs = 2_000L
+        controller.onEarPlacementChanged(EarPlacement.OUT_OF_EAR, EarPlacement.IN_EAR, policy)
+        clock.elapsedMs = 4_000L
+        controller.onEarPlacementChanged(EarPlacement.OUT_OF_EAR, EarPlacement.OUT_OF_EAR, policy)
+
+        // One bud back 14s after both out (inside the window), the second follows 10s later.
+        clock.elapsedMs = 18_000L
+        controller.onEarPlacementChanged(EarPlacement.IN_EAR, EarPlacement.OUT_OF_EAR, policy)
+        clock.elapsedMs = 28_000L
+        controller.onEarPlacementChanged(EarPlacement.IN_EAR, EarPlacement.IN_EAR, policy)
+
+        assertEquals(1, bridge.playCount)
+    }
 }
