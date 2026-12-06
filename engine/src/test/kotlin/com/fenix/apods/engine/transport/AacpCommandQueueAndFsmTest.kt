@@ -1023,6 +1023,32 @@ class AacpCommandQueueAndFsmTest {
     }
 
     @Test
+    fun testRequestNotificationsIsResentOnceHardwareAnswersHandshake() = runTest {
+        // 06:54 X10 trace: AirPods Pro 3 ignored the 0x0F sent in the handshake burst, answered
+        // with 0x09 settings only, and never sent BATTERY_INFO / EAR_DETECTION for the session.
+        val transport = FakeAacpTransport()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+        val requestNotifications = AacpPacketCodec.encodeRequestNotifications()
+
+        fsm.startSession { transport }
+        runCurrent()
+        assertEquals(1, transport.writtenPackets.count { it.contentEquals(requestNotifications) })
+
+        transport.emitRead(hex("0400040009000D02000000"))
+        runCurrent()
+        assertEquals(ConnectionPhase.READY, fsm.connectionPhase.value)
+
+        assertEquals(2, transport.writtenPackets.count { it.contentEquals(requestNotifications) })
+        assertArrayEquals(requestNotifications, transport.writtenPackets.last())
+
+        fsm.disconnect()
+        runCurrent()
+    }
+
+    @Test
     fun testAacpConnectThatNeverCompletesTimesOutClosesSocketAndRetries() = runTest {
         // 06:23 X10 trace: the stack never sent the L2CAP 0x1001 request, so connect() blocked
         // until the AirPods dropped the ACL 34s later. Apods must give up on its own and retry.

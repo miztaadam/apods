@@ -509,25 +509,37 @@ class ConnectionStateMachine(
                 runCatching { transport.close() }
                 return
             }
-            if (firstHardwareEvent.isCompleted) return
+            if (firstHardwareEvent.isCompleted) {
+                resendRequestNotifications(transport)
+                return
+            }
 
             val primaryAcked = withTimeoutOrNull(handshakeTimeoutMs) {
                 firstHardwareEvent.await()
                 true
             } ?: false
-            if (primaryAcked || !currentCoroutineContext().isActive) return
+            if (primaryAcked) {
+                resendRequestNotifications(transport)
+                return
+            }
+            if (!currentCoroutineContext().isActive) return
 
             if (!sendHandshakeBatch(transport, HANDSHAKE_FALLBACK)) {
                 runCatching { transport.close() }
                 return
             }
-            if (firstHardwareEvent.isCompleted) return
+            if (firstHardwareEvent.isCompleted) {
+                resendRequestNotifications(transport)
+                return
+            }
 
             val fallbackAcked = withTimeoutOrNull(handshakeTimeoutMs) {
                 firstHardwareEvent.await()
                 true
             } ?: false
-            if (!fallbackAcked && currentCoroutineContext().isActive) {
+            if (fallbackAcked) {
+                resendRequestNotifications(transport)
+            } else if (currentCoroutineContext().isActive) {
                 runCatching { transport.close() }
             }
         } catch (ce: CancellationException) {
@@ -535,6 +547,15 @@ class ConnectionStateMachine(
         } catch (_: Throwable) {
             runCatching { transport.close() }
         }
+    }
+
+    /**
+     * AirPods Pro 3 can ignore the `REQUEST_NOTIFICATIONS` (`0x0F`) sent in the handshake burst
+     * before they have answered it, leaving the whole session without BATTERY_INFO or
+     * EAR_DETECTION. Asking again once they have answered makes the subscription stick.
+     */
+    private suspend fun resendRequestNotifications(transport: AacpTransport) {
+        writePacketInternal(transport, AacpPacketCodec.encodeRequestNotifications())
     }
 
     private suspend fun sendHandshakeBatch(transport: AacpTransport, variant: Byte): Boolean {
