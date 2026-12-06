@@ -254,7 +254,7 @@ fun GesturesScreen(
                     isMotionStreaming = uiState.isMotionStreaming,
                     reading = uiState.latestReading,
                     postureState = uiState.postureState,
-                    postureThreshold = uiState.postureConfig.tiltThresholdUnits,
+                    postureThreshold = uiState.postureConfig.tiltThresholdDegrees,
                     lastDetectedGesture = uiState.lastDetectedGesture,
                     reducedMotion = reducedMotion
                 )
@@ -531,8 +531,9 @@ private fun MotionTelemetryHeroCard(
     }
 
     val safeThreshold = postureThreshold.coerceAtLeast(1).toFloat()
-    val pitchRatio = abs(postureState.currentRelativeTilt.toFloat()) / safeThreshold
+    val pitchRatio = postureState.currentTiltDegrees.toFloat() / safeThreshold
     val (zoneLabel, zoneTint) = when {
+        postureState.calibratedBaseline == null -> "Not calibrated" to warningAmber
         postureState.isSlouching || pitchRatio >= 1.0f -> "Slouch" to alertRed
         pitchRatio >= 0.65f -> "Caution" to warningAmber
         else -> "Upright" to readyGreen
@@ -622,10 +623,10 @@ private fun MotionTelemetryHeroCard(
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     TiltHorizonGauge(
-                        relativePitch = postureState.currentRelativeTilt,
+                        relativePitch = postureState.currentTiltDegrees,
                         yaw = reading?.orientation3?.toInt() ?: 0,
                         roll = reading?.orientation2?.toInt() ?: 0,
-                        thresholdUnits = postureThreshold,
+                        thresholdDegrees = postureThreshold,
                         isSlouching = postureState.isSlouching,
                         reducedMotion = reducedMotion,
                         trackColor = MaterialTheme.colorScheme.outlineVariant,
@@ -641,7 +642,7 @@ private fun MotionTelemetryHeroCard(
                         )
                     ) {
                         Text(
-                            text = "Δ ${postureState.currentRelativeTilt} / ±$postureThreshold",
+                            text = "${postureState.currentTiltDegrees}° / $postureThreshold°",
                             style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                             color = zoneTint,
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
@@ -654,8 +655,8 @@ private fun MotionTelemetryHeroCard(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     TelemetryRow(
-                        label = "Pitch (Δ)",
-                        value = postureState.currentRelativeTilt.toString(),
+                        label = "Tilt",
+                        value = "${postureState.currentTiltDegrees}°",
                         accentColor = zoneTint
                     )
                     TelemetryRow(
@@ -681,13 +682,13 @@ private fun TiltHorizonGauge(
     relativePitch: Int,
     yaw: Int,
     roll: Int,
-    thresholdUnits: Int,
+    thresholdDegrees: Int,
     isSlouching: Boolean,
     reducedMotion: Boolean,
     trackColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val safeThreshold = thresholdUnits.coerceAtLeast(1).toFloat()
+    val safeThreshold = thresholdDegrees.coerceAtLeast(1).toFloat()
     val targetPitchNorm = (relativePitch.toFloat() / safeThreshold).coerceIn(-1.45f, 1.45f)
     val targetYawNorm = (yaw.toFloat() / 6_000f).coerceIn(-1f, 1f)
     val targetRollRad = ((roll.toFloat() / 8_000f).coerceIn(-0.45f, 0.45f)) * 0.6f
@@ -1162,8 +1163,13 @@ private fun PostureMonitorCard(
     onCalibrate: () -> Unit,
     onConfigChange: (PostureConfig) -> Unit
 ) {
-    var tiltDraft by remember(config.tiltThresholdUnits) {
-        mutableFloatStateOf(config.tiltThresholdUnits.toFloat().coerceIn(1000f, 6000f))
+    var tiltDraft by remember(config.tiltThresholdDegrees) {
+        mutableFloatStateOf(
+            config.tiltThresholdDegrees.toFloat().coerceIn(
+                PostureConfig.MIN_TILT_THRESHOLD_DEGREES.toFloat(),
+                PostureConfig.MAX_TILT_THRESHOLD_DEGREES.toFloat()
+            )
+        )
     }
     var durationSecDraft by remember(config.sustainedDurationMs) {
         mutableFloatStateOf((config.sustainedDurationMs / 1_000L).toFloat().coerceIn(5f, 120f))
@@ -1175,7 +1181,7 @@ private fun PostureMonitorCard(
     val readyGreen = if (isDark) GestureReadyGreen else Color(0xFF157A34)
     val warningAmber = if (isDark) GestureWarningAmber else Color(0xFFB25E00)
 
-    val calibrateEnabled = isAirPodsReady || state.calibratedBaselinePitch != 0 || config.enabled
+    val calibrateEnabled = isAirPodsReady || state.calibratedBaseline != null || config.enabled
     val calibrateInteraction = remember { MutableInteractionSource() }
     val isCalibratePressed by calibrateInteraction.collectIsPressedAsState()
     val calibrateScaleState = animateFloatAsState(
@@ -1203,10 +1209,12 @@ private fun PostureMonitorCard(
                     Text("Neck Posture Monitor", style = MaterialTheme.typography.titleMedium)
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = if (state.isSlouching) {
-                            "Tilted ${abs(state.currentRelativeTilt)} units (${state.slouchElapsedMs / 1_000L}s)"
-                        } else {
-                            "Baseline pitch ${state.calibratedBaselinePitch} · Upright"
+                        text = when {
+                            state.calibratedBaseline == null ->
+                                "Not calibrated · sit upright and tap Calibrate"
+                            state.isSlouching ->
+                                "Tilted ${state.currentTiltDegrees}° (${state.slouchElapsedMs / 1_000L}s)"
+                            else -> "Upright · ${state.currentTiltDegrees}° from baseline"
                         },
                         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                         color = if (state.isSlouching) warningAmber else MaterialTheme.colorScheme.onSurfaceVariant
@@ -1274,15 +1282,16 @@ private fun PostureMonitorCard(
 
             SliderHeader(
                 label = "Tilt Threshold",
-                valueText = "${tiltDraft.roundToInt()} units"
+                valueText = "${tiltDraft.roundToInt()}°"
             )
             Slider(
                 value = tiltDraft,
                 onValueChange = { tiltDraft = it },
                 onValueChangeFinished = {
-                    onConfigChange(config.copy(tiltThresholdUnits = tiltDraft.roundToInt()))
+                    onConfigChange(config.copy(tiltThresholdDegrees = tiltDraft.roundToInt()))
                 },
-                valueRange = 1000f..6000f
+                valueRange = PostureConfig.MIN_TILT_THRESHOLD_DEGREES.toFloat()..
+                    PostureConfig.MAX_TILT_THRESHOLD_DEGREES.toFloat()
             )
 
             SliderHeader(

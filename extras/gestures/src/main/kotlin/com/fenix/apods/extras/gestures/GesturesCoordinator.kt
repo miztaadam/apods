@@ -113,7 +113,9 @@ class AndroidPostureAlertBridge(context: Context) : PostureAlertBridge {
         val notification = Notification.Builder(appContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_gestures_posture_alert)
             .setContentTitle("Neck Posture Check")
-            .setContentText("Head tilted away from upright baseline for ${durationSeconds}s. Straighten up or recalibrate.")
+            .setContentText(
+                "Head tilted ${state.currentTiltDegrees}° from upright for ${durationSeconds}s. Straighten up or recalibrate."
+            )
             .setAutoCancel(true)
             .apply {
                 if (contentPendingIntent != null) {
@@ -182,7 +184,7 @@ class GesturesCoordinator(
     private val cameraShutterBridge: CameraShutterBridge,
     private val scope: CoroutineScope,
     private val detector: HeadGestureDetector = HeadGestureDetector(),
-    private val postureMonitor: PostureMonitor = PostureMonitor(settingsStore.calibratedBaselinePitch)
+    private val postureMonitor: PostureMonitor = PostureMonitor(settingsStore.calibratedBaseline)
 ) {
     private val stateMutex = Mutex()
     private var nextSeq: Int = 1
@@ -270,13 +272,13 @@ class GesturesCoordinator(
             }
             return
         }
-        val currentPitch = reading.orientation1.toInt()
-        postureMonitor.calibrate(currentPitch)
-        runCatching { settingsStore.calibratedBaselinePitch = currentPitch }
+        val upright = reading.headOrientation()
+        postureMonitor.calibrate(upright)
+        runCatching { settingsStore.calibratedBaseline = upright }
         _uiState.update {
             it.copy(
                 postureState = postureMonitor.state.value,
-                statusMessage = "Calibrated upright pitch baseline ($currentPitch)"
+                statusMessage = "Calibrated upright posture. Tilt is now measured from here."
             )
         }
     }

@@ -11,7 +11,8 @@ interface GesturesSettingsStore {
     var callGesturesEnabled: Boolean
     var notificationGesturesEnabled: Boolean
     var postureConfig: PostureConfig
-    var calibratedBaselinePitch: Int
+    /** The upright head orientation posture is measured from, or null if never calibrated. */
+    var calibratedBaseline: HeadOrientation?
     var cameraStemTrigger: CameraStemTrigger
     fun loadCalibratedPoints(): Map<String, CalibratedPoint>
     fun saveCalibratedPoint(point: CalibratedPoint)
@@ -40,7 +41,8 @@ class AndroidGesturesSettingsStore(context: Context) : GesturesSettingsStore {
             val defaults = PostureConfig()
             return PostureConfig(
                 enabled = prefs.getBoolean(KEY_POSTURE_ENABLED, defaults.enabled),
-                tiltThresholdUnits = prefs.getInt(KEY_POSTURE_TILT_THRESHOLD, defaults.tiltThresholdUnits),
+                tiltThresholdDegrees = prefs.getInt(KEY_POSTURE_TILT_THRESHOLD_DEGREES, defaults.tiltThresholdDegrees)
+                    .coerceIn(PostureConfig.MIN_TILT_THRESHOLD_DEGREES, PostureConfig.MAX_TILT_THRESHOLD_DEGREES),
                 sustainedDurationMs = prefs.getLong(KEY_POSTURE_DURATION_MS, defaults.sustainedDurationMs),
                 alertCooldownMs = prefs.getLong(KEY_POSTURE_COOLDOWN_MS, defaults.alertCooldownMs)
             )
@@ -48,16 +50,32 @@ class AndroidGesturesSettingsStore(context: Context) : GesturesSettingsStore {
         set(value) {
             prefs.edit {
                 putBoolean(KEY_POSTURE_ENABLED, value.enabled)
-                putInt(KEY_POSTURE_TILT_THRESHOLD, value.tiltThresholdUnits)
+                putInt(KEY_POSTURE_TILT_THRESHOLD_DEGREES, value.tiltThresholdDegrees)
                 putLong(KEY_POSTURE_DURATION_MS, value.sustainedDurationMs)
                 putLong(KEY_POSTURE_COOLDOWN_MS, value.alertCooldownMs)
+                // The raw-unit threshold from older builds means nothing in degrees.
+                remove(LEGACY_KEY_POSTURE_TILT_THRESHOLD)
             }
         }
 
-    override var calibratedBaselinePitch: Int
-        get() = prefs.getInt(KEY_POSTURE_BASELINE_PITCH, 0)
+    override var calibratedBaseline: HeadOrientation?
+        get() {
+            val parts = prefs.getString(KEY_POSTURE_BASELINE_ORIENTATION, null)
+                ?.split(',')
+                ?.mapNotNull { it.trim().toShortOrNull() }
+                ?: return null
+            return if (parts.size == 3) HeadOrientation(parts[0], parts[1], parts[2]) else null
+        }
         set(value) {
-            prefs.edit { putInt(KEY_POSTURE_BASELINE_PITCH, value) }
+            prefs.edit {
+                if (value == null) {
+                    remove(KEY_POSTURE_BASELINE_ORIENTATION)
+                } else {
+                    putString(KEY_POSTURE_BASELINE_ORIENTATION, "${value.x},${value.y},${value.z}")
+                }
+                // Older builds stored a single raw "pitch" value that cannot be converted.
+                remove(LEGACY_KEY_POSTURE_BASELINE_PITCH)
+            }
         }
 
     override var cameraStemTrigger: CameraStemTrigger
@@ -124,10 +142,12 @@ class AndroidGesturesSettingsStore(context: Context) : GesturesSettingsStore {
         const val KEY_CALL_GESTURES_ENABLED = "call_gestures_enabled"
         const val KEY_NOTIFICATION_GESTURES_ENABLED = "notification_gestures_enabled"
         const val KEY_POSTURE_ENABLED = "posture_enabled"
-        const val KEY_POSTURE_TILT_THRESHOLD = "posture_tilt_threshold"
+        const val KEY_POSTURE_TILT_THRESHOLD_DEGREES = "posture_tilt_threshold_degrees"
         const val KEY_POSTURE_DURATION_MS = "posture_duration_ms"
         const val KEY_POSTURE_COOLDOWN_MS = "posture_cooldown_ms"
-        const val KEY_POSTURE_BASELINE_PITCH = "posture_baseline_pitch"
+        const val KEY_POSTURE_BASELINE_ORIENTATION = "posture_baseline_orientation"
+        const val LEGACY_KEY_POSTURE_TILT_THRESHOLD = "posture_tilt_threshold"
+        const val LEGACY_KEY_POSTURE_BASELINE_PITCH = "posture_baseline_pitch"
         const val KEY_CAMERA_STEM_TRIGGER = "camera_stem_trigger"
         const val KEY_CALIBRATED_POINTS_JSON = "calibrated_points_json"
     }

@@ -31,6 +31,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import kotlin.math.PI
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HeadGestureAndPostureTest {
@@ -64,6 +67,10 @@ class HeadGestureAndPostureTest {
         vertAccel = vertAccel.toShort(),
         receivedAtElapsedMs = tMs
     )
+
+    /** A reading whose orientation quaternion is [degrees] of rotation about the x axis from level. */
+    private fun tilted(degrees: Double, tMs: Long = 0L): RtBuddyEvent.MotionReading =
+        motion(pitch = (sin(degrees * PI / 360.0) * 32767.0).roundToInt(), tMs = tMs)
 
     private class FakeCallActionBridge(
         var permissionsGranted: Boolean = true,
@@ -207,7 +214,7 @@ class HeadGestureAndPostureTest {
         override var callGesturesEnabled: Boolean = false
         override var notificationGesturesEnabled: Boolean = false
         override var postureConfig: PostureConfig = PostureConfig()
-        override var calibratedBaselinePitch: Int = 0
+        override var calibratedBaseline: HeadOrientation? = null
         override var cameraStemTrigger: CameraStemTrigger = CameraStemTrigger.OFF
         private val points = LinkedHashMap<String, CalibratedPoint>()
 
@@ -313,49 +320,89 @@ class HeadGestureAndPostureTest {
         val monitor = PostureMonitor()
         val config = PostureConfig(
             enabled = true,
-            tiltThresholdUnits = 2500,
+            tiltThresholdDegrees = 20,
             sustainedDurationMs = 30_000L,
             alertCooldownMs = 300_000L
         )
-        monitor.calibrate(currentPitch = 500)
-        assertEquals(500, monitor.state.value.calibratedBaselinePitch)
+        monitor.calibrate(tilted(5.0).headOrientation())
+        assertEquals(tilted(5.0).headOrientation(), monitor.state.value.calibratedBaseline)
 
-        // Below threshold -> not slouching
-        assertFalse(monitor.feed(motion(pitch = 2999, tMs = 1_000L), config))
+        // 19 degrees from the baseline -> not slouching
+        assertFalse(monitor.feed(tilted(24.0, tMs = 1_000L), config))
         assertFalse(monitor.state.value.isSlouching)
+        assertEquals(19, monitor.state.value.currentTiltDegrees)
         assertEquals(0L, monitor.state.value.slouchElapsedMs)
 
-        // Slouch starts at t = 10_000 (|3000 - 500| = 2500 >= threshold)
-        assertFalse(monitor.feed(motion(pitch = 3000, tMs = 10_000L), config))
+        // Slouch starts at t = 10_000 (21 degrees >= threshold)
+        assertFalse(monitor.feed(tilted(26.0, tMs = 10_000L), config))
         assertTrue(monitor.state.value.isSlouching)
-        assertFalse(monitor.feed(motion(pitch = 3200, tMs = 24_999L), config))
+        assertEquals(21, monitor.state.value.currentTiltDegrees)
+        assertFalse(monitor.feed(tilted(30.0, tMs = 24_999L), config))
         assertEquals(14_999L, monitor.state.value.slouchElapsedMs)
 
         // User straightens up at t = 25_000 -> slouch timer MUST reset immediately!
-        assertFalse(monitor.feed(motion(pitch = 700, tMs = 25_000L), config))
+        assertFalse(monitor.feed(tilted(7.0, tMs = 25_000L), config))
         assertFalse(monitor.state.value.isSlouching)
         assertEquals(0L, monitor.state.value.slouchElapsedMs)
 
-        // Slouch starts again at t = 26_000 -> must wait full 30_000ms from 26_000 (until 56_000)
-        assertFalse(monitor.feed(motion(pitch = -2100, tMs = 26_000L), config))
-        assertFalse(monitor.feed(motion(pitch = -2200, tMs = 55_999L), config))
-        assertTrue(monitor.feed(motion(pitch = -2200, tMs = 56_000L), config))
+        // Tilting the other way counts too. Must wait the full 30_000ms from 26_000 (until 56_000)
+        assertFalse(monitor.feed(tilted(-20.0, tMs = 26_000L), config))
+        assertFalse(monitor.feed(tilted(-22.0, tMs = 55_999L), config))
+        assertTrue(monitor.feed(tilted(-22.0, tMs = 56_000L), config))
         assertEquals(56_000L, monitor.state.value.lastAlertElapsedMs)
 
         // Within 300_000ms cooldown -> never fires again even after sustained slouch
-        assertFalse(monitor.feed(motion(pitch = -2200, tMs = 57_000L), config))
-        assertFalse(monitor.feed(motion(pitch = 600, tMs = 200_000L), config))
-        assertFalse(monitor.feed(motion(pitch = 3500, tMs = 300_000L), config))
-        assertFalse(monitor.feed(motion(pitch = 3500, tMs = 355_999L), config))
+        assertFalse(monitor.feed(tilted(-22.0, tMs = 57_000L), config))
+        assertFalse(monitor.feed(tilted(6.0, tMs = 200_000L), config))
+        assertFalse(monitor.feed(tilted(40.0, tMs = 300_000L), config))
+        assertFalse(monitor.feed(tilted(40.0, tMs = 355_999L), config))
 
         // At t = 356_000ms (cooldown = 300_000ms elapsed AND sustained 56_000ms >= 30_000ms) -> fires!
-        assertTrue(monitor.feed(motion(pitch = 3500, tMs = 356_000L), config))
+        assertTrue(monitor.feed(tilted(40.0, tMs = 356_000L), config))
         assertEquals(356_000L, monitor.state.value.lastAlertElapsedMs)
 
         // Disabled config never alerts and resets timer
-        assertFalse(monitor.feed(motion(pitch = 5000, tMs = 700_000L), config.copy(enabled = false)))
+        assertFalse(monitor.feed(tilted(60.0, tMs = 700_000L), config.copy(enabled = false)))
         assertFalse(monitor.state.value.isSlouching)
         assertEquals(0L, monitor.state.value.slouchElapsedMs)
+    }
+
+    @Test
+    fun testPostureTiltIsMeasuredInDegreesFromRealAirPodsPro3Readings() {
+        // Orientation quaternions captured from AirPods Pro 3 while the wearer looked ahead,
+        // down at a phone, then turned the head right.
+        fun captured(x: Int, y: Int, z: Int, tMs: Long) = RtBuddyEvent.MotionReading(
+            orientation1 = x.toShort(),
+            orientation2 = y.toShort(),
+            orientation3 = z.toShort(),
+            horizAccel = 0,
+            vertAccel = 0,
+            receivedAtElapsedMs = tMs
+        )
+        val ahead = captured(-26001, 6226, 9265, 0L)
+        val lookingDown = captured(-28107, -4474, 876, 1_000L)
+        val turnedRight = captured(-15259, 23346, -5051, 2_000L)
+
+        assertEquals(45, tiltDegreesBetween(ahead.headOrientation(), lookingDown.headOrientation()).roundToInt())
+        // Turning the head is not a tilt: only the small natural lean during the turn shows up.
+        assertEquals(8, tiltDegreesBetween(ahead.headOrientation(), turnedRight.headOrientation()).roundToInt())
+
+        val monitor = PostureMonitor(initialBaseline = ahead.headOrientation())
+        val config = PostureConfig(enabled = true, tiltThresholdDegrees = 20, sustainedDurationMs = 0L)
+        assertFalse(monitor.feed(turnedRight, config))
+        assertFalse(monitor.state.value.isSlouching)
+        assertTrue(monitor.feed(lookingDown, config))
+        assertEquals(45, monitor.state.value.currentTiltDegrees)
+    }
+
+    @Test
+    fun testPostureMonitorNeverAlertsBeforeCalibration() {
+        val monitor = PostureMonitor()
+        val config = PostureConfig(enabled = true, tiltThresholdDegrees = 20, sustainedDurationMs = 0L)
+        assertNull(monitor.state.value.calibratedBaseline)
+        assertFalse(monitor.feed(tilted(80.0, tMs = 1_000L), config))
+        assertFalse(monitor.state.value.isSlouching)
+        assertEquals(0, monitor.state.value.currentTiltDegrees)
     }
 
     @Test
@@ -575,7 +622,7 @@ class HeadGestureAndPostureTest {
             coordinator.setNotificationGesturesEnabled(true)
             coordinator.setPostureEnabled(true)
             coordinator.updatePostureConfig {
-                it.copy(tiltThresholdUnits = 1000, sustainedDurationMs = 1_000L, alertCooldownMs = 1_000L)
+                it.copy(tiltThresholdDegrees = 5, sustainedDurationMs = 1_000L, alertCooldownMs = 1_000L)
             }
             runCurrent()
 
@@ -771,7 +818,7 @@ class HeadGestureAndPostureTest {
                 )
             )
             val store = InMemoryGesturesSettingsStore().apply {
-                calibratedBaselinePitch = 150
+                calibratedBaseline = HeadOrientation(150, 0, 0)
             }
             val coordinator = GesturesCoordinator(
                 transport = transport,
@@ -787,16 +834,16 @@ class HeadGestureAndPostureTest {
             // Before any IMU reading arrives, calibratePosture() must NOT overwrite baseline with 0.
             assertNull(coordinator.uiState.value.latestReading)
             coordinator.calibratePosture()
-            assertEquals(150, store.calibratedBaselinePitch)
-            assertEquals(150, coordinator.uiState.value.postureState.calibratedBaselinePitch)
+            assertEquals(HeadOrientation(150, 0, 0), store.calibratedBaseline)
+            assertEquals(HeadOrientation(150, 0, 0), coordinator.uiState.value.postureState.calibratedBaseline)
             assertTrue(coordinator.uiState.value.statusMessage.orEmpty().contains("IMU", ignoreCase = true))
 
-            // Once a live IMU reading arrives, calibratePosture() calibrates to its pitch.
-            transport.emitEvent(AacpEvent.RtBuddyReceived(motion(pitch = 320, tMs = 500L)))
+            // Once a live IMU reading arrives, calibratePosture() calibrates to its orientation.
+            transport.emitEvent(AacpEvent.RtBuddyReceived(motion(pitch = 320, roll = -40, yaw = 75, tMs = 500L)))
             runCurrent()
             coordinator.calibratePosture()
-            assertEquals(320, store.calibratedBaselinePitch)
-            assertEquals(320, coordinator.uiState.value.postureState.calibratedBaselinePitch)
+            assertEquals(HeadOrientation(320, -40, 75), store.calibratedBaseline)
+            assertEquals(HeadOrientation(320, -40, 75), coordinator.uiState.value.postureState.calibratedBaseline)
         }
 
     @Test
@@ -808,7 +855,9 @@ class HeadGestureAndPostureTest {
                     metadata = testMetadata(version3 = "9A123")
                 )
             )
-            val store = InMemoryGesturesSettingsStore()
+            val store = InMemoryGesturesSettingsStore().apply {
+                calibratedBaseline = HeadOrientation(0, 0, 0)
+            }
             val coordinator = GesturesCoordinator(
                 transport = transport,
                 settingsStore = store,
@@ -851,9 +900,9 @@ class HeadGestureAndPostureTest {
             // Live relative pitch updates even when posture alerts are disabled (e.g. only Call gestures enabled).
             coordinator.setCallGesturesEnabled(true)
             runCurrent()
-            transport.emitEvent(AacpEvent.RtBuddyReceived(motion(pitch = 1400, tMs = 1_000L)))
+            transport.emitEvent(AacpEvent.RtBuddyReceived(tilted(12.0, tMs = 1_000L)))
             runCurrent()
-            assertEquals(1400, coordinator.uiState.value.postureState.currentRelativeTilt)
+            assertEquals(12, coordinator.uiState.value.postureState.currentTiltDegrees)
             assertFalse(coordinator.uiState.value.postureState.isSlouching)
 
             // Non-finite calibrated coordinates must be ignored instead of saved.
