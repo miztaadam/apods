@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -75,6 +77,7 @@ class HeartRateController(
     private val syncMutex = Mutex()
     private var nextSeq: Int = 1
     private var isMonitoring: Boolean = false
+    private var needsSensorRestart: Boolean = false
     private var activeSessionId: Long? = null
     private var activeService: SensorServiceType? = null
     private var sessionSampleCount: Int = 0
@@ -151,6 +154,7 @@ class HeartRateController(
         }
 
         isMonitoring = true
+        needsSensorRestart = false
         activeSessionId = sessionId
         activeService = service
         sessionSampleCount = 0
@@ -180,6 +184,7 @@ class HeartRateController(
         val sessionId = activeSessionId
 
         isMonitoring = false
+        needsSensorRestart = false
         activeSessionId = null
         activeService = null
 
@@ -197,15 +202,8 @@ class HeartRateController(
             }
         }
 
-        if (sessionId != null) {
-            try {
-                repository.endSession(sessionId, clockEpochMs())
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                stopError = stopError ?: "Failed to close session record: ${t.message ?: "storage error"}"
-            }
-        }
+        val closeError = closeSessionSafely(sessionId, "Failed to close session record")
+        stopError = stopError ?: closeError
 
         val isReady = transport.snapshot.value.connectionPhase == ConnectionPhase.READY
         _uiState.update {
@@ -314,32 +312,26 @@ class HeartRateController(
 
     private fun observeConnectionSnapshot() {
         scope.launch {
-            transport.snapshot.collect { snap ->
-                handleConnectionPhase(snap.connectionPhase)
-            }
+            transport.snapshot
+                .map { it.connectionPhase to it.metadata?.version3 }
+                .distinctUntilChanged()
+                .collect { (phase, version3) ->
+                    handleConnectionPhase(phase, version3)
+                }
         }
     }
 
-    private suspend fun handleConnectionPhase(phase: ConnectionPhase) {
-        val isReady = phase == ConnectionPhase.READY
+    private suspend fun handleConnectionPhase(phase: ConnectionPhase, version3: String?) {
         if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.BLE_NEARBY) {
             stateMutex.withLock {
                 val wasMonitoring = isMonitoring
                 val sessionId = activeSessionId
                 isMonitoring = false
+                needsSensorRestart = false
                 activeSessionId = null
                 activeService = null
 
-                var closeError: String? = null
-                if (sessionId != null) {
-                    try {
-                        repository.endSession(sessionId, clockEpochMs())
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (t: Throwable) {
-                        closeError = "Failed to save session end on disconnect: ${t.message ?: "storage error"}"
-                    }
-                }
+                val closeError = closeSessionSafely(sessionId, "Failed to save session end on disconnect")
 
                 _uiState.update {
                     it.copy(
@@ -357,28 +349,88 @@ class HeartRateController(
             return
         }
 
+        val isReady = phase == ConnectionPhase.READY
         stateMutex.withLock {
-            _uiState.update { current ->
-                val nextStatus = when {
-                    isMonitoring -> current.status
-                    isReady -> HeartRateStatus.IDLE
-                    else -> HeartRateStatus.DISCONNECTED
+            if (!isReady) {
+                if (isMonitoring) {
+                    needsSensorRestart = true
                 }
-                val clearedDisconnectBanner = if (
-                    isReady && current.statusMessage == DISCONNECTED_WHILE_MONITORING_MSG
-                ) {
-                    null
+                _uiState.update { current ->
+                    current.copy(
+                        status = if (isMonitoring) HeartRateStatus.WAITING_FOR_SENSOR else HeartRateStatus.DISCONNECTED,
+                        currentBpm = null,
+                        isAirPodsReady = false
+                    )
+                }
+                return@withLock
+            }
+
+            if (isMonitoring && needsSensorRestart) {
+                val service = RtBuddyCodec.selectHeartRateService(version3.orEmpty())
+                val restartPacket = RtBuddyCodec.encodeSetReportInterval(service, REPORT_INTERVAL_MICROS, nextSeq++)
+                val resumeFailureReason: String? = try {
+                    if (transport.sendPacket(restartPacket)) null else "AirPods rejected heart rate restart"
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    t.message ?: "transport error"
+                }
+
+                if (resumeFailureReason == null) {
+                    needsSensorRestart = false
+                    activeService = service
+                    _uiState.update { current ->
+                        current.copy(
+                            status = HeartRateStatus.WAITING_FOR_SENSOR,
+                            isAirPodsReady = true,
+                            statusMessage = clearDisconnectBannerIfNeeded(current.statusMessage)
+                        )
+                    }
                 } else {
-                    current.statusMessage
+                    val sessionId = activeSessionId
+                    isMonitoring = false
+                    needsSensorRestart = false
+                    activeSessionId = null
+                    activeService = null
+                    val closeError = closeSessionSafely(sessionId, "Failed to close session record")
+                    _uiState.update { current ->
+                        current.copy(
+                            status = HeartRateStatus.IDLE,
+                            currentBpm = null,
+                            isAirPodsReady = true,
+                            statusMessage = closeError
+                                ?: "Failed to resume heart rate sensor after reconnect: $resumeFailureReason"
+                        )
+                    }
                 }
+                return@withLock
+            }
+
+            _uiState.update { current ->
+                val nextStatus = if (isMonitoring) current.status else HeartRateStatus.IDLE
                 current.copy(
                     status = nextStatus,
-                    isAirPodsReady = isReady,
-                    statusMessage = clearedDisconnectBanner
+                    isAirPodsReady = true,
+                    statusMessage = clearDisconnectBannerIfNeeded(current.statusMessage)
                 )
             }
         }
     }
+
+    private suspend fun closeSessionSafely(sessionId: Long?, errorPrefix: String): String? {
+        if (sessionId == null) return null
+        return try {
+            repository.endSession(sessionId, clockEpochMs())
+            null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            "$errorPrefix: ${t.message ?: "storage error"}"
+        }
+    }
+
+    private fun clearDisconnectBannerIfNeeded(message: String?): String? =
+        if (message == DISCONNECTED_WHILE_MONITORING_MSG) null else message
 
     private fun observeHeartRateEvents() {
         scope.launch {
@@ -397,7 +449,7 @@ class HeartRateController(
         if (bpm !in MIN_VALID_BPM..MAX_VALID_BPM) return
 
         stateMutex.withLock {
-            if (!isMonitoring) return
+            if (!isMonitoring || needsSensorRestart) return
 
             sessionSampleCount += 1
             sessionSampleSum += bpm

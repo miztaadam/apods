@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runCurrent
@@ -146,8 +147,7 @@ class HeartRateControllerTest {
             }
 
         override fun observeSessions(limit: Int): Flow<List<HeartRateSessionSummary>> =
-            sessionsFlow.map { sessions ->
-                val allSamples = samplesFlow.value
+            combine(sessionsFlow, samplesFlow) { sessions, allSamples ->
                 sessions.sortedWith(
                     compareByDescending<SessionData> { it.startedAtEpochMs }
                         .thenByDescending { it.sessionId }
@@ -472,5 +472,87 @@ class HeartRateControllerTest {
 
             // Subsequent sync with nothing left returns NothingToSync
             assertEquals(SyncResult.NothingToSync, controller.syncToHealthConnect())
+        }
+
+    @Test
+    fun testTransientReconnectTransitionsToWaitingAndResumesSensorOnReady() =
+        runTest(StandardTestDispatcher()) {
+            var nowEpochMs = 200_000L
+            val transport = FakeHeartRateTransport(
+                initialSnapshot = ApodsSnapshot(
+                    connectionPhase = ConnectionPhase.READY,
+                    metadata = testMetadata(version3 = "9A123")
+                )
+            )
+            val repo = InMemoryHeartRateRepository()
+            val hc = FakeHealthConnectBridge()
+            val controller = HeartRateController(
+                transport = transport,
+                repository = repo,
+                healthConnect = hc,
+                scope = backgroundScope,
+                clockEpochMs = { nowEpochMs }
+            )
+            runCurrent()
+
+            assertTrue(controller.startMonitoring())
+            runCurrent()
+            assertEquals(1, transport.sentPackets.size)
+
+            nowEpochMs += 1_000L
+            transport.emitEvent(AacpEvent.RtBuddyReceived(RtBuddyEvent.HeartRateReading(74, nowEpochMs)))
+            runCurrent()
+            assertEquals(HeartRateStatus.STREAMING, controller.uiState.value.status)
+            assertEquals(74, controller.uiState.value.currentBpm)
+
+            // Transient L2CAP drop: READY -> RECONNECTING -> HANDSHAKING
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.RECONNECTING) }
+            runCurrent()
+            assertEquals(HeartRateStatus.WAITING_FOR_SENSOR, controller.uiState.value.status)
+            assertNull(controller.uiState.value.currentBpm)
+            assertFalse(controller.uiState.value.isAirPodsReady)
+            assertNull(controller.uiState.value.sessions.single().endedAtEpochMs)
+
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.HANDSHAKING) }
+            runCurrent()
+            assertEquals(HeartRateStatus.WAITING_FOR_SENSOR, controller.uiState.value.status)
+            assertEquals(1, transport.sentPackets.size)
+
+            // Return to READY automatically re-sends 1 Hz start packet on new L2CAP socket
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.READY) }
+            runCurrent()
+            assertTrue(controller.uiState.value.isAirPodsReady)
+            assertEquals(HeartRateStatus.WAITING_FOR_SENSOR, controller.uiState.value.status)
+            assertEquals(2, transport.sentPackets.size)
+            assertArrayEquals(
+                RtBuddyCodec.encodeSetReportInterval(SensorServiceType.HEARTRATE_COMMAND, 1_000_000L, seq = 2),
+                transport.sentPackets[1]
+            )
+
+            // Subsequent BPM reading resumes STREAMING in the same session
+            nowEpochMs += 1_000L
+            transport.emitEvent(AacpEvent.RtBuddyReceived(RtBuddyEvent.HeartRateReading(82, nowEpochMs)))
+            runCurrent()
+            assertEquals(HeartRateStatus.STREAMING, controller.uiState.value.status)
+            assertEquals(82, controller.uiState.value.currentBpm)
+            val activeSession = controller.uiState.value.sessions.single()
+            assertNull(activeSession.endedAtEpochMs)
+            assertEquals(2, activeSession.sampleCount)
+            assertEquals(74, activeSession.minBpm)
+            assertEquals(78, activeSession.avgBpm)
+            assertEquals(82, activeSession.maxBpm)
+
+            // If a subsequent RECONNECTING ends in DISCONNECTED, session closes cleanly
+            nowEpochMs += 1_000L
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.RECONNECTING) }
+            runCurrent()
+            assertEquals(HeartRateStatus.WAITING_FOR_SENSOR, controller.uiState.value.status)
+
+            nowEpochMs += 1_000L
+            transport.updateSnapshot { it.copy(connectionPhase = ConnectionPhase.DISCONNECTED) }
+            runCurrent()
+            assertEquals(HeartRateStatus.DISCONNECTED, controller.uiState.value.status)
+            assertFalse(controller.uiState.value.isAirPodsReady)
+            assertEquals(nowEpochMs, controller.uiState.value.sessions.single().endedAtEpochMs)
         }
 }
