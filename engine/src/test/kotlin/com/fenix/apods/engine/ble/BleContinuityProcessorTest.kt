@@ -1,13 +1,23 @@
 package com.fenix.apods.engine.ble
 
+import android.bluetooth.le.ScanCallback
+import com.fenix.apods.engine.store.MagicKeyStore
 import com.fenix.apods.engine.store.MonotonicClock
+import com.fenix.apods.engine.store.SecretCipher
+import com.fenix.apods.engine.store.SecretStorage
 import com.fenix.apods.protocol.model.DataSource
 import com.fenix.apods.protocol.model.PodComponent
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class BleContinuityProcessorTest {
 
     private class FakeClock(var elapsedMs: Long = 1_000L) : MonotonicClock {
@@ -60,6 +70,64 @@ class BleContinuityProcessorTest {
         assertEquals(DataSource.BLE_CASE, third.ad.source)
         assertEquals(-42, third.smoothedRssiDbm)
         assertNull(third.ad.batteries.firstOrNull { it.component == PodComponent.LEFT })
+    }
+
+    @Test
+    fun testStopScanDuringStartScanStopsPlatformScannerAndLeavesScanInactive() = runTest {
+        val clock = FakeClock(elapsedMs = 5_000L)
+        val storage = object : SecretStorage {
+            private val map = ConcurrentHashMap<String, String>()
+            override suspend fun putString(key: String, value: String) { map[key] = value }
+            override suspend fun getString(key: String): String? = map[key]
+            override suspend fun remove(key: String) { map.remove(key) }
+            override suspend fun getAllKeys(): Set<String> = map.keys.toSet()
+        }
+        val cipher = object : SecretCipher {
+            override fun encrypt(plaintext: ByteArray): String = plaintext.decodeToString()
+            override fun decrypt(encoded: String): ByteArray = encoded.toByteArray()
+        }
+        val keyStore = MagicKeyStore(storage, cipher)
+
+        lateinit var scanner: ApodsBleScanner
+        var startCount = 0
+        var stopCount = 0
+        var platformScanning = false
+
+        val driver = object : BleScanDriver {
+            override fun hasScanPermission(): Boolean = true
+            override fun isScannerAvailable(): Boolean = true
+            override fun startScan(
+                priority: BleScanPriority,
+                callback: ScanCallback
+            ) {
+                startCount++
+                platformScanning = true
+                // Simulate stopScan() racing right while platform startScan() executes!
+                scanner.stopScan()
+            }
+
+            override fun stopScan(callback: ScanCallback) {
+                stopCount++
+                platformScanning = false
+            }
+        }
+
+        scanner = ApodsBleScanner(
+            scope = this,
+            keyStore = keyStore,
+            clock = clock,
+            onAdParsed = {},
+            onStalenessTick = {},
+            scanDriver = driver
+        )
+
+        scanner.startScan(BleScanPriority.LOW_POWER)
+        runCurrent()
+
+        assertEquals(1, startCount)
+        assertEquals(1, stopCount)
+        assertFalse(platformScanning)
+        assertFalse(scanner.isScanActiveForTest())
     }
 
     private fun hex(s: String): ByteArray {

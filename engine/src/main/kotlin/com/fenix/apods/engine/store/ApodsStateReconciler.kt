@@ -83,6 +83,7 @@ class ApodsStateReconciler(
 ) {
     private val lock = Any()
     private var lastLidPopupElapsedMs: Long? = null
+    private var lastAacpEarPlacement: Pair<EarPlacement, EarPlacement>? = null
 
     private val _snapshot = MutableStateFlow(ApodsSnapshot())
     val snapshot: StateFlow<ApodsSnapshot> = _snapshot.asStateFlow()
@@ -94,6 +95,9 @@ class ApodsStateReconciler(
         synchronized(lock) {
             val current = _snapshot.value
             val clearedPending = if (phase == ConnectionPhase.DISCONNECTED) null else current.pendingListeningMode
+            if (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.CONNECTING_AACP) {
+                lastAacpEarPlacement = null
+            }
             _snapshot.value = current.copy(
                 connectionPhase = phase,
                 pendingListeningMode = clearedPending
@@ -128,7 +132,9 @@ class ApodsStateReconciler(
                 }
 
                 is AacpEvent.EarDetection -> {
-                    if (event.left != current.leftPlacement || event.right != current.rightPlacement) {
+                    val newPair = event.left to event.right
+                    if (lastAacpEarPlacement != newPair) {
+                        lastAacpEarPlacement = newPair
                         effectsToEmit.add(ReconcilerEffect.EarPlacementChanged(event.left, event.right))
                     }
                     current.copy(

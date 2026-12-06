@@ -25,6 +25,7 @@ import com.fenix.apods.engine.audio.AndroidMediaPlaybackBridge
 import com.fenix.apods.engine.audio.AndroidProfileConnectionDriver
 import com.fenix.apods.engine.audio.EarDetectionAudioController
 import com.fenix.apods.engine.audio.ProfileConnectionDriver
+import com.fenix.apods.engine.audio.ProfileDriverTier
 import com.fenix.apods.engine.audio.ProfileResult
 import com.fenix.apods.engine.ble.ApodsBleScanner
 import com.fenix.apods.engine.ble.BleScanPriority
@@ -35,6 +36,7 @@ import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.store.MagicKeyStore
 import com.fenix.apods.engine.store.MonotonicClock
 import com.fenix.apods.engine.store.ReconcilerEffect
+import com.fenix.apods.engine.transport.AacpTransport
 import com.fenix.apods.engine.transport.CommandResult
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.engine.transport.ConnectionStateMachine
@@ -507,6 +509,9 @@ class ApodsEngine private constructor(
         engineScope.launch {
             stateMachine.connectionPhase.collect { phase ->
                 reconciler.onConnectionPhaseChanged(phase)
+                if (phase == ConnectionPhase.DISCONNECTED) {
+                    earController.reset()
+                }
             }
         }
         engineScope.launch {
@@ -578,29 +583,13 @@ class ApodsEngine private constructor(
             return@withLock ProfileResult.Connected(profileDriver.currentTier())
         }
 
-        stateMachine.onConnectingAudio()
-        val result = profileDriver.connectAudio(device)
-        reconciler.setProfileDriverTier(profileDriver.currentTier())
-
-        when (result) {
-            is ProfileResult.Connected -> {
-                reconciler.setErrorBanner(null)
-                stateMachine.startSession { L2capAacpTransport(adapter, device) }
-            }
-
-            ProfileResult.NeedsUserPrompt -> {
-                reconciler.setErrorBanner("Enable Companion Device pairing or Shizuku to auto-connect audio")
-                reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
-            }
-
-            is ProfileResult.Failed -> {
-                reconciler.setErrorBanner(result.reason)
-                reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
-            }
-
-            is ProfileResult.Disconnected -> Unit
-        }
-        result
+        return@withLock runAudioConnectAttempt(
+            stateMachine = stateMachine,
+            reconciler = reconciler,
+            connectAudio = { profileDriver.connectAudio(device) },
+            currentTier = { profileDriver.currentTier() },
+            transportFactory = { L2capAacpTransport(adapter, device) }
+        )
     }
 
     private fun startAacpSessionIfIdle(device: BluetoothDevice) {
@@ -824,4 +813,38 @@ class ApodsEngine private constructor(
         fun getInstance(context: Context): ApodsEngine =
             getInstance(context.applicationContext as Application)
     }
+}
+
+internal suspend fun runAudioConnectAttempt(
+    stateMachine: ConnectionStateMachine,
+    reconciler: ApodsStateReconciler,
+    connectAudio: suspend () -> ProfileResult,
+    currentTier: () -> ProfileDriverTier,
+    transportFactory: () -> AacpTransport
+): ProfileResult {
+    stateMachine.onConnectingAudio()
+    val result = connectAudio()
+    reconciler.setProfileDriverTier(currentTier())
+
+    when (result) {
+        is ProfileResult.Connected -> {
+            reconciler.setErrorBanner(null)
+            stateMachine.startSession(transportFactory)
+        }
+
+        ProfileResult.NeedsUserPrompt -> {
+            reconciler.setErrorBanner("Enable Companion Device pairing or Shizuku to auto-connect audio")
+            stateMachine.disconnect()
+        }
+
+        is ProfileResult.Failed -> {
+            reconciler.setErrorBanner(result.reason)
+            stateMachine.disconnect()
+        }
+
+        is ProfileResult.Disconnected -> {
+            stateMachine.disconnect()
+        }
+    }
+    return result
 }

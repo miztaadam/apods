@@ -38,6 +38,70 @@ data class ParsedBleAd(
     val smoothedRssiDbm: Int
 )
 
+internal interface BleScanDriver {
+    fun hasScanPermission(): Boolean
+    fun isScannerAvailable(): Boolean
+    fun startScan(priority: BleScanPriority, callback: ScanCallback)
+    fun stopScan(callback: ScanCallback)
+}
+
+internal class AndroidBleScanDriver(
+    private val context: Context
+) : BleScanDriver {
+
+    override fun hasScanPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
+            PackageManager.PERMISSION_GRANTED
+
+    override fun isScannerAvailable(): Boolean = obtainLeScanner() != null
+
+    @SuppressLint("MissingPermission")
+    override fun startScan(
+        priority: BleScanPriority,
+        callback: ScanCallback
+    ) {
+        if (!hasScanPermission()) return
+        val scanner = obtainLeScanner() ?: return
+        val filters = buildContinuityFilters()
+        val settings = ScanSettings.Builder()
+            .setScanMode(mapScanMode(priority))
+            .setReportDelay(0L)
+            .build()
+        scanner.startScan(filters, settings, callback)
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun stopScan(callback: ScanCallback) {
+        if (!hasScanPermission()) return
+        val scanner = obtainLeScanner() ?: return
+        scanner.stopScan(callback)
+    }
+
+    private fun obtainLeScanner(): BluetoothLeScanner? {
+        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter: BluetoothAdapter = manager?.adapter ?: return null
+        if (!adapter.isEnabled) return null
+        return adapter.bluetoothLeScanner
+    }
+
+    private fun buildContinuityFilters(): List<ScanFilter> {
+        val mask = byteArrayOf(0xFF.toByte(), 0x00, 0xFF.toByte())
+        val budsFilter = ScanFilter.Builder()
+            .setManufacturerData(ApodsBleScanner.APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x01), mask)
+            .build()
+        val caseFilter = ScanFilter.Builder()
+            .setManufacturerData(ApodsBleScanner.APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x06), mask)
+            .build()
+        return listOf(budsFilter, caseFilter)
+    }
+
+    private fun mapScanMode(priority: BleScanPriority): Int = when (priority) {
+        BleScanPriority.LOW_POWER -> ScanSettings.SCAN_MODE_LOW_POWER
+        BleScanPriority.BALANCED -> ScanSettings.SCAN_MODE_BALANCED
+        BleScanPriority.HIGH_ACCURACY -> ScanSettings.SCAN_MODE_LOW_LATENCY
+    }
+}
+
 /**
  * Pure, unit-testable BLE Continuity advertisement processor:
  * resolves Resolvable Private Addresses via [BleCrypto.verifyRpa], decrypts `0x01`/`0x06` payloads
@@ -139,16 +203,33 @@ class BleContinuityProcessor(
  * Adaptive Apple Continuity (`0x004C`) BLE scanner guarding all `BluetoothLeScanner` calls with
  * runtime `BLUETOOTH_SCAN` checks and handling Android scan-throttle failures via exponential backoff.
  */
-class ApodsBleScanner(
-    private val context: Context,
+class ApodsBleScanner internal constructor(
     private val scope: CoroutineScope,
     private val keyStore: MagicKeyStore,
     private val clock: MonotonicClock,
     private val onAdParsed: (ParsedBleAd) -> Unit,
-    private val onStalenessTick: () -> Unit
+    private val onStalenessTick: () -> Unit,
+    private val scanDriver: BleScanDriver
 ) {
+    constructor(
+        context: Context,
+        scope: CoroutineScope,
+        keyStore: MagicKeyStore,
+        clock: MonotonicClock,
+        onAdParsed: (ParsedBleAd) -> Unit,
+        onStalenessTick: () -> Unit
+    ) : this(
+        scope = scope,
+        keyStore = keyStore,
+        clock = clock,
+        onAdParsed = onAdParsed,
+        onStalenessTick = onStalenessTick,
+        scanDriver = AndroidBleScanDriver(context)
+    )
+
     private val processor = BleContinuityProcessor(clock)
     private val lock = Any()
+    private val platformLock = Any()
 
     private var scanDesired: Boolean = false
     private var scanActive: Boolean = false
@@ -174,7 +255,11 @@ class ApodsBleScanner(
                 scanActive = false
             }
             if (errorCode == SCAN_FAILED_ALREADY_STARTED) {
-                synchronized(lock) { scanActive = true }
+                synchronized(lock) {
+                    if (scanDesired) {
+                        scanActive = true
+                    }
+                }
                 return
             }
             scheduleRetryBackoff()
@@ -195,9 +280,9 @@ class ApodsBleScanner(
             val priorityChanged = this.priority != priority
             this.priority = priority
             scanDesired = true
+            ensureTickLoopRunningLocked()
             shouldRestart = !scanActive || priorityChanged
         }
-        ensureTickLoopRunning()
         if (shouldRestart) {
             scope.launch {
                 refreshKeys()
@@ -219,25 +304,32 @@ class ApodsBleScanner(
     }
 
     fun stopScan() {
-        val wasActive: Boolean
         synchronized(lock) {
             scanDesired = false
-            wasActive = scanActive
-            scanActive = false
             retryJob?.cancel()
             retryJob = null
             tickJob?.cancel()
             tickJob = null
             retryIndex = 0
         }
-        if (wasActive) {
-            stopPlatformScanner()
+        synchronized(platformLock) {
+            val shouldStop = synchronized(lock) {
+                if (!scanDesired && scanActive) {
+                    scanActive = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldStop) {
+                stopPlatformScannerCall()
+            }
         }
     }
 
-    fun hasScanPermission(): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) ==
-            PackageManager.PERMISSION_GRANTED
+    fun hasScanPermission(): Boolean = scanDriver.hasScanPermission()
+
+    internal fun isScanActiveForTest(): Boolean = synchronized(lock) { scanActive }
 
     private fun handleScanResult(result: ScanResult) {
         val mfgData = result.scanRecord?.getManufacturerSpecificData(APPLE_MANUFACTURER_ID) ?: return
@@ -253,92 +345,63 @@ class ApodsBleScanner(
         onAdParsed(parsed)
     }
 
-    @SuppressLint("MissingPermission")
     private fun startScanInternal() {
-        if (!hasScanPermission()) return
-        val scanner = obtainLeScanner() ?: return
+        if (!scanDriver.hasScanPermission() || !scanDriver.isScannerAvailable()) return
 
-        val currentPriority: BleScanPriority
-        synchronized(lock) {
-            if (!scanDesired) return
-            currentPriority = priority
-            val nowMs = clock.elapsedRealtimeMs()
-            while (recentStartTimestamps.isNotEmpty() &&
-                (nowMs - recentStartTimestamps.first()) > THROTTLE_WINDOW_MS
-            ) {
-                recentStartTimestamps.removeFirst()
-            }
-            if (recentStartTimestamps.size >= MAX_STARTS_PER_WINDOW) {
-                scheduleRetryBackoffLocked()
-                return
-            }
-            if (scanActive) {
-                stopPlatformScannerLocked(scanner)
-            }
-            recentStartTimestamps.addLast(nowMs)
-        }
-
-        val filters = buildContinuityFilters()
-        val settings = ScanSettings.Builder()
-            .setScanMode(mapScanMode(currentPriority))
-            .setReportDelay(0L)
-            .build()
-
-        try {
-            scanner.startScan(filters, settings, scanCallback)
+        synchronized(platformLock) {
+            val currentPriority: BleScanPriority
             synchronized(lock) {
-                scanActive = true
+                if (!scanDesired) return
+                currentPriority = priority
+                val nowMs = clock.elapsedRealtimeMs()
+                while (recentStartTimestamps.isNotEmpty() &&
+                    (nowMs - recentStartTimestamps.first()) > THROTTLE_WINDOW_MS
+                ) {
+                    recentStartTimestamps.removeFirst()
+                }
+                if (recentStartTimestamps.size >= MAX_STARTS_PER_WINDOW) {
+                    scheduleRetryBackoffLocked()
+                    return
+                }
+                if (scanActive) {
+                    stopPlatformScannerCall()
+                    scanActive = false
+                }
+                recentStartTimestamps.addLast(nowMs)
             }
-        } catch (_: SecurityException) {
-            synchronized(lock) { scanActive = false }
-        } catch (_: IllegalStateException) {
-            synchronized(lock) { scanActive = false }
-            scheduleRetryBackoff()
+
+            try {
+                scanDriver.startScan(currentPriority, scanCallback)
+                val stoppedDuringStart = synchronized(lock) {
+                    if (!scanDesired) {
+                        scanActive = false
+                        true
+                    } else {
+                        scanActive = true
+                        false
+                    }
+                }
+                if (stoppedDuringStart) {
+                    stopPlatformScannerCall()
+                }
+            } catch (_: SecurityException) {
+                synchronized(lock) { scanActive = false }
+            } catch (_: IllegalStateException) {
+                synchronized(lock) { scanActive = false }
+                scheduleRetryBackoff()
+            }
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun stopPlatformScanner() {
-        val scanner = obtainLeScanner() ?: return
-        stopPlatformScannerLocked(scanner)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun stopPlatformScannerLocked(scanner: BluetoothLeScanner) {
-        if (!hasScanPermission()) return
+    private fun stopPlatformScannerCall() {
+        if (!scanDriver.hasScanPermission()) return
         try {
-            scanner.stopScan(scanCallback)
+            scanDriver.stopScan(scanCallback)
         } catch (_: SecurityException) {
             // Permission revoked dynamically while stopping.
         } catch (_: IllegalStateException) {
             // Bluetooth adapter already turned off.
-        } finally {
-            scanActive = false
         }
-    }
-
-    private fun obtainLeScanner(): BluetoothLeScanner? {
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val adapter: BluetoothAdapter = manager?.adapter ?: return null
-        if (!adapter.isEnabled) return null
-        return adapter.bluetoothLeScanner
-    }
-
-    private fun buildContinuityFilters(): List<ScanFilter> {
-        val mask = byteArrayOf(0xFF.toByte(), 0x00, 0xFF.toByte())
-        val budsFilter = ScanFilter.Builder()
-            .setManufacturerData(APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x01), mask)
-            .build()
-        val caseFilter = ScanFilter.Builder()
-            .setManufacturerData(APPLE_MANUFACTURER_ID, byteArrayOf(0x07, 0x00, 0x06), mask)
-            .build()
-        return listOf(budsFilter, caseFilter)
-    }
-
-    private fun mapScanMode(priority: BleScanPriority): Int = when (priority) {
-        BleScanPriority.LOW_POWER -> ScanSettings.SCAN_MODE_LOW_POWER
-        BleScanPriority.BALANCED -> ScanSettings.SCAN_MODE_BALANCED
-        BleScanPriority.HIGH_ACCURACY -> ScanSettings.SCAN_MODE_LOW_LATENCY
     }
 
     private fun scheduleRetryBackoff() {
@@ -358,14 +421,12 @@ class ApodsBleScanner(
         }
     }
 
-    private fun ensureTickLoopRunning() {
-        synchronized(lock) {
-            if (tickJob?.isActive == true) return
-            tickJob = scope.launch {
-                while (isActive) {
-                    delay(STALENESS_TICK_INTERVAL_MS)
-                    onStalenessTick()
-                }
+    private fun ensureTickLoopRunningLocked() {
+        if (tickJob?.isActive == true) return
+        tickJob = scope.launch {
+            while (isActive) {
+                delay(STALENESS_TICK_INTERVAL_MS)
+                onStalenessTick()
             }
         }
     }

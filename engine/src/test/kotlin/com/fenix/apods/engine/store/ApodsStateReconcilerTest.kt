@@ -1,5 +1,7 @@
 package com.fenix.apods.engine.store
 
+import com.fenix.apods.engine.audio.EarDetectionAudioController
+import com.fenix.apods.engine.audio.MediaPlaybackBridge
 import com.fenix.apods.engine.audio.ProfileDriverTier
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.aacp.AacpEvent
@@ -363,6 +365,95 @@ class ApodsStateReconcilerTest {
             ),
             effects
         )
+
+        job.cancel()
+    }
+
+    @Test
+    fun testBleInEarThenAacpInEarThenOutOfEarPausesPlaybackAndReconnectResetsBaseline() = runTest {
+        val clock = FakeMonotonicClock(elapsedMs = 1_000L)
+        val reconciler = ApodsStateReconciler(clock = clock)
+        var musicActive = true
+        var pauseCount = 0
+        var playCount = 0
+        val bridge = object : MediaPlaybackBridge {
+            override fun isMusicActive(): Boolean = musicActive
+            override fun sendPause() {
+                pauseCount++
+                musicActive = false
+            }
+
+            override fun sendPlay() {
+                playCount++
+                musicActive = true
+            }
+
+            override fun getMusicVolume(): Int = 10
+            override fun getMaxMusicVolume(): Int = 15
+            override fun setMusicVolume(index: Int) = Unit
+            override fun isInVoiceCall(): Boolean = false
+            override fun routeCallToEarpiece() = Unit
+            override fun routeCallToBluetooth() = Unit
+        }
+        val earController = EarDetectionAudioController(bridge, clock)
+
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            reconciler.effects.collect { effect ->
+                if (effect is ReconcilerEffect.EarPlacementChanged) {
+                    earController.onEarPlacementChanged(
+                        effect.left,
+                        effect.right,
+                        EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
+                    )
+                }
+            }
+        }
+
+        // 1. BLE reports IN_EAR while disconnected BEFORE AACP connects.
+        reconciler.onBleAdvertisement(
+            mac = "AA:BB:CC:DD:EE:FF",
+            ad = BleAdResult(
+                batteries = emptyList(),
+                leftInEar = true,
+                rightInEar = true,
+                lidOpen = true,
+                primaryIsLeft = true,
+                modelId = 0x2720,
+                source = DataSource.BLE_BUDS
+            ),
+            smoothedRssiDbm = -45
+        )
+        assertEquals(EarPlacement.IN_EAR, reconciler.snapshot.value.leftPlacement)
+        assertEquals(EarPlacement.IN_EAR, reconciler.snapshot.value.rightPlacement)
+
+        // 2. AACP connects and reports initial (IN_EAR, IN_EAR) -> must still establish controller baseline!
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        reconciler.onAacpEvent(AacpEvent.EarDetection(EarPlacement.IN_EAR, EarPlacement.IN_EAR))
+        assertEquals(0, pauseCount)
+
+        // 3. First ear removal must pause active playback.
+        clock.elapsedMs = 2_000L
+        reconciler.onAacpEvent(AacpEvent.EarDetection(EarPlacement.OUT_OF_EAR, EarPlacement.IN_EAR))
+        assertEquals(1, pauseCount)
+
+        // Put bud back in so snapshot/session ends with (IN_EAR, IN_EAR) before disconnect.
+        clock.elapsedMs = 3_000L
+        reconciler.onAacpEvent(AacpEvent.EarDetection(EarPlacement.IN_EAR, EarPlacement.IN_EAR))
+        assertEquals(1, playCount)
+
+        // 4. Disconnect (simulating ApodsEngine.observeStateMachine resetting earController on DISCONNECTED).
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.DISCONNECTED)
+        earController.reset()
+
+        // 5. Reconnect: AACP initial (IN_EAR, IN_EAR) matches stale snapshot, yet MUST re-establish baseline.
+        reconciler.onConnectionPhaseChanged(ConnectionPhase.READY)
+        reconciler.onAacpEvent(AacpEvent.EarDetection(EarPlacement.IN_EAR, EarPlacement.IN_EAR))
+        musicActive = true
+
+        // 6. Removal after reconnect must pause playback cleanly.
+        clock.elapsedMs = 4_000L
+        reconciler.onAacpEvent(AacpEvent.EarDetection(EarPlacement.OUT_OF_EAR, EarPlacement.IN_EAR))
+        assertEquals(2, pauseCount)
 
         job.cancel()
     }
