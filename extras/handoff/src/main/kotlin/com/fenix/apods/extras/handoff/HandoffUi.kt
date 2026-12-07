@@ -395,7 +395,8 @@ fun HandoffSettingsScreen(
                     Text(
                         text = "Seamless Audio Handoff",
                         style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
+                        // Wraps rather than truncates: the status badge shares this row.
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -1028,7 +1029,9 @@ private fun PeerRow(
                             style = MaterialTheme.typography.titleSmall.copy(
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            maxLines = 1,
+                            // Phone names like "Find X9 Ultra (CPH2xxx)" need two lines
+                            // beside the Ping and remove buttons.
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(

@@ -6,19 +6,25 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -144,6 +150,12 @@ fun SettingsScreen(
 
         item(key = "stem_section_label", contentType = "section_label") {
             ApodsSectionLabel(text = "Stem & Call Controls")
+        }
+
+        if (!isReady) {
+            item(key = "stem_offline_note", contentType = "offline_note") {
+                EarbudsOfflineNote(phase = snapshot.connectionPhase)
+            }
         }
 
         item(key = "stem_controls", contentType = "settings_card") {
@@ -312,6 +324,12 @@ fun SettingsScreen(
 
         item(key = "safety_section_label", contentType = "section_label") {
             ApodsSectionLabel(text = "Safety & Case Sounds")
+        }
+
+        if (!isReady) {
+            item(key = "safety_offline_note", contentType = "offline_note") {
+                EarbudsOfflineNote(phase = snapshot.connectionPhase)
+            }
         }
 
         item(key = "safety_and_sounds", contentType = "settings_card") {
@@ -535,5 +553,47 @@ private fun SettingsSwitchRow(
             onCheckedChange = onCheckedChange,
             enabled = enabled
         )
+    }
+}
+
+/**
+ * Says why a section's controls are greyed out: they write to the earbuds,
+ * so they only work once the AirPods are connected and ready.
+ */
+@Composable
+private fun EarbudsOfflineNote(phase: ConnectionPhase) {
+    val connecting = when (phase) {
+        ConnectionPhase.CONNECTING_AUDIO,
+        ConnectionPhase.CONNECTING_AACP,
+        ConnectionPhase.HANDSHAKING,
+        ConnectionPhase.RECONNECTING -> true
+        else -> false
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Info,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = if (connecting) {
+                    "Connecting to your AirPods. These settings unlock when they're ready."
+                } else {
+                    "Connect your AirPods to change these settings."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
