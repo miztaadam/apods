@@ -4,6 +4,8 @@
 
 <p align="center">A native Android companion app for AirPods Pro 3. No root needed.</p>
 
+<p align="center"><b>Latest release: <a href="https://github.com/miztaadam/apods/releases/tag/v1.2.0">Apods 1.2.0</a></b> · <a href="https://github.com/miztaadam/apods/releases/download/v1.2.0/Apods-1.2.0.apk">Download the APK</a></p>
+
 Apods talks to your AirPods over the same Bluetooth protocol an iPhone uses, so you get the controls Android normally hides: noise control modes, ear detection, battery for each bud and the case, stem controls, and more. It's built for reliability on phones that are aggressive about killing background apps, especially OPPO and OnePlus phones running ColorOS and Samsung phones running One UI.
 
 > [!NOTE]
