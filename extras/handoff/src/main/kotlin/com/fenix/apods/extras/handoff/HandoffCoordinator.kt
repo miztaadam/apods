@@ -776,11 +776,11 @@ class HandoffCoordinator(
                                     movedToPeerId = null,
                                     movedToPeerName = null,
                                     canUndo = false,
-                                    statusMessage = "Peer offline — connected locally"
+                                    statusMessage = "Other phone unreachable — AirPods connected here"
                                 )
                             }
                         } else {
-                            _uiState.update { it.copy(statusMessage = "Peer unreachable for auto-handoff") }
+                            _uiState.update { it.copy(statusMessage = "Other phone unreachable — auto-handoff skipped") }
                         }
                     } else {
                         scheduleOutgoingGrabTimeoutLocked(plan.seq, plan.candidate)
