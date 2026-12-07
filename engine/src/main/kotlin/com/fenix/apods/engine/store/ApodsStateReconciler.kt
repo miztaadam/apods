@@ -96,6 +96,7 @@ class ApodsStateReconciler(
     private var manualDisconnectUntilElapsedMs: Long = 0L
     private var postDisconnectBleGuardUntilElapsedMs: Long = 0L
     private var lastAacpEarPlacement: Pair<EarPlacement, EarPlacement>? = null
+    private var dynamicEndOfChargeReported: Boolean = false
 
     /**
      * Until this time, a bud the BLE advert reports in an ear triggers a reconnect. Set when an
@@ -425,6 +426,18 @@ class ApodsStateReconciler(
         }
     }
 
+    /**
+     * Restores the 80% hold setting the earbuds last reported, so Settings shows it while they are
+     * away instead of a default "off". Ignored once the earbuds have reported it this session.
+     */
+    fun seedLastKnownDynamicEndOfCharge(enabled: Boolean) {
+        synchronized(lock) {
+            if (!dynamicEndOfChargeReported) {
+                _snapshot.value = _snapshot.value.copy(dynamicEndOfCharge = enabled)
+            }
+        }
+    }
+
     fun onBleTick() {
         synchronized(lock) {
             val current = _snapshot.value
@@ -532,9 +545,10 @@ class ApodsStateReconciler(
                 ppeCapLevel = decodeIntControl(cmd.value).coerceIn(0, 100)
             )
 
-            ControlId.DYNAMIC_END_OF_CHARGE -> current.copy(
-                dynamicEndOfCharge = decodeBoolControl(cmd.value)
-            )
+            ControlId.DYNAMIC_END_OF_CHARGE -> {
+                dynamicEndOfChargeReported = true
+                current.copy(dynamicEndOfCharge = decodeBoolControl(cmd.value))
+            }
 
             else -> current
         }

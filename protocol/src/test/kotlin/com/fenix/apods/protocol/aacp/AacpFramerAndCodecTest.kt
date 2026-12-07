@@ -211,6 +211,22 @@ class AacpFramerAndCodecTest {
     }
 
     @Test
+    fun testDecodeBatteryInfoHeldByDynamicEndOfCharge() {
+        // Captured from AirPods Pro 3 in the case with Dynamic End of Charge (0x3B) on: both buds
+        // sit at 80% with status 0x05. Switching 0x3B off flipped the same buds to 0x01 at once.
+        val packet = hex("04000400040003020150050104015005010801480201")
+        val event = AacpPacketCodec.decode(packet) as AacpEvent.BatteryInfo
+        val byComp = event.readings.associateBy { it.component }
+
+        assertEquals(80, byComp[PodComponent.RIGHT]?.level)
+        assertEquals(ChargeStatus.HELD, byComp[PodComponent.RIGHT]?.status)
+        assertEquals(80, byComp[PodComponent.LEFT]?.level)
+        assertEquals(ChargeStatus.HELD, byComp[PodComponent.LEFT]?.status)
+        assertEquals(72, byComp[PodComponent.CASE]?.level)
+        assertEquals(ChargeStatus.DISCHARGING, byComp[PodComponent.CASE]?.status)
+    }
+
+    @Test
     fun testDecodeEarDetectionSwapsPrimaryLeftRight() {
         // primary = IN_EAR (0x00), secondary = OUT_OF_EAR (0x01)
         val packet = hex("0400040006000001")
