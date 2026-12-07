@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AppsbyAdam sheared industrial tag (for dark surfaces), from appsbyadam-icon-tag.svg in the brand kit. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp"
+    android:height="32dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <path
+        android:fillColor="#050608"
+        android:strokeColor="#7A7D82"
+        android:strokeWidth="18"
+        android:pathData="M32,32L372,32L480,140L480,480L32,480Z" />
+    <path
+        android:strokeColor="#EAEAE6"
+        android:strokeWidth="36"
+        android:strokeLineCap="square"
+        android:strokeLineJoin="miter"
+        android:pathData="M126,128L218,198L126,268" />
+    <path android:fillColor="#7A7D82" android:pathData="M240,240h90v30h-90z" />
+    <path android:fillColor="#EAEAE6" android:pathData="M92,368h328v26h-328z" />
+    <path android:fillColor="#EAEAE6" android:pathData="M128,325h32v112h-32z" />
+    <path android:fillColor="#EAEAE6" android:pathData="M352,325h32v112h-32z" />
+    <path android:fillColor="#7A7D82" android:pathData="M90,368h38v26h-38z" />
+    <path android:fillColor="#7A7D82" android:pathData="M384,368h38v26h-38z" />
+</vector>
