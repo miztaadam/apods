@@ -1,6 +1,6 @@
 # Galaxy Z Fold 8: Phase 0 baseline
 
-Date: 2026-12-07. Build: Apods 1.1.0, release, from `main` at `2e17378`.
+Date: 2026-12-07. Build: Apods 1.1.0, release, from `main` at `cf725a3` (the merge of #8).
 Phone: SM-F971B, One UI 9 (`ro.build.version.oneui=90000`), Android 17 (SDK 37), build `F971BXXS4AZK5`.
 AirPods: AirPods Pro 3, paired with the Fold.
 
