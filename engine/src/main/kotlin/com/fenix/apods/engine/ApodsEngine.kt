@@ -795,8 +795,14 @@ class ApodsEngine private constructor(
             setTargetFromDevice(device)
             if (!reconciler.snapshot.value.isHandoffSuppressed) {
                 startAacpSessionIfIdle(device)
+                reopenUnansweredAacpSession(device)
             }
         }
+    }
+
+    private fun reopenUnansweredAacpSession(device: BluetoothDevice) {
+        val adapter = bluetoothAdapter ?: return
+        stateMachine.restartSessionIfHandshakeUnanswered { L2capAacpTransport(adapter, device) }
     }
 
     internal fun onBluetoothAdapterStateChanged(state: Int) {

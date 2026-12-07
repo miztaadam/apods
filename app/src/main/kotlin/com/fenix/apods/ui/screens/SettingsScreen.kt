@@ -46,6 +46,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.ListeningMode
+import com.fenix.apods.system.PhoneSkinCopy
 import com.fenix.apods.ui.ExtraInlineSlot
 import com.fenix.apods.ui.ExtraSlotId
 import com.fenix.apods.ui.components.ThemePickerCard
@@ -120,7 +121,7 @@ fun SettingsScreen(
         item(key = "settings_header", contentType = "screen_header") {
             ApodsScreenHeader(
                 title = "Settings",
-                subtitle = "Controls, hearing safety & ColorOS"
+                subtitle = PhoneSkinCopy.current.settingsHeaderSubtitle
             )
         }
 
@@ -429,7 +430,7 @@ fun SettingsScreen(
         }
 
         item(key = "coloros_section_label", contentType = "section_label") {
-            ApodsSectionLabel(text = "ColorOS 17 Reliability")
+            ApodsSectionLabel(text = PhoneSkinCopy.current.settingsSectionLabel)
         }
 
         item(key = "coloros_reliability", contentType = "settings_card") {

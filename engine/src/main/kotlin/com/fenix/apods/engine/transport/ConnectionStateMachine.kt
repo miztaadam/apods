@@ -108,6 +108,9 @@ class ConnectionStateMachine(
 
     private var sessionManagerJob: Job? = null
 
+    /** When the current channel entered HANDSHAKING; guarded by [stateLock]. */
+    private var handshakeStartedAtMs: Long? = null
+
     private data class SessionOutcome(
         val reachedReadyDurationMs: Long
     )
@@ -139,6 +142,26 @@ class ConnectionStateMachine(
      */
     fun startSessionIfIdle(transportFactory: () -> AacpTransport): Boolean =
         startSessionInternal(transportFactory, onlyIfIdle = true)
+
+    /**
+     * On One UI an AACP channel opened while HFP/A2DP are still being set up is never answered,
+     * not even after the audio profiles come up, and only a fresh channel works. When audio
+     * connects and the current channel has had no answer for [minUnansweredMs], reopen it
+     * instead of waiting out both handshake timeouts. A channel that has answered, or that only
+     * just sent its handshake, is left alone.
+     */
+    fun restartSessionIfHandshakeUnanswered(
+        minUnansweredMs: Long = AUDIO_REOPEN_MIN_UNANSWERED_MS,
+        transportFactory: () -> AacpTransport
+    ): Boolean {
+        synchronized(stateLock) {
+            val since = handshakeStartedAtMs ?: return false
+            if (explicitDisconnect || _connectionPhase.value != ConnectionPhase.HANDSHAKING) return false
+            if (clockElapsedMs() - since < minUnansweredMs) return false
+        }
+        runCatching { Log.i(AACP_LOG_TAG, "Audio connected but AACP handshake unanswered -> reopening channel") }
+        return startSessionInternal(transportFactory, onlyIfIdle = false)
+    }
 
     private fun startSessionInternal(
         transportFactory: () -> AacpTransport,
@@ -553,6 +576,9 @@ class ConnectionStateMachine(
      * AirPods Pro 3 can ignore the `REQUEST_NOTIFICATIONS` (`0x0F`) sent in the handshake burst
      * before they have answered it, leaving the whole session without BATTERY_INFO or
      * EAR_DETECTION. Asking again once they have answered makes the subscription stick.
+     *
+     * Do not resend `SOURCE_FEATURE_CAPABILITIES` (`0x4D`) here: on the Galaxy Z Fold 8 the
+     * AirPods dropped the whole Bluetooth link (AACP, HFP and A2DP) 0.5 s after it was resent.
      */
     private suspend fun resendRequestNotifications(transport: AacpTransport) {
         writePacketInternal(transport, AacpPacketCodec.encodeRequestNotifications())
@@ -708,6 +734,7 @@ class ConnectionStateMachine(
                 false
             } else {
                 _connectionPhase.value = target
+                handshakeStartedAtMs = if (target == ConnectionPhase.HANDSHAKING) clockElapsedMs() else null
                 true
             }
         }
@@ -812,6 +839,10 @@ class ConnectionStateMachine(
         private const val MAX_INFO_PROBE_BYTES: Int = 4096
         private const val INFORMATION_FIELD_COUNT: Int = 11
         private const val READY_RESET_THRESHOLD_MS: Long = 10_000L
+
+        // A live channel answers the handshake in ~200 ms (0.18 s seen on the Fold 8); audio
+        // connected 1.23 s after a dead one opened, so 600 ms leaves margin both ways.
+        private const val AUDIO_REOPEN_MIN_UNANSWERED_MS: Long = 600L
 
         private fun defaultElapsedRealtimeMs(): Long = try {
             SystemClock.elapsedRealtime()
