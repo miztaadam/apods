@@ -94,6 +94,68 @@ class AacpCommandQueueAndFsmTest {
     }
 
     @Test
+    fun testUnansweredChannelIsReopenedWhenAudioConnects() = runTest {
+        // One UI: a channel opened while HFP/A2DP are still being set up is never answered.
+        val silent = FakeAacpTransport()
+        val fresh = FakeAacpTransport()
+        val transports = ArrayDeque(listOf(silent, fresh))
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+
+        fsm.startSession { transports.removeFirst() }
+        runCurrent()
+        assertEquals(ConnectionPhase.HANDSHAKING, fsm.connectionPhase.value)
+
+        advanceTimeBy(1_300L)
+        runCurrent()
+
+        assertTrue(fsm.restartSessionIfHandshakeUnanswered { transports.removeFirst() })
+        runCurrent()
+
+        assertTrue(silent.closeCount > 0)
+        assertArrayEquals(AacpPacketCodec.encodeHandshake(0x03), fresh.writtenPackets[0])
+
+        fresh.emitRead(hex("040004000400010401550201"))
+        runCurrent()
+        assertEquals(ConnectionPhase.READY, fsm.connectionPhase.value)
+
+        fsm.disconnect()
+        runCurrent()
+    }
+
+    @Test
+    fun testRecentOrAnsweredChannelIsNotReopenedWhenAudioConnects() = runTest {
+        val transport = FakeAacpTransport()
+        val fsm = ConnectionStateMachine(
+            scope = this,
+            clockElapsedMs = { testScheduler.currentTime }
+        )
+
+        fsm.startSession { transport }
+        runCurrent()
+
+        // Only just sent the handshake: give the AirPods a chance to answer.
+        advanceTimeBy(500L)
+        runCurrent()
+        assertFalse(fsm.restartSessionIfHandshakeUnanswered { FakeAacpTransport() })
+        assertEquals(0, transport.closeCount)
+
+        // Answered: never touch a working channel.
+        transport.emitRead(hex("040004000400010401550201"))
+        runCurrent()
+        advanceTimeBy(2_000L)
+        runCurrent()
+        assertFalse(fsm.restartSessionIfHandshakeUnanswered { FakeAacpTransport() })
+        assertEquals(ConnectionPhase.READY, fsm.connectionPhase.value)
+        assertEquals(0, transport.closeCount)
+
+        fsm.disconnect()
+        runCurrent()
+    }
+
+    @Test
     fun testCommandQueueSerializesRapidModeTapsWaitsForHardwareAckRetriesTwiceAndRollsBackOnTimeout() = runTest {
         val transport = FakeAacpTransport()
         val fsm = ConnectionStateMachine(

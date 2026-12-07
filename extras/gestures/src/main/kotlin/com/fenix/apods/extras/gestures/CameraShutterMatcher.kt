@@ -178,3 +178,15 @@ object CameraShutterMatcher {
         return viewIdResourceName.substringAfterLast('/').lowercase(Locale.US)
     }
 }
+
+private const val FALLBACK_CAMERA_PACKAGE = "com.oplus.camera"
+
+/**
+ * The camera the calibration picker starts on: the phone's own default camera app, or ColorOS
+ * Camera when there is no single default ([resolvedPackage] is null, blank, or `android`, the
+ * system chooser shown when several apps share the camera intent).
+ */
+fun preferredCameraPackage(resolvedPackage: String?): String {
+    val pkg = resolvedPackage?.trim().orEmpty()
+    return if (pkg.isEmpty() || pkg == "android") FALLBACK_CAMERA_PACKAGE else pkg
+}
