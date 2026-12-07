@@ -22,7 +22,13 @@ enum class ChargeStatus(val wireByte: Byte) {
     UNKNOWN(0x00),
     CHARGING(0x01),
     DISCHARGING(0x02),
-    DISCONNECTED(0x04);
+    DISCONNECTED(0x04),
+
+    /**
+     * On the charger but held below full by Dynamic End of Charge ([ControlId.DYNAMIC_END_OF_CHARGE]).
+     * AirPods Pro 3 report it at 80%, and switch to [CHARGING] as soon as the hold is turned off.
+     */
+    HELD(0x05);
 
     companion object {
         fun fromWireByte(value: Byte): ChargeStatus =

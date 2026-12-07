@@ -102,7 +102,7 @@ fun BatteryRingsStrip(
         BatteryRingGauge(
             label = "Left",
             reading = leftBattery,
-            badge = placementLabel(leftPlacement),
+            badge = budBadge(leftBattery, leftPlacement),
             isHighlightedBadge = leftPlacement == EarPlacement.IN_EAR,
             ringSize = ringSize,
             modifier = Modifier.weight(1f)
@@ -110,7 +110,7 @@ fun BatteryRingsStrip(
         BatteryRingGauge(
             label = "Right",
             reading = rightBattery,
-            badge = placementLabel(rightPlacement),
+            badge = budBadge(rightBattery, rightPlacement),
             isHighlightedBadge = rightPlacement == EarPlacement.IN_EAR,
             ringSize = ringSize,
             modifier = Modifier.weight(1f)
@@ -295,5 +295,12 @@ private fun placementLabel(placement: EarPlacement): String = when (placement) {
     EarPlacement.OUT_OF_EAR -> "Out"
     EarPlacement.IN_CASE -> "In Case"
 }
+
+/**
+ * A bud's badge: where it is, unless the case is holding its charge below full (Optimized Battery
+ * Charging), which otherwise looks like a bud that simply stopped charging.
+ */
+internal fun budBadge(reading: BatteryReading?, placement: EarPlacement): String =
+    if (reading?.status == ChargeStatus.HELD) "Held at ${reading.level}%" else placementLabel(placement)
 
 private val RingFillEasing = CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
