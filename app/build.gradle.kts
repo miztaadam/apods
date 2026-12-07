@@ -72,7 +72,7 @@ android {
                 test.systemProperty("apods.themeScreenshots", "true")
                 test.jvmArgs("--add-opens=java.base/jdk.internal.access=ALL-UNNAMED")
             } else {
-                test.exclude("**/ThemeScreenshotTest*")
+                test.exclude("**/*ScreenshotTest*")
             }
         }
     }
