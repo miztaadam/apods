@@ -5,6 +5,7 @@ import androidx.compose.runtime.ReadOnlyComposable
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.os.Build
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -1063,7 +1064,8 @@ private fun CameraAccessibilityCard(
                         )
                         AccessibilityStepRow(
                             step = "1",
-                            text = "Tap Enable above → Downloaded apps → Apods Camera Shutter Remote → turn it on"
+                            text = "Tap Enable above → ${accessibilityAppsListLabel(Build.MANUFACTURER.orEmpty())} → " +
+                                "Apods Camera Shutter Remote → turn it on"
                         )
                         AccessibilityStepRow(
                             step = "2",
