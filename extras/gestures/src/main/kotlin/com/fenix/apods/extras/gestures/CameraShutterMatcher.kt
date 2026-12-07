@@ -14,6 +14,13 @@ fun cameraRemoteAdbEnableCommand(serviceComponent: String): String =
         "settings put secure enabled_accessibility_services \${v:+\$v:}$serviceComponent; " +
         "settings put secure accessibility_enabled 1'"
 
+/**
+ * What Accessibility settings calls its list of third-party services: One UI says "Installed apps",
+ * while ColorOS and stock Android say "Downloaded apps".
+ */
+fun accessibilityAppsListLabel(manufacturer: String): String =
+    if (manufacturer.trim().equals("samsung", ignoreCase = true)) "Installed apps" else "Downloaded apps"
+
 /** Lightweight accessibility node snapshot consumed by [CameraShutterMatcher]. */
 data class ShutterNodeCandidate(
     val viewIdResourceName: String?,
