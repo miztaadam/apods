@@ -49,3 +49,9 @@ Granted: Bluetooth connect and scan, notifications, pop-up (`SYSTEM_ALERT_WINDOW
 Apods is exempt from battery optimisation and its background service is running.
 The Companion pairing points at the same address as the bonded AirPods.
 The default Java on this PC is too old for Gradle: build with `JAVA_HOME` set to Android Studio's `jbr`.
+
+## Phase 2 results (2026-12-07)
+
+- **Dead first channel: fixed.** When media audio connects and the AirPods control channel has had no answer for 600 ms, Apods reopens it (`ConnectionStateMachine.restartSessionIfHandshakeUnanswered`). On the Fold the first answer now arrives 2.1–2.2 s after lid open (it was 5.6 s); two lid-open runs, 08:50 and 08:53.
+- **Settings dump: still open.** It doesn't arrive even when the first channel works (08:50: none in 30 s), so the dead channel isn't the cause. Resending `SOURCE_FEATURE_CAPABILITIES` (`0x4D`) after the first answer was tried at 08:53: the AirPods dropped the whole link (AACP, HFP and A2DP) 0.5 s later, so it was reverted. Next: compare with an OPPO phone under the same conditions, and check what the Diagnostics packet log shows for the first 30 s.
+- **Samsung Camera:** the generic matcher already picks its "Take picture" button (`center_button_container`); a regression test now covers it. The camera picker starts on the phone's default camera app, and Samsung Camera is a preset. Not tested on the phone: the Camera Remote accessibility service is off.

@@ -6,6 +6,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.provider.MediaStore
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
@@ -117,8 +120,9 @@ private val CameraWarningAmber = Color(0xFFFF9F0A)
 private val CardCornerShape: Shape
     @Composable @ReadOnlyComposable get() = MaterialTheme.shapes.extraLarge
 
-private val PRESET_CAMERA_PACKAGES = listOf(
+internal val PRESET_CAMERA_PACKAGES = listOf(
     "com.oplus.camera" to "ColorOS Camera",
+    "com.sec.android.app.camera" to "Samsung Camera",
     "com.google.android.GoogleCamera" to "GCam / Pixel",
     "net.sourceforge.opencamera" to "OpenCamera",
     "com.instagram.android" to "Instagram",
@@ -156,7 +160,7 @@ fun CameraRemoteScreen(
         serviceConnected || CameraRemoteAccessibilityService.isAccessibilityEnabled(context)
     }
 
-    var selectedPackage by rememberSaveable { mutableStateOf("com.oplus.camera") }
+    var selectedPackage by rememberSaveable { mutableStateOf(preferredCameraPackage(defaultCameraPackage(context))) }
     val savedForSelected = uiState.calibratedPoints[selectedPackage]
     var crosshairX by remember(selectedPackage, savedForSelected) {
         mutableFloatStateOf(savedForSelected?.normalizedX ?: 0.50f)
@@ -972,7 +976,7 @@ private fun CameraAccessibilityCard(
     val warningAmber = if (isDark) CameraWarningAmber else Color(0xFFB25E00)
     val statusTint = if (accessibilityEnabled) readyGreen else warningAmber
     val stepPillLabel = when {
-        serviceConnected -> "Step 2/2 · ColorOS Accessibility Active"
+        serviceConnected -> "Step 2/2 · Accessibility Active"
         accessibilityEnabled -> "Step 2/2 · Enabled, Binding Service"
         else -> "Step 1/2 · Turn On Camera Remote Service"
     }
@@ -1067,7 +1071,7 @@ private fun CameraAccessibilityCard(
                         )
                         AccessibilityStepRow(
                             step = "3",
-                            text = "No ⋮ menu (ColorOS 17)? Copy the adb command below and run it from a computer with USB or wireless debugging"
+                            text = "No ⋮ menu or no Allow restricted settings? Copy the adb command below and run it from a computer with USB or wireless debugging"
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(
@@ -1107,7 +1111,7 @@ private fun CameraAccessibilityCard(
             )
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 AccessibilityStepRow(step = "1", text = "ColorOS & OnePlus shutter IDs")
-                AccessibilityStepRow(step = "2", text = "Generic clickable capture heuristics")
+                AccessibilityStepRow(step = "2", text = "Any camera's shutter button (Samsung, Pixel & more)")
                 AccessibilityStepRow(step = "3", text = "Saved 1-tap crosshair coordinates")
             }
         }
@@ -1325,3 +1329,11 @@ private fun isCameraReducedMotionEnabled(context: Context): Boolean = try {
 } catch (_: Throwable) {
     false
 }
+
+/** Package of the app that opens for [MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA], if any. */
+private fun defaultCameraPackage(context: Context): String? = runCatching {
+    context.packageManager.resolveActivity(
+        Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA),
+        PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+    )?.activityInfo?.packageName
+}.getOrNull()
