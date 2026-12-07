@@ -9,6 +9,26 @@ Apods talks to your AirPods over the same Bluetooth protocol an iPhone uses, so 
 > [!NOTE]
 > Apods is an independent project. It is not affiliated with, endorsed by, or connected to Apple Inc. AirPods is a trademark of Apple Inc.
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/images/screenshots/pods.png" width="240" alt="Pods screen: battery for each bud and the case, listening modes and sensor switches">
+  <img src="docs/images/screenshots/audio.png" width="240" alt="Audio screen: 3-band EQ and headphone accommodation">
+  <img src="docs/images/screenshots/settings.png" width="240" alt="Settings screen: theme picker, light or dark mode and stem controls">
+</p>
+
+The Pods screen in Midnight, Ember, Glacier, Orchid and Wallpaper:
+
+<p align="center">
+  <img src="docs/images/screenshots/theme-midnight.png" width="150" alt="Midnight theme">
+  <img src="docs/images/screenshots/theme-ember.png" width="150" alt="Ember theme">
+  <img src="docs/images/screenshots/theme-glacier.png" width="150" alt="Glacier theme, light">
+  <img src="docs/images/screenshots/theme-orchid.png" width="150" alt="Orchid theme">
+  <img src="docs/images/screenshots/theme-wallpaper.png" width="150" alt="Wallpaper theme, light">
+</p>
+
+Screenshots use demo data.
+
 ## Features
 
 **Everyday**
