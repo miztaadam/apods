@@ -164,7 +164,7 @@ class ApodsApplication : Application() {
             ExtraToolDestination(
                 id = ExtraSlotId.CAMERA_REMOTE,
                 title = "Camera Shutter Remote",
-                subtitle = "Stem press shutter with ColorOS & crosshair hybrid",
+                subtitle = "Stem press camera shutter",
                 icon = Icons.Rounded.CameraAlt,
                 route = "camera_remote",
                 content = { onBack ->

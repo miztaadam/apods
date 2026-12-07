@@ -95,6 +95,7 @@ import androidx.navigation.compose.rememberNavController
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.service.ApodsForegroundService
 import com.fenix.apods.extras.gestures.AndroidPostureAlertBridge
+import com.fenix.apods.system.PhoneSkinCopy
 import com.fenix.apods.ui.ExtraToolRegistry
 import com.fenix.apods.ui.screens.AudioScreen
 import com.fenix.apods.ui.screens.DiagnosticsScreen
@@ -280,7 +281,7 @@ class MainActivity : ComponentActivity() {
                         onDismissRequest = { showNotificationRationale = false },
                         title = { Text("Notification access") },
                         text = {
-                            Text("Notifications keep Apods's background Bluetooth service alive on ColorOS 17 and provide 1-tap ANC controls.")
+                            Text(PhoneSkinCopy.current.notificationRationale)
                         },
                         confirmButton = {
                             TextButton(
