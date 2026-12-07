@@ -32,6 +32,22 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class ApodsStateReconcilerTest {
 
+    @Test
+    fun seededDynamicEndOfChargeShowsUntilTheEarbudsReport() {
+        val reconciler = ApodsStateReconciler(clock = FakeMonotonicClock())
+
+        // Restored from the last session: the earbuds last said the 80% hold was on.
+        reconciler.seedLastKnownDynamicEndOfCharge(true)
+        assertTrue(reconciler.snapshot.value.dynamicEndOfCharge)
+
+        // A live report wins, and a late seed never overwrites it.
+        reconciler.onAacpEvent(
+            AacpEvent.ControlCommandReceived(ControlCommand(ControlId.DYNAMIC_END_OF_CHARGE, byteArrayOf(0x02)))
+        )
+        reconciler.seedLastKnownDynamicEndOfCharge(true)
+        assertFalse(reconciler.snapshot.value.dynamicEndOfCharge)
+    }
+
     private class FakeMonotonicClock(var elapsedMs: Long = 10_000L) : MonotonicClock {
         override fun elapsedRealtimeMs(): Long = elapsedMs
     }
