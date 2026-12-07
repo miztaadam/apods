@@ -51,14 +51,14 @@ Android doesn't let a normal app do these, so Apods can't either:
 - Android 15 or newer.
 - Tested on:
   - OPPO Find X9 Ultra and Find X10 Pro Max with ColorOS 17 (Android 17)
-  - Samsung Galaxy Z Fold with Android 17, which installs and runs but has had less testing
+  - Samsung Galaxy Z Fold 8 with One UI 9 (Android 17)
 
 ## Install
 
 1. Pair your AirPods with your phone in Bluetooth settings first.
 2. Download the latest `Apods-x.y.z.apk` from [Releases](https://github.com/miztaadam/apods/releases/latest) and install it.
 3. Open Apods. The setup sheet walks you through permissions and Companion Device pairing.
-4. **On ColorOS**, set Apods' battery usage to **Unrestricted**. Otherwise ColorOS may stop it in the background.
+4. **On ColorOS**, set Apods' battery usage to **Unrestricted**. Otherwise ColorOS may stop it in the background. **On One UI**, set it to **Unrestricted**, then add Apods to **Never auto sleeping apps**.
 5. **Optional extras:** Head gestures on notifications and the camera remote need Android's **Allow restricted settings** for sideloaded apps. To turn it on, go to Settings → Apps → Apods → ⋮.
 
 [Shizuku](https://shizuku.rikka.app/) is optional. With it, Apods can connect your AirPods' audio without asking you to tap. Without it, you get a one-tap connect prompt instead.
