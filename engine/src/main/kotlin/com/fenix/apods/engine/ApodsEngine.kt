@@ -34,6 +34,7 @@ import com.fenix.apods.engine.ble.BleScanPriority
 import com.fenix.apods.engine.service.ApodsNotificationBridge
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.ApodsStateReconciler
+import com.fenix.apods.engine.store.DynamicEndOfChargeGuard
 import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.store.MagicKeyStore
 import com.fenix.apods.engine.store.MonotonicClock
@@ -65,12 +66,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -187,6 +190,9 @@ class ApodsEngine private constructor(
         application.getSharedPreferences(LAST_KNOWN_PREFS, Context.MODE_PRIVATE)
     }
 
+    /** Holds the user's 80% charge-hold choice and puts it back if the earbuds change it. */
+    private val dynamicEndOfChargeGuard = DynamicEndOfChargeGuard(wanted = null)
+
     /** Phone-side 3-band EQ; the on-chip `CUSTOM_EQ` command drops the AirPods' link. */
     val phoneEqualizer = PhoneEqualizer(application)
 
@@ -197,6 +203,7 @@ class ApodsEngine private constructor(
         observeReconcilerEffects()
         restoreLastKnownCaseBattery()
         persistLiveCaseBattery()
+        restoreDynamicEndOfCharge()
         engineScope.launch {
             try {
                 bleScanner.refreshKeys()
@@ -243,6 +250,38 @@ class ApodsEngine private constructor(
                         .putString(KEY_CASE_STATUS, reading.status.name)
                         .apply()
                 }
+        }
+    }
+
+    /**
+     * Before the earbuds connect, the snapshot would say the 80% hold is off whatever they really
+     * have. Restore what they last reported, and the user's own choice for [dynamicEndOfChargeGuard].
+     */
+    private fun restoreDynamicEndOfCharge() {
+        if (lastKnownPrefs.contains(KEY_DEOC_REPORTED)) {
+            reconciler.seedLastKnownDynamicEndOfCharge(lastKnownPrefs.getBoolean(KEY_DEOC_REPORTED, false))
+        }
+        if (lastKnownPrefs.contains(KEY_DEOC_WANTED)) {
+            dynamicEndOfChargeGuard.choose(lastKnownPrefs.getBoolean(KEY_DEOC_WANTED, false))
+        }
+    }
+
+    /**
+     * The earbuds reported their 80% hold (on connect, or echoing a change). Remember it, and if it
+     * no longer matches what the user chose in Apods, set it back once the session is ready.
+     */
+    private fun onDynamicEndOfChargeReported(value: ByteArray) {
+        val enabled = value.firstOrNull() == 0x01.toByte()
+        lastKnownPrefs.edit().putBoolean(KEY_DEOC_REPORTED, enabled).apply()
+        val restore = dynamicEndOfChargeGuard.onReported(enabled) ?: return
+        runCatching { Log.i(CHARGE_TAG, "Earbuds report 80% hold ${if (enabled) "on" else "off"}; restoring user's choice") }
+        engineScope.launch {
+            val ready = withTimeoutOrNull(DEOC_RESTORE_READY_TIMEOUT_MS) {
+                stateMachine.connectionPhase.first { it == ConnectionPhase.READY }
+            }
+            if (ready != null) {
+                setConfigBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, restore)
+            }
         }
     }
 
@@ -415,8 +454,11 @@ class ApodsEngine private constructor(
             value = capLevel.coerceIn(0, 100)
         )
 
-    suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult =
-        setConfigBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, enabled)
+    suspend fun setDynamicEndOfCharge(enabled: Boolean): CommandResult {
+        dynamicEndOfChargeGuard.choose(enabled)
+        lastKnownPrefs.edit().putBoolean(KEY_DEOC_WANTED, enabled).apply()
+        return setConfigBoolControl("Optimized Battery Charging", ControlId.DYNAMIC_END_OF_CHARGE, enabled)
+    }
 
     suspend fun setHeadphoneAccommodation(accommodation: HeadphoneAccommodation): Boolean =
         stateMachine.sendFireAndForget(AacpPacketCodec.encodeHeadphoneAccommodation(accommodation))
@@ -845,7 +887,10 @@ class ApodsEngine private constructor(
                 }
                 bleScanner.setPriority(computeDesiredScanPriority())
                 when (phase) {
-                    ConnectionPhase.DISCONNECTED -> earController.reset()
+                    ConnectionPhase.DISCONNECTED -> {
+                        earController.reset()
+                        dynamicEndOfChargeGuard.onConnectionLost()
+                    }
                     ConnectionPhase.READY -> rawGestureCoordinator.syncCurrent()
                     else -> Unit
                 }
@@ -854,6 +899,11 @@ class ApodsEngine private constructor(
         engineScope.launch {
             stateMachine.events.collect { event ->
                 reconciler.onAacpEvent(event)
+                if (event is AacpEvent.ControlCommandReceived &&
+                    event.command.id == ControlId.DYNAMIC_END_OF_CHARGE
+                ) {
+                    onDynamicEndOfChargeReported(event.command.value)
+                }
                 if (event is AacpEvent.ControlCommandReceived &&
                     event.command.id == ControlId.LISTENING_MODE
                 ) {
@@ -1294,6 +1344,10 @@ class ApodsEngine private constructor(
         private const val LAST_KNOWN_PREFS = "apods_last_known"
         private const val KEY_CASE_LEVEL = "case_level"
         private const val KEY_CASE_STATUS = "case_status"
+        private const val KEY_DEOC_REPORTED = "deoc_reported"
+        private const val KEY_DEOC_WANTED = "deoc_wanted"
+        private const val CHARGE_TAG: String = "ApodsCharge"
+        private const val DEOC_RESTORE_READY_TIMEOUT_MS: Long = 15_000L
         const val CDM_ASSOCIATION_REQUEST_CODE: Int = 9401
         private const val AUTO_CONNECT_TAG: String = "ApodsAutoConnect"
         private const val REASON_ACL_CONNECTED: String = "acl_connected"
