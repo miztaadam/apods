@@ -4,7 +4,7 @@
 
 <p align="center">A native Android companion app for AirPods Pro 3. No root needed.</p>
 
-Apods talks to your AirPods over the same Bluetooth protocol an iPhone uses, so you get the controls Android normally hides: noise control modes, ear detection, battery for each bud and the case, stem controls, and more. It's built for reliability on phones that are aggressive about killing background apps, especially OPPO and OnePlus phones running ColorOS.
+Apods talks to your AirPods over the same Bluetooth protocol an iPhone uses, so you get the controls Android normally hides: noise control modes, ear detection, battery for each bud and the case, stem controls, and more. It's built for reliability on phones that are aggressive about killing background apps, especially OPPO and OnePlus phones running ColorOS and Samsung phones running One UI.
 
 > [!NOTE]
 > Apods is an independent project. It is not affiliated with, endorsed by, or connected to Apple Inc. AirPods is a trademark of Apple Inc.
@@ -24,14 +24,19 @@ Apods talks to your AirPods over the same Bluetooth protocol an iPhone uses, so 
 - 3-band EQ and bass boost, applied on the phone to music apps
 - Android Spatializer toggle
 - Loudness cap, sleep detection that pauses playback, case sounds
+- An 80% charge hold that stays the way you set it, with "Held at N%" shown while the case holds a bud
 - Rename your AirPods
+
+**Look**
+- Six themes: Obsidian, Midnight (pure black, good for OLED), Ember, Glacier, Orchid and Wallpaper (Material You colours). There's also a System / Light / Dark switch.
+- Home screen widgets for battery and controls that follow the theme and the phone's light or dark mode, with larger layouts when you make them taller
 
 **Extras**
 - **Find My:** a signal-strength radar, the last place your AirPods were connected, and a loud ping for either bud
 - **Head gestures:** nod or shake your head to answer or decline calls and to act on notifications
 - **Handoff:** move your AirPods between two of your Android phones on the same network automatically
 - **Heart rate:** live heart rate from the AirPods Pro 3 sensors, with optional Health Connect sync
-- **Camera remote:** press the stem to take a photo
+- **Camera remote:** press the stem to take a photo in your camera app, including OPPO's camera and Samsung Camera
 - **Live Translation:** translates conversations through the AirPods. It needs your own Gemini API key.
 - **Diagnostics:** device info, firmware versions and a live packet log
 
@@ -68,10 +73,12 @@ Android doesn't let a normal app do these, so Apods can't either:
 | Area | Status |
 | --- | --- |
 | Battery, noise control, ear detection, auto-connect | Used daily |
-| Stem controls, EQ, Find My, head gestures, Handoff | Tested on device |
-| Heart rate, camera remote, Live Translation, stop sound | Experimental |
+| Stem controls, EQ, Find My, head gestures, Handoff, camera remote | Tested on device |
+| Heart rate, Live Translation, stop sound | Experimental |
 
-Apods uses some hidden Android Bluetooth APIs, so an Android or ColorOS update could break a feature. Please open an issue if one stops working, and say which phone and Android version you have.
+If two phones running Apods are near the same AirPods when you open the case, both try to connect and only one gets them. Turn Bluetooth off on the phone you're not using.
+
+Apods uses some hidden Android Bluetooth APIs, so an Android, ColorOS or One UI update could break a feature. Please open an issue if one stops working, and say which phone and Android version you have.
 
 ## Building from source
 
