@@ -41,6 +41,7 @@ import com.fenix.apods.ui.ExtraInlineSlot
 import com.fenix.apods.ui.ExtraSlotId
 import com.fenix.apods.ui.components.ThemePickerCard
 import com.fenix.apods.ui.components.ApodsCard
+import com.fenix.apods.ui.components.AppsbyAdamSignoff
 import com.fenix.apods.ui.components.ApodsScreenHeader
 import com.fenix.apods.ui.components.ApodsSectionLabel
 import com.fenix.apods.ui.components.ApodsSegmentedControl
@@ -494,6 +495,10 @@ fun SettingsScreen(
             item(key = "gemini_api_key_slot", contentType = "extra_slot") {
                 geminiKeySlot.content()
             }
+        }
+
+        item(key = "brand_signoff", contentType = "signoff") {
+            AppsbyAdamSignoff()
         }
     }
 }
