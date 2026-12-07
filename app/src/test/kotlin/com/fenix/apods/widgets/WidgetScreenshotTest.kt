@@ -59,7 +59,7 @@ class WidgetScreenshotTest(
         fun reading(component: PodComponent, level: Int, status: ChargeStatus) =
             BatteryReading(component, level, status, DataSource.entries.first(), 0L)
         val snapshot = ApodsSnapshot(
-            targetName = "Adam's Pro 3",
+            targetName = "AirPods Pro 3",
             connectionPhase = ConnectionPhase.READY,
             listeningMode = ListeningMode.entries.last(),
             leftBattery = reading(PodComponent.entries[0], 100, ChargeStatus.CHARGING),
