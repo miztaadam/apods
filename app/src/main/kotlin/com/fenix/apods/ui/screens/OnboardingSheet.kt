@@ -58,6 +58,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.extras.gestures.ApodsNotificationListener
 import com.fenix.apods.extras.gestures.CameraRemoteAccessibilityService
+import com.fenix.apods.system.PhoneSkinCopy
 import com.fenix.apods.ui.components.ApodsCard
 import com.fenix.apods.ui.theme.ApodsMotion
 import com.fenix.apods.ui.theme.LocalReducedMotion
@@ -160,6 +161,7 @@ fun OnboardingSheet(
     val semanticGreen = apodsSemanticGreen()
     val progressColor = if (completedCore == 3) semanticGreen else MaterialTheme.colorScheme.primary
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val skinCopy = PhoneSkinCopy.current
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -174,7 +176,7 @@ fun OnboardingSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "ColorOS 17 Reliability Checklist",
+                text = skinCopy.checklistTitle,
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold
             )
@@ -229,7 +231,7 @@ fun OnboardingSheet(
             ChecklistRow(
                 title = "Companion Device Presence",
                 subtitle = if (targetMac.isNullOrBlank()) {
-                    "Associates your AirPods with ColorOS wake-up"
+                    skinCopy.cdmSubtitle
                 } else {
                     "Binds $targetMac for OS-managed background wake"
                 },
@@ -268,8 +270,8 @@ fun OnboardingSheet(
                 }
             )
             ChecklistRow(
-                title = "Battery Unrestricted (ColorOS)",
-                subtitle = "Also enable 'Allow background activity' in App battery management",
+                title = skinCopy.batteryTitle,
+                subtitle = skinCopy.batterySubtitle,
                 done = status.batteryUnrestricted,
                 actionLabel = "Open",
                 onAction = { openBatteryOptimizationSettings(context) }
@@ -293,7 +295,7 @@ fun OnboardingSheet(
             )
             ChecklistRow(
                 title = "Notification & Media Listener (Optional)",
-                subtitle = "For notification head gestures & active media tracking (ColorOS: allow restricted settings in App Info ⋮)",
+                subtitle = "For notification head gestures & active media tracking (${skinCopy.restrictedSettingsHint})",
                 done = status.notificationListenerGranted,
                 actionLabel = "Settings",
                 onAction = {
@@ -306,7 +308,7 @@ fun OnboardingSheet(
             )
             ChecklistRow(
                 title = "Camera Remote Accessibility (Optional)",
-                subtitle = "For AirPods stem-press camera shutter trigger (ColorOS: allow restricted settings in App Info ⋮)",
+                subtitle = "For AirPods stem-press camera shutter trigger (${skinCopy.restrictedSettingsHint})",
                 done = status.cameraAccessibilityEnabled,
                 actionLabel = "Settings",
                 onAction = {
@@ -405,8 +407,8 @@ private fun ChecklistRow(
 }
 
 fun openBatteryOptimizationSettings(context: Context) {
-    // Open App Info directly so ColorOS 'Battery usage -> Allow background activity' & Unrestricted
-    // settings are immediately accessible without Play-flagged REQUEST_IGNORE_BATTERY_OPTIMIZATIONS.
+    // Open App Info directly so the maker's battery settings (ColorOS 'Allow background activity',
+    // One UI 'Unrestricted') are immediately accessible without Play-flagged REQUEST_IGNORE_BATTERY_OPTIMIZATIONS.
     val detailsIntent = Intent(
         Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
         "package:${context.packageName}".toUri()
