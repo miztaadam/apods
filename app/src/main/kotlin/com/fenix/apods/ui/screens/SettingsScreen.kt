@@ -24,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,8 +35,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -174,7 +177,10 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        // Four chips don't fit one line, and three-then-one left
+                        // "Adaptive" stranded; an even 2×2 grid reads as one control.
+                        maxItemsInEachRow = 2
                     ) {
                         ListeningMode.entries.forEach { mode ->
                             val isSelected = selectedCycleModes.contains(mode)
@@ -194,7 +200,14 @@ fun SettingsScreen(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
                                     selectedLabelColor = MaterialTheme.colorScheme.primary
                                 ),
-                                label = { Text(modeLabel(mode)) }
+                                label = {
+                                    Text(
+                                        text = modeLabel(mode),
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                },
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
@@ -346,7 +359,13 @@ fun SettingsScreen(
 
                     SettingsSwitchRow(
                         title = "Hearing Protection / PPE",
-                        subtitle = "Cap maximum loudness (${uiState.ppeCapSlider}%)",
+                        // The cap only means something while protection is on; until the
+                        // earbuds report it the level reads 0, which looked like "muted".
+                        subtitle = if (snapshot.ppeEnabled) {
+                            "Loudness capped at ${uiState.ppeCapSlider}%"
+                        } else {
+                            "Cap maximum loudness"
+                        },
                         checked = snapshot.ppeEnabled,
                         enabled = isReady,
                         onCheckedChange = { enabled -> onSetPpe(enabled, uiState.ppeCapSlider) }
@@ -551,7 +570,15 @@ private fun SettingsSwitchRow(
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
-            enabled = enabled
+            enabled = enabled,
+            // Material's disabled "on" track is onSurface at 12%, which on Midnight's
+            // black card is barely distinguishable from "off". A faded version of the
+            // enabled "on" colours keeps the state readable while still looking inactive.
+            colors = SwitchDefaults.colors(
+                disabledCheckedTrackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.38f),
+                disabledCheckedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                disabledCheckedBorderColor = Color.Transparent
+            )
         )
     }
 }
