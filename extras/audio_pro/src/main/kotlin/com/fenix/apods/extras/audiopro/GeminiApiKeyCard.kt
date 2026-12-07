@@ -152,7 +152,8 @@ fun GeminiApiKeyCard(
                     Text(
                         text = "Gemini Live API Key",
                         style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
+                        // Wraps rather than truncates: the Keystore badge shares this row.
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
