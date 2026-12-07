@@ -66,6 +66,7 @@ import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.transport.ConnectionPhase
 import com.fenix.apods.protocol.model.ListeningMode
+import com.fenix.apods.system.PhoneSkinCopy
 import com.fenix.apods.ui.ExtraInlineSlot
 import com.fenix.apods.ui.ExtraSlotId
 import com.fenix.apods.ui.components.AirPodsVectorArt
@@ -176,7 +177,7 @@ fun PodsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Finish ColorOS 17 setup",
+                                text = PhoneSkinCopy.current.setupBannerTitle,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
