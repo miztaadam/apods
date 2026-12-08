@@ -62,7 +62,7 @@ internal class AndroidBleScanDriver(
     ) {
         if (!hasScanPermission()) return
         val scanner = obtainLeScanner() ?: return
-        val filters = buildContinuityFilters()
+        val filters = buildContinuityFilters(narrow = priority == BleScanPriority.HIGH_ACCURACY)
         val settings = ScanSettings.Builder()
             .setScanMode(mapScanMode(priority))
             .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
@@ -87,13 +87,30 @@ internal class AndroidBleScanDriver(
         return adapter.bluetoothLeScanner
     }
 
-    private fun buildContinuityFilters(): List<ScanFilter> {
-        // Offload Apple 0x004C filtering in controller hardware without pinning TLV offset 0, so
-        // multi-TLV Continuity packets (where 0x07 follows another TLV) are never silently dropped.
-        val appleContinuityFilter = ScanFilter.Builder()
-            .setManufacturerData(ApodsBleScanner.APPLE_MANUFACTURER_ID, ByteArray(0), ByteArray(0))
+    private fun buildContinuityFilters(narrow: Boolean): List<ScanFilter> {
+        if (!narrow) {
+            // Screen-off scans are filtered in the controller, and on the X10 a filter on the
+            // manufacturer data bytes then passed nothing at all (0 adverts a minute with the case
+            // open), so off-screen scans keep the plain Apple 0x004C filter.
+            return listOf(
+                ScanFilter.Builder()
+                    .setManufacturerData(ApodsBleScanner.APPLE_MANUFACTURER_ID, ByteArray(0), ByteArray(0))
+                    .build()
+            )
+        }
+        // Full-duty (screen-on) scans match only Apple proximity-pairing adverts (Continuity type
+        // 0x07 at the start of the manufacturer data), the form AirPods use for both the buds
+        // (07 19 01 ...) and case (07 11 06 ...) adverts. The far more frequent iPhone, Mac and
+        // Watch traffic (Nearby 0x10, Find My 0x12, Handoff 0x0C) is then dropped before it can
+        // crowd the AirPods' own adverts out in a room with hundreds of Apple devices.
+        val proximityPairingFilter = ScanFilter.Builder()
+            .setManufacturerData(
+                ApodsBleScanner.APPLE_MANUFACTURER_ID,
+                byteArrayOf(ApodsBleScanner.PROXIMITY_PAIRING_TYPE),
+                byteArrayOf(0xFF.toByte())
+            )
             .build()
-        return listOf(appleContinuityFilter)
+        return listOf(proximityPairingFilter)
     }
 
     private fun mapScanMode(priority: BleScanPriority): Int = when (priority) {
@@ -510,12 +527,13 @@ class ApodsBleScanner internal constructor(
         airPodsAdvertsSinceStats = 0
         val lastOurs = lastAirPodsAdvertElapsedMs?.let { "${(clock.elapsedRealtimeMs() - it) / 1000} s ago" } ?: "never"
         val seconds = STATS_INTERVAL_TICKS * STALENESS_TICK_INTERVAL_MS / 1000
-        "BLE in last $seconds s: $apple Apple adverts, $ours from your AirPods (last $lastOurs) " +
+        "BLE in last $seconds s: $apple Apple adverts passed the filter, $ours from your AirPods (last $lastOurs) " +
             "[scan=${if (scanActive) activePriority else "off"}]"
     }
 
     companion object {
         const val APPLE_MANUFACTURER_ID: Int = 0x004C
+        const val PROXIMITY_PAIRING_TYPE: Byte = 0x07
         private const val STATS_INTERVAL_TICKS: Int = 60
         private const val THROTTLE_WINDOW_MS: Long = 30_000L
         private const val MAX_STARTS_PER_WINDOW: Int = 4

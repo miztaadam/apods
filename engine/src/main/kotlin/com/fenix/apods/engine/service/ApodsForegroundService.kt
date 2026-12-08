@@ -18,6 +18,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.store.ApodsSnapshot
@@ -197,6 +198,10 @@ class ApodsForegroundService : Service() {
         if (!monitoringStarted || intent?.action != ACTION_COMPANION_APPEARED) {
             monitoringStarted = true
             engine.startMonitoring()
+        }
+        // SCREEN_ON/OFF broadcasts only report changes; seed the current state.
+        getSystemService(PowerManager::class.java)?.let { power ->
+            engine.onScreenInteractiveChanged(interactive = power.isInteractive)
         }
         ensureNotificationUpdates()
         return START_STICKY

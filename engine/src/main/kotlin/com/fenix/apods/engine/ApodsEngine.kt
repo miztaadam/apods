@@ -192,7 +192,7 @@ class ApodsEngine private constructor(
     private var appForegroundActive: Boolean = false
     private var presenceBoostActive: Boolean = false
     private var presenceBoostJob: Job? = null
-    private var lastScreenBoostElapsedMs: Long = Long.MIN_VALUE
+    private var screenInteractive: Boolean = false
     private val autoConnectLock = Any()
     private var autoConnectJob: Job? = null
     private var pendingCdmCallback: ((Boolean) -> Unit)? = null
@@ -343,38 +343,24 @@ class ApodsEngine private constructor(
         bleScanner.setPriority(desired)
     }
 
+    /**
+     * While the screen is on and the AirPods aren't connected, scan at full duty so a lid open is
+     * caught even when most adverts are lost in a crowded room. Opening the case almost always
+     * happens with the phone in hand, so this costs little; with the screen off the scan drops
+     * back to balanced.
+     */
     internal fun onScreenInteractiveChanged(interactive: Boolean) {
-        if (!interactive) {
-            val desired = synchronized(scanPriorityLock) {
-                if (!presenceBoostActive) return
+        val desired = synchronized(scanPriorityLock) {
+            if (screenInteractive == interactive) return
+            screenInteractive = interactive
+            if (!interactive) {
                 presenceBoostJob?.cancel()
                 presenceBoostJob = null
                 presenceBoostActive = false
-                computeDesiredScanPriorityLocked()
             }
-            bleScanner.setPriority(desired)
-            return
+            computeDesiredScanPriorityLocked()
         }
-        val phase = stateMachine.connectionPhase.value
-        if (phase != ConnectionPhase.DISCONNECTED && phase != ConnectionPhase.BLE_NEARBY) {
-            return
-        }
-        val nowMs = monotonicClock.elapsedRealtimeMs()
-        val shouldBoost = synchronized(scanPriorityLock) {
-            if (appForegroundActive || radarHighPriorityRequested || presenceBoostActive) {
-                false
-            } else if (lastScreenBoostElapsedMs != Long.MIN_VALUE &&
-                (nowMs - lastScreenBoostElapsedMs) < SCREEN_ON_BOOST_COOLDOWN_MS
-            ) {
-                false
-            } else {
-                lastScreenBoostElapsedMs = nowMs
-                true
-            }
-        }
-        if (shouldBoost) {
-            triggerPresenceScanBoost(durationMs = SCREEN_ON_SCAN_BOOST_MS)
-        }
+        bleScanner.setPriority(desired)
     }
 
     suspend fun connect(): ProfileResult {
@@ -1275,22 +1261,13 @@ class ApodsEngine private constructor(
     private fun computeDesiredScanPriority(): BleScanPriority =
         synchronized(scanPriorityLock) { computeDesiredScanPriorityLocked() }
 
-    private fun computeDesiredScanPriorityLocked(): BleScanPriority {
-        if (radarHighPriorityRequested) return BleScanPriority.HIGH_ACCURACY
-        val phase = stateMachine.connectionPhase.value
-        if (phase == ConnectionPhase.CONNECTING_AUDIO ||
-            phase == ConnectionPhase.CONNECTING_AACP ||
-            phase == ConnectionPhase.HANDSHAKING ||
-            phase == ConnectionPhase.READY
-        ) {
-            return BleScanPriority.LOW_POWER
-        }
-        return if (appForegroundActive || presenceBoostActive) {
-            BleScanPriority.HIGH_ACCURACY
-        } else {
-            BleScanPriority.BALANCED
-        }
-    }
+    private fun computeDesiredScanPriorityLocked(): BleScanPriority = desiredBleScanPriority(
+        phase = stateMachine.connectionPhase.value,
+        radarHighPriorityRequested = radarHighPriorityRequested,
+        appForegroundActive = appForegroundActive,
+        presenceBoostActive = presenceBoostActive,
+        screenInteractive = screenInteractive
+    )
 
     private fun triggerPresenceScanBoost(durationMs: Long = CDM_PRESENCE_BOOST_MS) {
         val desired: BleScanPriority
@@ -1382,8 +1359,6 @@ class ApodsEngine private constructor(
         private const val HANDOFF_SUPPRESSION_COOLDOWN_MS: Long = 15_000L
         private const val MANUAL_DISCONNECT_SUPPRESS_MS: Long = 10_000L
         private const val CDM_PRESENCE_BOOST_MS: Long = 8_000L
-        private const val SCREEN_ON_SCAN_BOOST_MS: Long = 15_000L
-        private const val SCREEN_ON_BOOST_COOLDOWN_MS: Long = 10_000L
         private const val AUTO_CONNECT_WAKEUP_RETRY_MS: Long = 450L
         private const val HANDSHAKE_PACING_DELAY_MS: Long = 120L
         private const val EAR_RESYNC_COOLDOWN_MS: Long = 2_000L
@@ -1592,4 +1567,32 @@ internal suspend fun runAudioConnectAttempt(
         }
     }
     return result
+}
+
+/**
+ * BLE scan priority for the current state. While connecting or connected, scanning only feeds
+ * battery and ear state, so it runs at low power. Otherwise it runs at full duty whenever someone
+ * is likely to open the case: the app or radar is open, a presence boost is on, or the screen is
+ * on. In a crowded room most adverts are lost, so a partial-duty scan can miss the lid opening.
+ */
+internal fun desiredBleScanPriority(
+    phase: ConnectionPhase,
+    radarHighPriorityRequested: Boolean,
+    appForegroundActive: Boolean,
+    presenceBoostActive: Boolean,
+    screenInteractive: Boolean
+): BleScanPriority {
+    if (radarHighPriorityRequested) return BleScanPriority.HIGH_ACCURACY
+    if (phase == ConnectionPhase.CONNECTING_AUDIO ||
+        phase == ConnectionPhase.CONNECTING_AACP ||
+        phase == ConnectionPhase.HANDSHAKING ||
+        phase == ConnectionPhase.READY
+    ) {
+        return BleScanPriority.LOW_POWER
+    }
+    return if (appForegroundActive || presenceBoostActive || screenInteractive) {
+        BleScanPriority.HIGH_ACCURACY
+    } else {
+        BleScanPriority.BALANCED
+    }
 }
