@@ -276,6 +276,7 @@ class ApodsStateReconciler(
 
     fun onBleAdvertisement(mac: String, ad: BleAdResult, smoothedRssiDbm: Int) {
         val effectsToEmit = mutableListOf<ReconcilerEffect>()
+        var lidTraceLine: String? = null
         synchronized(lock) {
             val nowMs = clock.elapsedRealtimeMs()
             val current = _snapshot.value
@@ -371,6 +372,7 @@ class ApodsStateReconciler(
                     (ad.rightInEar == true && current.rightPlacement != EarPlacement.IN_EAR))
 
             var triggeredAutoConnect = false
+            var lidTriggered = false
             if (lidRisingEdge && canAutoConnect) {
                 openLidAutoConnectAttempts = 0
                 val lastPopup = lastLidPopupElapsedMs
@@ -384,6 +386,7 @@ class ApodsStateReconciler(
                     openLidAutoConnectAttempts = 1
                     effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_LID_OPEN))
                     triggeredAutoConnect = true
+                    lidTriggered = true
                 }
             } else if (ad.lidOpen == true && canAutoConnect && openLidAutoConnectAttempts in 1 until MAX_OPEN_LID_AUTO_CONNECT_ATTEMPTS) {
                 val lastAuto = lastAutoConnectElapsedMs
@@ -392,8 +395,20 @@ class ApodsStateReconciler(
                     openLidAutoConnectAttempts++
                     effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_LID_OPEN))
                     triggeredAutoConnect = true
+                    lidTriggered = true
                 }
             }
+            lidTraceLine = traceLidDecisionLocked(
+                ad = ad,
+                current = current,
+                smoothedRssiDbm = smoothedRssiDbm,
+                lidTriggered = lidTriggered,
+                lidRisingEdge = lidRisingEdge,
+                lidCounterChanged = lidCounterChanged,
+                inPostDisconnectGuard = inPostDisconnectGuard,
+                canAutoConnect = canAutoConnect,
+                manualDisconnectActive = nowMs < manualDisconnectUntilElapsedMs
+            )
             if (!triggeredAutoConnect && freshInEar) {
                 lastAutoConnectElapsedMs = nowMs
                 effectsToEmit.add(ReconcilerEffect.TriggerAutoConnect(resolvedMac, REASON_EAR_DETECTED))
@@ -413,9 +428,67 @@ class ApodsStateReconciler(
                 }
             }
         }
+        lidTraceLine?.let { trace(it) }
         for (effect in effectsToEmit) {
-            _effects.tryEmit(effect)
+            if (!_effects.tryEmit(effect)) {
+                trace("Dropped ${effect::class.simpleName}: effects buffer full")
+            }
         }
+    }
+
+    /**
+     * Describes what a lid advert led to, and why when it did not connect. Returns null when the
+     * outcome is the same as the last one traced, so a run of identical adverts is traced once.
+     */
+    private fun traceLidDecisionLocked(
+        ad: BleAdResult,
+        current: ApodsSnapshot,
+        smoothedRssiDbm: Int,
+        lidTriggered: Boolean,
+        lidRisingEdge: Boolean,
+        lidCounterChanged: Boolean,
+        inPostDisconnectGuard: Boolean,
+        canAutoConnect: Boolean,
+        manualDisconnectActive: Boolean
+    ): String? {
+        val lidOpen = ad.lidOpen ?: return null
+        val waitingForRetry = lidOpen && !lidTriggered && !lidRisingEdge && canAutoConnect &&
+            openLidAutoConnectAttempts in 1 until MAX_OPEN_LID_AUTO_CONNECT_ATTEMPTS
+        // Between open-lid retries nothing has been decided yet; the next try is traced.
+        if (waitingForRetry) return null
+        val decision = when {
+            !lidOpen -> "Lid closed"
+            lidTriggered -> "Lid open -> connecting (try $openLidAutoConnectAttempts of $MAX_OPEN_LID_AUTO_CONNECT_ATTEMPTS)"
+            else -> {
+                val reasons = buildList {
+                    if (!lidRisingEdge) {
+                        if (current.lidOpen && !lidCounterChanged) add("lid was already open")
+                        if (inPostDisconnectGuard) add("just disconnected (guard)")
+                    }
+                    if (isConnectingOrReady(current.connectionPhase) ||
+                        current.connectionPhase == ConnectionPhase.RECONNECTING
+                    ) {
+                        add("already ${current.connectionPhase}")
+                    }
+                    if (current.isHandoffSuppressed) add("handoff hold")
+                    if (manualDisconnectActive) add("manual-disconnect hold")
+                    if (isEmpty()) {
+                        add(
+                            if (lidRisingEdge) {
+                                "connect cooldown"
+                            } else {
+                                "tries used ($openLidAutoConnectAttempts of $MAX_OPEN_LID_AUTO_CONNECT_ATTEMPTS)"
+                            }
+                        )
+                    }
+                }
+                "Lid open, not connecting: ${reasons.joinToString(", ")}"
+            }
+        }
+        if (decision == lastLidTraceKey) return null
+        lastLidTraceKey = decision
+        val counter = ad.lidOpenCounter?.toString() ?: "-"
+        return "$decision [phase=${current.connectionPhase}, counter=$counter, $smoothedRssiDbm dBm]"
     }
 
     /**
@@ -444,31 +517,42 @@ class ApodsStateReconciler(
     }
 
     fun onBleTick() {
+        var staleTraceLine: String? = null
         synchronized(lock) {
-            val current = _snapshot.value
-            val case = current.caseBattery
-            if (case != null && !current.caseBatteryIsLastKnown && case.source == DataSource.BLE_CASE &&
-                (clock.elapsedRealtimeMs() - case.timestampElapsedMs) > bleStaleTimeoutMs
-            ) {
-                // The case stopped advertising (out of range) while the buds keep the BLE link fresh.
-                _snapshot.value = current.copy(caseBatteryIsLastKnown = true)
-                return
-            }
-            val lastSeen = current.bleLastSeenElapsedMs ?: return
-            if ((clock.elapsedRealtimeMs() - lastSeen) > bleStaleTimeoutMs) {
-                val nextPhase = if (current.connectionPhase == ConnectionPhase.BLE_NEARBY) {
-                    ConnectionPhase.DISCONNECTED
-                } else {
-                    current.connectionPhase
-                }
-                _snapshot.value = current.copy(
-                    lidOpen = false,
-                    bleRssiDbm = null,
-                    connectionPhase = nextPhase
-                )
-                openLidAutoConnectAttempts = 0
-            }
+            staleTraceLine = onBleTickLocked()
         }
+        staleTraceLine?.let { trace(it) }
+    }
+
+    /** Returns a trace line when the AirPods' adverts just went stale with the lid open. */
+    private fun onBleTickLocked(): String? {
+        val current = _snapshot.value
+        val case = current.caseBattery
+        if (case != null && !current.caseBatteryIsLastKnown && case.source == DataSource.BLE_CASE &&
+            (clock.elapsedRealtimeMs() - case.timestampElapsedMs) > bleStaleTimeoutMs
+        ) {
+            // The case stopped advertising (out of range) while the buds keep the BLE link fresh.
+            _snapshot.value = current.copy(caseBatteryIsLastKnown = true)
+            return null
+        }
+        val lastSeen = current.bleLastSeenElapsedMs ?: return null
+        val sinceLastSeenMs = clock.elapsedRealtimeMs() - lastSeen
+        if (sinceLastSeenMs <= bleStaleTimeoutMs) return null
+        val nextPhase = if (current.connectionPhase == ConnectionPhase.BLE_NEARBY) {
+            ConnectionPhase.DISCONNECTED
+        } else {
+            current.connectionPhase
+        }
+        _snapshot.value = current.copy(
+            lidOpen = false,
+            bleRssiDbm = null,
+            connectionPhase = nextPhase
+        )
+        openLidAutoConnectAttempts = 0
+        if (!current.lidOpen) return null
+        lastLidTraceKey = null
+        return "No advert from the AirPods for ${sinceLastSeenMs / 1000} s; lid treated as closed " +
+            "[phase=${current.connectionPhase}]"
     }
 
     fun setPendingListeningMode(mode: ListeningMode?) {

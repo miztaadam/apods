@@ -454,6 +454,7 @@ internal fun ApodsRoot(
     val navController = rememberNavController()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val packets by viewModel.diagnostics.collectAsStateWithLifecycle()
+    val autoConnectTrace by viewModel.autoConnectTrace.collectAsStateWithLifecycle()
     val registeredTools by ExtraToolRegistry.toolDestinations.collectAsStateWithLifecycle()
     val inlineSlots by ExtraToolRegistry.inlineSlots.collectAsStateWithLifecycle()
     val reducedMotion = LocalReducedMotion.current
@@ -606,6 +607,7 @@ internal fun ApodsRoot(
                     DiagnosticsScreen(
                         snapshot = uiState.snapshot,
                         packets = packets,
+                        autoConnectTrace = autoConnectTrace,
                         onBack = {
                             if (navController.previousBackStackEntry != null) {
                                 navController.popBackStack()

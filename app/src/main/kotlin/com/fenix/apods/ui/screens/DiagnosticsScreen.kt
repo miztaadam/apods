@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.fenix.apods.engine.store.ApodsSnapshot
+import com.fenix.apods.engine.store.AutoConnectTraceEntry
 import com.fenix.apods.engine.transport.PacketDirection
 import com.fenix.apods.engine.transport.PacketLogEntry
 import com.fenix.apods.ui.components.ApodsCard
@@ -50,6 +51,9 @@ import com.fenix.apods.ui.components.ApodsSegmentedControl
 import com.fenix.apods.ui.theme.ApodsColors
 import com.fenix.apods.ui.theme.apodsSemanticGreen
 import com.fenix.apods.ui.theme.tabular
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 private enum class PacketFilter(val label: String) {
     ALL("All"),
@@ -63,6 +67,7 @@ fun DiagnosticsScreen(
     snapshot: ApodsSnapshot,
     packets: List<PacketLogEntry>,
     onBack: () -> Unit,
+    autoConnectTrace: List<AutoConnectTraceEntry> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -99,7 +104,7 @@ fun DiagnosticsScreen(
                         onClick = {
                             val clipboard = context.getSystemService(ClipboardManager::class.java)
                             if (clipboard != null) {
-                                val payload = buildDiagnosticsDump(snapshot, filteredPackets)
+                                val payload = buildDiagnosticsDump(snapshot, filteredPackets, autoConnectTrace)
                                 clipboard.setPrimaryClip(ClipData.newPlainText("Apods Diagnostics", payload))
                                 Toast.makeText(context, "Copied ${filteredPackets.size} packets", Toast.LENGTH_SHORT).show()
                             }
@@ -236,13 +241,29 @@ private fun PacketRow(entry: PacketLogEntry) {
     }
 }
 
-private fun buildDiagnosticsDump(snapshot: ApodsSnapshot, packets: List<PacketLogEntry>): String =
+internal fun buildDiagnosticsDump(
+    snapshot: ApodsSnapshot,
+    packets: List<PacketLogEntry>,
+    autoConnectTrace: List<AutoConnectTraceEntry> = emptyList(),
+    zone: ZoneId = ZoneId.systemDefault()
+): String =
     buildString {
         appendLine("Apods Diagnostics")
         appendLine("Phase=${snapshot.connectionPhase} Driver=${snapshot.profileDriverTier} MAC=${snapshot.targetMac} RSSI=${snapshot.bleRssiDbm}")
         appendLine("Mode=${snapshot.listeningMode} Pending=${snapshot.pendingListeningMode}")
+        appendLine(
+            "Lid=${if (snapshot.lidOpen) "open" else "closed"} HandoffHold=${snapshot.isHandoffSuppressed} " +
+                "BLE last seen=${snapshot.bleLastSeenElapsedMs ?: "never"}"
+        )
+        appendLine("--- Lid & auto-connect (${autoConnectTrace.size}, oldest first) ---")
+        for (entry in autoConnectTrace) {
+            val time = Instant.ofEpochMilli(entry.wallClockMs).atZone(zone).toLocalTime().format(TRACE_TIME_FORMAT)
+            appendLine("$time ${entry.message}")
+        }
         appendLine("--- Packets (${packets.size}) ---")
         for (pkt in packets) {
             appendLine("${pkt.timestampElapsedMs} [${pkt.direction}] op=${pkt.opcodeHex} ${pkt.rawHex}")
         }
     }
+
+private val TRACE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")

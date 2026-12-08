@@ -242,7 +242,8 @@ class ApodsBleScanner internal constructor(
     private val clock: MonotonicClock,
     private val onAdParsed: (ParsedBleAd) -> Unit,
     private val onStalenessTick: () -> Unit,
-    private val scanDriver: BleScanDriver
+    private val scanDriver: BleScanDriver,
+    private val onTrace: (String) -> Unit = {}
 ) {
     constructor(
         context: Context,
@@ -250,14 +251,16 @@ class ApodsBleScanner internal constructor(
         keyStore: MagicKeyStore,
         clock: MonotonicClock,
         onAdParsed: (ParsedBleAd) -> Unit,
-        onStalenessTick: () -> Unit
+        onStalenessTick: () -> Unit,
+        onTrace: (String) -> Unit = {}
     ) : this(
         scope = scope,
         keyStore = keyStore,
         clock = clock,
         onAdParsed = onAdParsed,
         onStalenessTick = onStalenessTick,
-        scanDriver = AndroidBleScanDriver(context)
+        scanDriver = AndroidBleScanDriver(context),
+        onTrace = onTrace
     )
 
     private val processor = BleContinuityProcessor(clock)
@@ -273,6 +276,13 @@ class ApodsBleScanner internal constructor(
     private var retryIndex: Int = 0
     private val recentStartTimestamps = ArrayDeque<Long>()
 
+    // Advert counts since the last stats line, to show whether the AirPods' adverts get through
+    // when many other Apple devices are around. Guarded by [lock].
+    private var appleAdvertsSinceStats: Int = 0
+    private var airPodsAdvertsSinceStats: Int = 0
+    private var lastAirPodsAdvertElapsedMs: Long? = null
+    private var ticksSinceStats: Int = 0
+
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             handleScanResult(result)
@@ -285,6 +295,7 @@ class ApodsBleScanner internal constructor(
         }
 
         override fun onScanFailed(errorCode: Int) {
+            onTrace("BLE scan failed: error $errorCode")
             synchronized(lock) {
                 scanActive = false
                 activePriority = null
@@ -371,6 +382,9 @@ class ApodsBleScanner internal constructor(
     private fun handleScanResult(result: ScanResult) {
         val mfgData = result.scanRecord?.getManufacturerSpecificData(APPLE_MANUFACTURER_ID) ?: return
         val address = result.device?.address ?: return
+        synchronized(lock) {
+            appleAdvertsSinceStats++
+        }
         val parsed = processor.processAdvertisement(
             deviceAddress = address,
             manufacturerData = mfgData,
@@ -378,6 +392,8 @@ class ApodsBleScanner internal constructor(
         ) ?: return
         synchronized(lock) {
             retryIndex = 0
+            airPodsAdvertsSinceStats++
+            lastAirPodsAdvertElapsedMs = clock.elapsedRealtimeMs()
         }
         onAdParsed(parsed)
     }
@@ -398,6 +414,7 @@ class ApodsBleScanner internal constructor(
                     recentStartTimestamps.removeFirst()
                 }
                 if (recentStartTimestamps.size >= MAX_STARTS_PER_WINDOW) {
+                    onTrace("BLE scan restart held back: $MAX_STARTS_PER_WINDOW starts in ${THROTTLE_WINDOW_MS / 1000} s")
                     scheduleRetryBackoffLocked()
                     return
                 }
@@ -411,6 +428,7 @@ class ApodsBleScanner internal constructor(
 
             try {
                 scanDriver.startScan(currentPriority, scanCallback)
+                onTrace("BLE scan started ($currentPriority)")
                 val stoppedDuringStart = synchronized(lock) {
                     if (!scanDesired) {
                         scanActive = false
@@ -426,11 +444,13 @@ class ApodsBleScanner internal constructor(
                     stopPlatformScannerCall()
                 }
             } catch (_: SecurityException) {
+                onTrace("BLE scan not started: no scan permission")
                 synchronized(lock) {
                     scanActive = false
                     activePriority = null
                 }
-            } catch (_: IllegalStateException) {
+            } catch (e: IllegalStateException) {
+                onTrace("BLE scan not started: ${e.message}")
                 synchronized(lock) {
                     scanActive = false
                     activePriority = null
@@ -474,12 +494,29 @@ class ApodsBleScanner internal constructor(
             while (isActive) {
                 delay(STALENESS_TICK_INTERVAL_MS)
                 onStalenessTick()
+                takeScanStatsLine()?.let(onTrace)
             }
         }
     }
 
+    /** Every [STATS_INTERVAL_TICKS] ticks, a line on how many adverts arrived and how many were ours. */
+    private fun takeScanStatsLine(): String? = synchronized(lock) {
+        ticksSinceStats++
+        if (ticksSinceStats < STATS_INTERVAL_TICKS) return@synchronized null
+        ticksSinceStats = 0
+        val apple = appleAdvertsSinceStats
+        val ours = airPodsAdvertsSinceStats
+        appleAdvertsSinceStats = 0
+        airPodsAdvertsSinceStats = 0
+        val lastOurs = lastAirPodsAdvertElapsedMs?.let { "${(clock.elapsedRealtimeMs() - it) / 1000} s ago" } ?: "never"
+        val seconds = STATS_INTERVAL_TICKS * STALENESS_TICK_INTERVAL_MS / 1000
+        "BLE in last $seconds s: $apple Apple adverts, $ours from your AirPods (last $lastOurs) " +
+            "[scan=${if (scanActive) activePriority else "off"}]"
+    }
+
     companion object {
         const val APPLE_MANUFACTURER_ID: Int = 0x004C
+        private const val STATS_INTERVAL_TICKS: Int = 60
         private const val THROTTLE_WINDOW_MS: Long = 30_000L
         private const val MAX_STARTS_PER_WINDOW: Int = 4
         private const val STALENESS_TICK_INTERVAL_MS: Long = 1_000L

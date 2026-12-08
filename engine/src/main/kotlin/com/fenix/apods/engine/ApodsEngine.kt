@@ -34,6 +34,8 @@ import com.fenix.apods.engine.ble.BleScanPriority
 import com.fenix.apods.engine.service.ApodsNotificationBridge
 import com.fenix.apods.engine.store.ApodsSnapshot
 import com.fenix.apods.engine.store.ApodsStateReconciler
+import com.fenix.apods.engine.store.AutoConnectTrace
+import com.fenix.apods.engine.store.AutoConnectTraceEntry
 import com.fenix.apods.engine.store.DynamicEndOfChargeGuard
 import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.store.MagicKeyStore
@@ -117,7 +119,18 @@ class ApodsEngine private constructor(
         shizukuEnabled = { shizukuFallbackEnabled }
     )
 
-    private val reconciler = ApodsStateReconciler(clock = monotonicClock)
+    private val autoConnectTraceLog = AutoConnectTrace(
+        clock = monotonicClock,
+        logcat = { message -> Log.i(AUTO_CONNECT_TAG, message) }
+    )
+
+    /** Why each lid advert and auto-connect did or did not connect, for the Diagnostics copy. */
+    val autoConnectTrace: StateFlow<List<AutoConnectTraceEntry>> = autoConnectTraceLog.entries
+
+    private val reconciler = ApodsStateReconciler(
+        clock = monotonicClock,
+        trace = autoConnectTraceLog::record
+    )
     private val stateMachine = ConnectionStateMachine(
         scope = engineScope,
         clockElapsedMs = { monotonicClock.elapsedRealtimeMs() },
@@ -150,7 +163,8 @@ class ApodsEngine private constructor(
         },
         onStalenessTick = {
             reconciler.onBleTick()
-        }
+        },
+        onTrace = autoConnectTraceLog::record
     )
 
     val snapshot: StateFlow<ApodsSnapshot> = reconciler.snapshot
@@ -879,6 +893,7 @@ class ApodsEngine private constructor(
     private fun observeStateMachine() {
         engineScope.launch {
             stateMachine.connectionPhase.collect { phase ->
+                autoConnectTraceLog.record("Phase -> $phase")
                 reconciler.onConnectionPhaseChanged(phase)
                 if (phase == ConnectionPhase.CONNECTING_AUDIO ||
                     phase == ConnectionPhase.CONNECTING_AACP ||
@@ -988,7 +1003,14 @@ class ApodsEngine private constructor(
                     is ReconcilerEffect.TriggerAutoConnect -> {
                         if (autoConnectEnabled && !reconciler.snapshot.value.isHandoffSuppressed) {
                             logAutoConnect("BLE/Reconciler trigger (${effect.reason}) -> ${effect.mac}")
-                            launchAutoConnectWithRetry(effect.mac, effect.reason)
+                            if (!launchAutoConnectWithRetry(effect.mac, effect.reason)) {
+                                logAutoConnect("Trigger (${effect.reason}) skipped: a connect attempt is already running")
+                            }
+                        } else {
+                            logAutoConnect(
+                                "Trigger (${effect.reason}) skipped: " +
+                                    if (!autoConnectEnabled) "auto-connect is off in Settings" else "handoff hold"
+                            )
                         }
                     }
 
@@ -1343,7 +1365,7 @@ class ApodsEngine private constructor(
     }
 
     private fun logAutoConnect(message: String) {
-        runCatching { Log.i(AUTO_CONNECT_TAG, message) }
+        autoConnectTraceLog.record(message)
     }
 
     companion object {

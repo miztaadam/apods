@@ -12,6 +12,7 @@ import com.fenix.apods.engine.ApodsEngine
 import com.fenix.apods.engine.audio.PhoneEqualizer
 import com.fenix.apods.engine.audio.ProfileResult
 import com.fenix.apods.engine.store.ApodsSnapshot
+import com.fenix.apods.engine.store.AutoConnectTraceEntry
 import com.fenix.apods.engine.store.EarDetectionPolicy
 import com.fenix.apods.engine.transport.CommandResult
 import com.fenix.apods.engine.transport.PacketLogEntry
@@ -148,12 +149,19 @@ data class ApodsUiState(
     val isConnectInProgress: Boolean = false
 )
 
+private val EMPTY_AUTO_CONNECT_TRACE: StateFlow<List<AutoConnectTraceEntry>> =
+    MutableStateFlow<List<AutoConnectTraceEntry>>(emptyList()).asStateFlow()
+
 /**
  * Abstract action facade enabling pure JVM testing of [ApodsViewModel] without Android Context.
  */
 interface ApodsActions {
     val snapshot: StateFlow<ApodsSnapshot>
     val diagnostics: StateFlow<List<PacketLogEntry>>
+
+    /** Lid-open and auto-connect decisions; empty for test and preview fakes. */
+    val autoConnectTrace: StateFlow<List<AutoConnectTraceEntry>>
+        get() = EMPTY_AUTO_CONNECT_TRACE
     val events: SharedFlow<AacpEvent>
     val confirmedControls: StateFlow<Map<ControlId, ByteArray>>
     val phoneEq: StateFlow<PhoneEqualizer.State>
@@ -195,6 +203,7 @@ class EngineApodsActions(
 ) : ApodsActions {
     override val snapshot: StateFlow<ApodsSnapshot> = engine.snapshot
     override val diagnostics: StateFlow<List<PacketLogEntry>> = engine.diagnostics
+    override val autoConnectTrace: StateFlow<List<AutoConnectTraceEntry>> = engine.autoConnectTrace
     override val events: SharedFlow<AacpEvent> = engine.events
     override val confirmedControls: StateFlow<Map<ControlId, ByteArray>> = engine.confirmedControls
     override val phoneEq: StateFlow<PhoneEqualizer.State> = engine.phoneEqualizer.state
@@ -270,6 +279,7 @@ class ApodsViewModel(
 ) : ViewModel() {
 
     val diagnostics: StateFlow<List<PacketLogEntry>> = actions.diagnostics
+    val autoConnectTrace: StateFlow<List<AutoConnectTraceEntry>> = actions.autoConnectTrace
 
     private var lastObservedHardwareAccommodation: HeadphoneAccommodation? =
         actions.snapshot.value.headphoneAccommodation

@@ -43,6 +43,6 @@ class AutoConnectTrace(
     }
 
     companion object {
-        const val DEFAULT_CAPACITY: Int = 500
+        const val DEFAULT_CAPACITY: Int = 800
     }
 }
