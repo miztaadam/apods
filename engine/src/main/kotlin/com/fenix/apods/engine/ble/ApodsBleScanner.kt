@@ -299,6 +299,7 @@ class ApodsBleScanner internal constructor(
     private var airPodsAdvertsSinceStats: Int = 0
     private var lastAirPodsAdvertElapsedMs: Long? = null
     private var ticksSinceStats: Int = 0
+    private val addressTracker = AdvertAddressTracker()
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -407,11 +408,13 @@ class ApodsBleScanner internal constructor(
             manufacturerData = mfgData,
             rawRssi = result.rssi
         ) ?: return
+        val nowMs = clock.elapsedRealtimeMs()
         synchronized(lock) {
             retryIndex = 0
             airPodsAdvertsSinceStats++
-            lastAirPodsAdvertElapsedMs = clock.elapsedRealtimeMs()
+            lastAirPodsAdvertElapsedMs = nowMs
         }
+        addressTracker.onOurAdvert(address.uppercase(Locale.US), nowMs)?.let(onTrace)
         onAdParsed(parsed)
     }
 
@@ -527,8 +530,9 @@ class ApodsBleScanner internal constructor(
         airPodsAdvertsSinceStats = 0
         val lastOurs = lastAirPodsAdvertElapsedMs?.let { "${(clock.elapsedRealtimeMs() - it) / 1000} s ago" } ?: "never"
         val seconds = STATS_INTERVAL_TICKS * STALENESS_TICK_INTERVAL_MS / 1000
+        val addresses = addressTracker.summary(clock.elapsedRealtimeMs())?.let { " [address: $it]" } ?: ""
         "BLE in last $seconds s: $apple Apple adverts passed the filter, $ours from your AirPods (last $lastOurs) " +
-            "[scan=${if (scanActive) activePriority else "off"}]"
+            "[scan=${if (scanActive) activePriority else "off"}]$addresses"
     }
 
     companion object {
