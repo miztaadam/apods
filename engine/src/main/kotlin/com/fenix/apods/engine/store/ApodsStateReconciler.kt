@@ -86,7 +86,9 @@ class ApodsStateReconciler(
     private val lidOpenRetryIntervalMs: Long = 4_000L,
     private val postDisconnectBleGuardMs: Long = 2_500L,
     private val dropoutReconnectWindowMs: Long = 60_000L,
-    private val dropoutRetryIntervalMs: Long = 5_000L
+    private val dropoutRetryIntervalMs: Long = 5_000L,
+    /** Receives one line per change in what a lid advert led to; see [AutoConnectTrace]. */
+    private val trace: (String) -> Unit = {}
 ) {
     private val lock = Any()
     private var lastLidPopupElapsedMs: Long? = null
@@ -97,6 +99,9 @@ class ApodsStateReconciler(
     private var postDisconnectBleGuardUntilElapsedMs: Long = 0L
     private var lastAacpEarPlacement: Pair<EarPlacement, EarPlacement>? = null
     private var dynamicEndOfChargeReported: Boolean = false
+
+    /** The last lid decision traced, so a steady stream of identical adverts is traced once. */
+    private var lastLidTraceKey: String? = null
 
     /**
      * Until this time, a bud the BLE advert reports in an ear triggers a reconnect. Set when an
