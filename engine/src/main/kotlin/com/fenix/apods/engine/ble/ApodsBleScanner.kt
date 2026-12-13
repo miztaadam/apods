@@ -11,6 +11,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.fenix.apods.engine.store.MagicKeyStore
 import com.fenix.apods.engine.store.MonotonicClock
@@ -407,7 +408,9 @@ class ApodsBleScanner internal constructor(
             deviceAddress = address,
             manufacturerData = mfgData,
             rawRssi = result.rssi
-        ) ?: return
+        )
+        logRawAdvert(address, result.rssi, mfgData, ours = parsed != null)
+        if (parsed == null) return
         val nowMs = clock.elapsedRealtimeMs()
         synchronized(lock) {
             retryIndex = 0
@@ -416,6 +419,22 @@ class ApodsBleScanner internal constructor(
         }
         addressTracker.onOurAdvert(address.uppercase(Locale.US), nowMs)?.let(onTrace)
         onAdParsed(parsed)
+    }
+
+    /**
+     * Raw advert recorder for field debugging, off unless switched on with
+     * `adb shell setprop log.tag.ApodsRaw DEBUG`. Logs every AirPods-type (0x07) advert, every
+     * advert we recognised, and every Apple advert close enough to be in arm's reach, so a capture
+     * shows what the AirPods actually send where lid-open isn't seen.
+     */
+    private fun logRawAdvert(address: String, rssi: Int, mfgData: ByteArray, ours: Boolean) {
+        if (!Log.isLoggable(RAW_ADVERT_TAG, Log.DEBUG)) return
+        val type = mfgData.firstOrNull()?.toInt()?.and(0xFF) ?: -1
+        val proximityPairing = type == (PROXIMITY_PAIRING_TYPE.toInt() and 0xFF)
+        if (!ours && !proximityPairing && rssi < RAW_ADVERT_NEAR_RSSI_DBM) return
+        val kind = AdvertAddressTracker.kindOf(address.uppercase(Locale.US))
+        val hex = mfgData.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+        Log.d(RAW_ADVERT_TAG, "$address $kind rssi=$rssi ours=$ours type=0x%02X len=${mfgData.size} $hex".format(type))
     }
 
     private fun startScanInternal() {
@@ -538,6 +557,8 @@ class ApodsBleScanner internal constructor(
     companion object {
         const val APPLE_MANUFACTURER_ID: Int = 0x004C
         const val PROXIMITY_PAIRING_TYPE: Byte = 0x07
+        private const val RAW_ADVERT_TAG = "ApodsRaw"
+        private const val RAW_ADVERT_NEAR_RSSI_DBM = -60
         private const val STATS_INTERVAL_TICKS: Int = 60
         private const val THROTTLE_WINDOW_MS: Long = 30_000L
         private const val MAX_STARTS_PER_WINDOW: Int = 4
