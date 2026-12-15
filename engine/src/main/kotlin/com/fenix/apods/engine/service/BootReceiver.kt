@@ -34,7 +34,7 @@ class BootReceiver : BroadcastReceiver() {
 
         val engine = ApodsEngine.getInstance(context)
         engine.ensureCdmPresenceObservation()
-        if (engine.hasCdmAssociation() || engine.findTargetAirPodsDevice() != null) {
+        if (engine.autoConnectEnabled && (engine.hasCdmAssociation() || engine.findTargetAirPodsDevice() != null)) {
             ApodsForegroundService.startFromBoot(context.applicationContext)
         }
     }

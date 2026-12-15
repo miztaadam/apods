@@ -438,7 +438,7 @@ fun SettingsScreen(
                 Column(modifier = Modifier.padding(16.dp)) {
                     SettingsSwitchRow(
                         title = "Auto-Connect on Lid Open / In-Ear",
-                        subtitle = "Connect A2DP + AACP automatically unless handoff-suppressed",
+                        subtitle = if (settings.autoConnectEnabled) "Background BLE scanning active for lid-open auto-connect" else "Off (saves battery) — wakes automatically when AirPods connect",
                         checked = settings.autoConnectEnabled,
                         enabled = true,
                         onCheckedChange = onSetAutoConnectEnabled

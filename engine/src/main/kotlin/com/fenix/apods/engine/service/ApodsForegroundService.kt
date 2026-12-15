@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -106,6 +107,8 @@ class ApodsForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var notificationJob: Job? = null
+    private var idleStopJob: Job? = null
+    private var idlePolicyJob: Job? = null
     private var receiverRegistered: Boolean = false
     private var monitoringStarted: Boolean = false
 
@@ -204,12 +207,17 @@ class ApodsForegroundService : Service() {
             engine.onScreenInteractiveChanged(interactive = power.isInteractive)
         }
         ensureNotificationUpdates()
-        return START_STICKY
+        evaluateIdleAutoStop(engine.snapshot.value.connectionPhase)
+        return if (engine.autoConnectEnabled) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
         monitoringStarted = false
+        idlePolicyJob?.cancel()
+        idlePolicyJob = null
+        idleStopJob?.cancel()
+        idleStopJob = null
         notificationJob?.cancel()
         notificationJob = null
         unregisterBluetoothReceiver()
@@ -221,6 +229,13 @@ class ApodsForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun ensureNotificationUpdates() {
+        if (idlePolicyJob?.isActive != true) {
+            idlePolicyJob = serviceScope.launch {
+                engine.idlePolicySignal.collect {
+                    evaluateIdleAutoStop(engine.snapshot.value.connectionPhase)
+                }
+            }
+        }
         if (notificationJob?.isActive == true) return
         var lastKey: NotificationKey? = null
         notificationJob = serviceScope.launch {
@@ -229,6 +244,32 @@ class ApodsForegroundService : Service() {
                 if (key == lastKey) return@collect
                 lastKey = key
                 postUpdatedNotification(snap)
+                evaluateIdleAutoStop(snap.connectionPhase)
+            }
+        }
+    }
+
+    private fun evaluateIdleAutoStop(phase: ConnectionPhase) {
+        val idle = !engine.autoConnectEnabled &&
+            !engine.isAppForegroundActive() &&
+            (phase == ConnectionPhase.DISCONNECTED || phase == ConnectionPhase.BLE_NEARBY)
+        if (!idle) {
+            idleStopJob?.cancel()
+            idleStopJob = null
+            return
+        }
+        if (idleStopJob?.isActive == true) return
+        idleStopJob = serviceScope.launch {
+            delay(IDLE_STOP_GRACE_MS)
+            val currentPhase = engine.snapshot.value.connectionPhase
+            val stillIdle = !engine.autoConnectEnabled &&
+                !engine.isAppForegroundActive() &&
+                (currentPhase == ConnectionPhase.DISCONNECTED || currentPhase == ConnectionPhase.BLE_NEARBY)
+            if (stillIdle) {
+                monitoringStarted = false
+                engine.stopMonitoring()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
             }
         }
     }
@@ -320,6 +361,7 @@ class ApodsForegroundService : Service() {
         private const val ACTION_STOP = "com.fenix.apods.engine.action.STOP"
         private const val ACTION_COMPANION_APPEARED = "com.fenix.apods.engine.action.COMPANION_APPEARED"
         private const val ACTION_BOOT_START = "com.fenix.apods.engine.action.BOOT_START"
+        private const val IDLE_STOP_GRACE_MS = 15_000L
 
         /** True while the service exists, so `:app` can re-post its notification after a dismissal. */
         @Volatile

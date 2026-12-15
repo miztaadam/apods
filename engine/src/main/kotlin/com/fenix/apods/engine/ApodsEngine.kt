@@ -71,7 +71,9 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -182,8 +184,22 @@ class ApodsEngine private constructor(
     @Volatile
     var earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL
 
+    var autoConnectEnabled: Boolean
+        get() = _autoConnectEnabled
+        set(value) {
+            if (_autoConnectEnabled == value) return
+            _autoConnectEnabled = value
+            lastKnownPrefs.edit().putBoolean(KEY_AUTO_CONNECT_ENABLED, value).apply()
+            syncBleScanState()
+            _idlePolicySignal.value += 1L
+        }
+
     @Volatile
-    var autoConnectEnabled: Boolean = true
+    private var _autoConnectEnabled: Boolean = false
+    @Volatile
+    private var monitoringActive: Boolean = false
+    private val _idlePolicySignal = MutableStateFlow(0L)
+    val idlePolicySignal: StateFlow<Long> = _idlePolicySignal.asStateFlow()
 
     private val handoffSuppressionLock = Any()
     private var handoffSuppressionJob: Job? = null
@@ -218,6 +234,7 @@ class ApodsEngine private constructor(
         restoreLastKnownCaseBattery()
         persistLiveCaseBattery()
         restoreDynamicEndOfCharge()
+        _autoConnectEnabled = lastKnownPrefs.getBoolean(KEY_AUTO_CONNECT_ENABLED, false)
         engineScope.launch {
             try {
                 bleScanner.refreshKeys()
@@ -300,12 +317,13 @@ class ApodsEngine private constructor(
     }
 
     fun startMonitoring() {
+        monitoringActive = true
         val target = findTargetAirPodsDevice()
         if (target != null) {
             setTargetFromDevice(target)
         }
         bleScanner.setTargetMacHint(reconciler.snapshot.value.targetMac)
-        bleScanner.startScan(computeDesiredScanPriority())
+        syncBleScanState()
         ensureCdmPresenceObservation()
         engineScope.launch {
             runCatching { profileDriver.warmUpProxies() }
@@ -314,6 +332,7 @@ class ApodsEngine private constructor(
     }
 
     fun stopMonitoring() {
+        monitoringActive = false
         synchronized(scanPriorityLock) {
             presenceBoostJob?.cancel()
             presenceBoostJob = null
@@ -322,45 +341,56 @@ class ApodsEngine private constructor(
         bleScanner.stopScan()
     }
 
+    fun isAppForegroundActive(): Boolean = synchronized(scanPriorityLock) { appForegroundActive }
+
     fun setScanPriority(priority: BleScanPriority) {
         bleScanner.setPriority(priority)
     }
 
     fun setBleScanHighPriority(highPriority: Boolean) {
-        val desired = synchronized(scanPriorityLock) {
+        synchronized(scanPriorityLock) {
             radarHighPriorityRequested = highPriority
-            computeDesiredScanPriorityLocked()
         }
-        bleScanner.setPriority(desired)
+        syncBleScanState()
     }
 
     fun setAppForeground(foreground: Boolean) {
-        val desired = synchronized(scanPriorityLock) {
-            if (appForegroundActive == foreground) return
-            appForegroundActive = foreground
-            computeDesiredScanPriorityLocked()
+        val changed = synchronized(scanPriorityLock) {
+            if (appForegroundActive == foreground) {
+                false
+            } else {
+                appForegroundActive = foreground
+                true
+            }
         }
-        bleScanner.setPriority(desired)
+        if (changed) {
+            syncBleScanState()
+            _idlePolicySignal.value += 1L
+        }
     }
 
     /**
-     * While the screen is on and the AirPods aren't connected, scan at full duty so a lid open is
-     * caught even when most adverts are lost in a crowded room. Opening the case almost always
-     * happens with the phone in hand, so this costs little; with the screen off the scan drops
-     * back to balanced.
+     * Updates BLE scan priority on screen state changes when background scanning is enabled.
+     * In manual-connect mode (autoConnectEnabled == false), screen-on/off does not wake BLE.
      */
     internal fun onScreenInteractiveChanged(interactive: Boolean) {
-        val desired = synchronized(scanPriorityLock) {
-            if (screenInteractive == interactive) return
-            screenInteractive = interactive
-            if (!interactive) {
-                presenceBoostJob?.cancel()
-                presenceBoostJob = null
-                presenceBoostActive = false
+        val changed = synchronized(scanPriorityLock) {
+            if (screenInteractive == interactive) {
+                false
+            } else {
+                screenInteractive = interactive
+                if (!interactive) {
+                    presenceBoostJob?.cancel()
+                    presenceBoostJob = null
+                    presenceBoostActive = false
+                }
+                true
             }
-            computeDesiredScanPriorityLocked()
         }
-        bleScanner.setPriority(desired)
+        if (changed) {
+            syncBleScanState()
+            _idlePolicySignal.value += 1L
+        }
     }
 
     suspend fun connect(): ProfileResult {
@@ -736,6 +766,11 @@ class ApodsEngine private constructor(
             return
         }
 
+        if (!autoConnectEnabled) {
+            syncConnectedA2dpIfNeeded()
+            return
+        }
+
         val phase = stateMachine.connectionPhase.value
         if (phase == ConnectionPhase.DISCONNECTED) {
             stateMachine.onBleNearby()
@@ -815,7 +850,7 @@ class ApodsEngine private constructor(
             }
 
             BluetoothAdapter.STATE_ON -> {
-                bleScanner.startScan()
+                syncBleScanState()
                 syncConnectedA2dpIfNeeded()
             }
         }
@@ -892,7 +927,7 @@ class ApodsEngine private constructor(
                         presenceBoostActive = false
                     }
                 }
-                bleScanner.setPriority(computeDesiredScanPriority())
+                syncBleScanState()
                 when (phase) {
                     ConnectionPhase.DISCONNECTED -> {
                         earController.reset()
@@ -1258,39 +1293,47 @@ class ApodsEngine private constructor(
         }
     }
 
-    private fun computeDesiredScanPriority(): BleScanPriority =
+    private fun computeDesiredScanPriority(): BleScanPriority? =
         synchronized(scanPriorityLock) { computeDesiredScanPriorityLocked() }
 
-    private fun computeDesiredScanPriorityLocked(): BleScanPriority = desiredBleScanPriority(
+    private fun computeDesiredScanPriorityLocked(): BleScanPriority? = desiredBleScanPriority(
         phase = stateMachine.connectionPhase.value,
+        autoConnectEnabled = _autoConnectEnabled,
         radarHighPriorityRequested = radarHighPriorityRequested,
         appForegroundActive = appForegroundActive,
         presenceBoostActive = presenceBoostActive,
         screenInteractive = screenInteractive
     )
 
+    private fun syncBleScanState() {
+        val desired = computeDesiredScanPriority()
+        if (desired == null) {
+            bleScanner.stopScan()
+        } else if (monitoringActive || synchronized(scanPriorityLock) { radarHighPriorityRequested || appForegroundActive }) {
+            bleScanner.startScan(desired)
+        }
+    }
+
     private fun triggerPresenceScanBoost(durationMs: Long = CDM_PRESENCE_BOOST_MS) {
-        val desired: BleScanPriority
+        if (!_autoConnectEnabled) return
         synchronized(scanPriorityLock) {
             presenceBoostActive = true
             presenceBoostJob?.cancel()
             lateinit var thisJob: Job
             thisJob = engineScope.launch(start = CoroutineStart.LAZY) {
                 delay(durationMs)
-                val nextPriority = synchronized(scanPriorityLock) {
+                synchronized(scanPriorityLock) {
                     if (presenceBoostJob === thisJob) {
                         presenceBoostJob = null
                         presenceBoostActive = false
                     }
-                    computeDesiredScanPriorityLocked()
                 }
-                bleScanner.setPriority(nextPriority)
+                syncBleScanState()
             }
             presenceBoostJob = thisJob
-            desired = computeDesiredScanPriorityLocked()
             thisJob.start()
         }
-        bleScanner.startScan(desired)
+        syncBleScanState()
     }
 
     private fun launchAutoConnectWithRetry(mac: String, reason: String): Boolean {
@@ -1351,6 +1394,7 @@ class ApodsEngine private constructor(
         private const val KEY_CASE_STATUS = "case_status"
         private const val KEY_DEOC_REPORTED = "deoc_reported"
         private const val KEY_DEOC_WANTED = "deoc_wanted"
+        private const val KEY_AUTO_CONNECT_ENABLED = "auto_connect_enabled"
         private const val CHARGE_TAG: String = "ApodsCharge"
         private const val DEOC_RESTORE_READY_TIMEOUT_MS: Long = 15_000L
         const val CDM_ASSOCIATION_REQUEST_CODE: Int = 9401
@@ -1570,29 +1614,40 @@ internal suspend fun runAudioConnectAttempt(
 }
 
 /**
- * BLE scan priority for the current state. While connecting or connected, scanning only feeds
- * battery and ear state, so it runs at low power. Otherwise it runs at full duty whenever someone
- * is likely to open the case: the app or radar is open, a presence boost is on, or the screen is
- * on. In a crowded room most adverts are lost, so a partial-duty scan can miss the lid opening.
+ * BLE scan priority for the current state, or `null` when BLE scanning should stay completely off
+ * to save battery.
+ *
+ * - Find My proximity radar always gets `HIGH_ACCURACY` while open.
+ * - While connecting or connected over Classic Bluetooth + AACP, BLE scanning is stopped (`null`)
+ *   because L2CAP AACP already delivers battery, ear detection, ANC, HR, gestures, and mic.
+ * - When `autoConnectEnabled` is `false` (manual-connect mode), BLE scanning is completely off
+ *   in the background and only runs at `BALANCED` while the Apods UI is actively open.
+ * - When `autoConnectEnabled` is `true`, BLE scans at `HIGH_ACCURACY` only while the app is open
+ *   or during a brief CDM presence boost, `BALANCED` with the screen on, and `LOW_POWER` with the
+ *   screen off.
  */
 internal fun desiredBleScanPriority(
     phase: ConnectionPhase,
+    autoConnectEnabled: Boolean = false,
     radarHighPriorityRequested: Boolean,
     appForegroundActive: Boolean,
     presenceBoostActive: Boolean,
     screenInteractive: Boolean
-): BleScanPriority {
+): BleScanPriority? {
     if (radarHighPriorityRequested) return BleScanPriority.HIGH_ACCURACY
     if (phase == ConnectionPhase.CONNECTING_AUDIO ||
         phase == ConnectionPhase.CONNECTING_AACP ||
         phase == ConnectionPhase.HANDSHAKING ||
         phase == ConnectionPhase.READY
     ) {
-        return BleScanPriority.LOW_POWER
+        return null
     }
-    return if (appForegroundActive || presenceBoostActive || screenInteractive) {
-        BleScanPriority.HIGH_ACCURACY
-    } else {
-        BleScanPriority.BALANCED
+    if (!autoConnectEnabled) {
+        return if (appForegroundActive) BleScanPriority.BALANCED else null
+    }
+    return when {
+        appForegroundActive || presenceBoostActive -> BleScanPriority.HIGH_ACCURACY
+        screenInteractive -> BleScanPriority.BALANCED
+        else -> BleScanPriority.LOW_POWER
     }
 }

@@ -53,7 +53,8 @@ class CompanionPresenceService : CompanionDeviceService() {
     private fun handleAppeared(mac: String?, isBluetoothConnected: Boolean) {
         val engine = ApodsEngine.getInstance(application)
         engine.onCompanionDeviceAppeared(mac, isBluetoothConnected = isBluetoothConnected)
-        if (!engine.snapshot.value.isHandoffSuppressed) {
+        val shouldWakeService = isBluetoothConnected || engine.autoConnectEnabled
+        if (shouldWakeService && !engine.snapshot.value.isHandoffSuppressed) {
             ApodsForegroundService.startFromCompanionPresence(applicationContext, mac)
         }
     }

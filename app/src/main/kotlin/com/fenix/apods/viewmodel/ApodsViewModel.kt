@@ -96,7 +96,7 @@ data class StemAndSettingsState(
     val inCaseToneEnabled: Boolean = true,
     val inCaseToneVolume: Int = 80,
     val earDetectionPolicy: EarDetectionPolicy = EarDetectionPolicy.PAUSE_ON_SINGLE_REMOVAL,
-    val autoConnectEnabled: Boolean = true,
+    val autoConnectEnabled: Boolean = false,
     val shizukuFallbackEnabled: Boolean = true,
     val qsTileOpensSheet: Boolean = false,
     val showStatusNotification: Boolean = true

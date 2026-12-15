@@ -316,6 +316,7 @@ class PeerNetworkTransport(
 
     private suspend fun sendHeartbeats() {
         val state = pairingStore.state.value
+        if (state.peers.isEmpty()) return
         val localStatus = localStatusProvider()
 
         // Direct unicast to every paired peer across ALL distinct candidate hosts (active, LAN, Tailscale)
@@ -340,7 +341,7 @@ class PeerNetworkTransport(
         // Also broadcast signed heartbeat over LAN using local pairing secret so newly paired
         // peers on the same Wi-Fi discover live LAN IP quickly.
         val localSecret = pairingStore.getLocalPairingSecretOrNull()
-        if (localSecret != null) {
+        if (localSecret != null && lanDiscoveryNeeded(state.peers, _peerStatuses.value)) {
             val localMsg = buildHeartbeatMessage(state, localStatus)
             val localEnvelope = HandoffSigner.sign(localMsg, localSecret)
             broadcastLanUdp(localEnvelope)
@@ -735,10 +736,10 @@ class PeerNetworkTransport(
 
     private companion object {
         const val NSD_SERVICE_TYPE = "_apods-handoff._tcp."
-        const val HEARTBEAT_INTERVAL_MS = 15_000L
+        const val HEARTBEAT_INTERVAL_MS = 60_000L
         // Longer than one heartbeat round so a peer reachable over a saved address shows online first.
         const val NSD_START_GRACE_MS = 20_000L
-        const val PEER_OFFLINE_THRESHOLD_MS = 45_000L
+        const val PEER_OFFLINE_THRESHOLD_MS = 180_000L
         const val MAX_PACKET_BYTES = 8192
         const val SOCKET_TIMEOUT_MS = 3_500
         const val TCP_CONNECT_TIMEOUT_MS = 1_800

@@ -312,7 +312,7 @@ class HandoffCoordinator(
             if (registerUndoReceiver) {
                 HandoffUndoBridge.activeCoordinator = this
             }
-            peerTransport.start()
+            syncPeerTransportLifecycle(pairingStore.state.value)
             playbackProvider.registerListener {
                 scope.launch {
                     evaluatePlaybackNow()
@@ -342,6 +342,7 @@ class HandoffCoordinator(
             }
             observerJobs += scope.launch {
                 pairingStore.state.collect { pState ->
+                    syncPeerTransportLifecycle(pState)
                     _uiState.update { current ->
                         current.copy(
                             handoffEnabled = pState.handoffEnabled,
@@ -1114,6 +1115,14 @@ class HandoffCoordinator(
                     _uiState.update { it.copy(isCooldownActive = false) }
                 }
             }
+        }
+    }
+
+    private fun syncPeerTransportLifecycle(pState: PeerPairingState) {
+        if (pState.handoffEnabled && pState.peers.isNotEmpty()) {
+            peerTransport.start()
+        } else {
+            runCatching { peerTransport.stop() }
         }
     }
 
